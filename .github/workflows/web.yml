@@ -19,7 +19,7 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     env:
-      BASE_PATH: /rpcs3-web/
+      BASE_PATH: /forks-rpcs3-web/
     defaults:
       run:
         working-directory: web

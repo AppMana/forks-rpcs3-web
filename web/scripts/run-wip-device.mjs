@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-const destination = new URL(process.argv[2] || "https://appmana.github.io/rpcs3-web/");
+const destination = new URL(process.argv[2] || "https://appmana.github.io/forks-rpcs3-web/");
 const outputDirectory = path.resolve(process.argv[3] || "device-evidence");
 const discoveryURL = process.env.WIP_DISCOVERY_URL || "http://127.0.0.1:9221/json";
 const timeoutMs = Number(process.env.WIP_TIMEOUT_MS || 90_000);
