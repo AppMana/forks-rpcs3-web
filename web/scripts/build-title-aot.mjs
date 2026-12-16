@@ -304,6 +304,7 @@ function buildTitle(scratch) {
       return block;
     };
     const shaderExits = new Set();
+    const shaderCandidates = [];
     for (const entryPc of blocks.keys()) {
       const key = `${entryPc}:${sha256}`;
       if (shaderImages.has(key)) continue;
@@ -312,9 +313,12 @@ function buildTitle(scratch) {
       if (block.supportsGpuDispatch) {
         const region = compileSpuRegionToWgsl(block, lift);
         if ((region.minCycles ?? spuWgslEntryPrefixLength(region.inputWords)) < 8) continue;
+        const exits = new Set();
         for (const member of [region, ...(region.continuations ?? [])]) {
           for (const target of spuWgslDirectTargets(member)) {
-            if (words[target >>> 2]) shaderExits.add(target);
+            if (!words[target >>> 2]) continue;
+            exits.add(target);
+            if (!blocks.has(target)) shaderExits.add(target);
           }
         }
         const shader = packWgslRegisters ? packSpuWgslRegisters(region) : region;
@@ -337,23 +341,14 @@ function buildTitle(scratch) {
           entryPoint: shader.entryFnName,
           file: relative(output, shaderFile),
         };
-        // Different local-store images can contain the same guarded region.
-        // A runtime candidate is identified by its code and matching inputs.
-        const signature = JSON.stringify(kernel);
-        if (shaderKernels.has(signature)) continue;
-        shaderKernels.add(signature);
-        if (!shaderFiles.has(shaderFile)) {
-          mkdirSync(shaderDir, { recursive: true });
-          writeFileSync(shaderFile, shader.wgsl);
-          shaderFiles.add(shaderFile);
-        }
-        shaders.push({ ...kernel, sha256 });
+        shaderCandidates.push({ kernel, exits, shaderDir, shaderFile, source: shader.wgsl });
       }
     }
     if (shaderExits.size) {
       // The SPU analyzer can inline a branch target into its caller. A shader
       // may still return to that PC, so give its direct exits callable entries.
       run(compiler, ["spu-ir", path, "-o", spuIr, ...[...shaderExits].flatMap(pc => ["--entry", String(pc)]),
+        "--allow-uncompiled-entries", "--entry-catalog", entryCatalog,
         ...(collectSpuPrograms ? ["--program-catalog", programCatalog] : []),
         ...(relocatable ? ["--overlay-catalog", catalogPath] : [])], `SPU WGSL continuations ${label}`);
       if (collectSpuPrograms) {
@@ -365,6 +360,20 @@ function buildTitle(scratch) {
         const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
         if (catalog) relocatableSpuImages.push(catalog);
       }
+      for (const pc of JSON.parse(readFileSync(entryCatalog, "utf8"))) blocks.set(pc, null);
+    }
+    for (const { kernel, exits, shaderDir, shaderFile, source } of shaderCandidates) {
+      if ([...exits].some(pc => !blocks.has(pc))) continue;
+      // A runtime candidate is identified by its code and matching inputs.
+      const signature = JSON.stringify(kernel);
+      if (shaderKernels.has(signature)) continue;
+      shaderKernels.add(signature);
+      if (!shaderFiles.has(shaderFile)) {
+        mkdirSync(shaderDir, { recursive: true });
+        writeFileSync(shaderFile, source);
+        shaderFiles.add(shaderFile);
+      }
+      shaders.push({ ...kernel, sha256 });
     }
   }
 

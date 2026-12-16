@@ -16,6 +16,25 @@ it("identifies the manifest URL when an SPU bundle serves an HTML fallback", asy
 
 const recompiler = process.env.RPCS3_PS3RECOMP ?? fileURLToPath(new URL("../../build-rpcs3-native/bin/ps3recomp", import.meta.url));
 
+it.skipIf(!existsSync(recompiler))("publishes only compiled entries when optional SPU continuations fail", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "rpcs3-spu-optional-entry-"));
+  try {
+    const image = Buffer.alloc(0x40000);
+    image.writeUInt32BE(2, 0x1000); // stop 2
+    image.writeUInt32BE(0x9196a3b1, 0x2000); // data word that cannot be analysed as an entry
+    const imagePath = join(scratch, "code.ls");
+    const catalogPath = join(scratch, "entries.json");
+    writeFileSync(imagePath, image);
+    const args = ["spu-ir", imagePath, "-o", scratch, "--entry", "0x1000", "--entry", "0x2000", "--entry-catalog", catalogPath];
+    const options = { stdio: "pipe" };
+    expect(() => execFileSync(recompiler, args, options)).toThrow();
+    execFileSync(recompiler, [...args, "--allow-uncompiled-entries"], options);
+    expect(JSON.parse(readFileSync(catalogPath, "utf8"))).toEqual([0x1000]);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
 function compileSpuFixture(scratch, image, entry, guardLiterals = false, hooks = {}) {
   const imagePath = join(scratch, "code.ls");
   const output = join(scratch, "code.wasm");

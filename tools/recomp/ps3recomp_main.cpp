@@ -590,7 +590,7 @@ namespace
 			"Usage:\n"
 			"  ps3recomp hle-catalog <output.tsv>\n"
 			"  ps3recomp extract  <elf_or_self> -o <out.ps3r> [--json <summary.json>] [--spu-ls-dir <dir>] [--prx-base 0x28000000] [--relocatable]\n"
-			"  ps3recomp spu-ir   <local_store.ls> -o <ir_dir> [--entry <pc> ...] [--match-opcode <word>] [--follow-direct] [--verify-image <local_store.ls>] [--overlay-catalog <file>] [--entry-catalog <file>] [--program-catalog <file>]\n"
+			"  ps3recomp spu-ir   <local_store.ls> -o <ir_dir> [--entry <pc> ...] [--match-opcode <word>] [--follow-direct] [--allow-uncompiled-entries] [--verify-image <local_store.ls>] [--overlay-catalog <file>] [--entry-catalog <file>] [--program-catalog <file>]\n"
 			"  ps3recomp spu-disasm <local_store.ls> --range START:END\n"
 			"  ps3recomp spu-overlay <module_or_file> -o <local_store.ls> (--range <guest_start:end> | --file-range <start:end>) --load-at <ls_address> [--base-image <local_store.ls>] [--sdata] [--zlib-offset <offset>]\n"
 			"  ps3recomp find-bytes <file> --signature <hex_bytes> [--zlib-streams] [--sdata]\n"
@@ -641,6 +641,7 @@ int main(int argc, char** argv)
 	stdfs::path spu_verify_image;
 	stdfs::path spu_overlay_catalog;
 	stdfs::path spu_entry_catalog;
+	bool allow_uncompiled_spu_entries = false;
 	stdfs::path spu_program_catalog;
 	std::string byte_signature;
 	bool search_zlib_streams = false;
@@ -708,6 +709,7 @@ int main(int argc, char** argv)
 		else if (arg == "--verify-image" && i + 1 < argc && cmd == "spu-ir") spu_verify_image = argv[++i];
 		else if (arg == "--overlay-catalog" && i + 1 < argc && cmd == "spu-ir") spu_overlay_catalog = argv[++i];
 		else if (arg == "--entry-catalog" && i + 1 < argc && cmd == "spu-ir") spu_entry_catalog = argv[++i];
+		else if (arg == "--allow-uncompiled-entries" && cmd == "spu-ir") allow_uncompiled_spu_entries = true;
 		else if (arg == "--program-catalog" && i + 1 < argc && cmd == "spu-ir") spu_program_catalog = argv[++i];
 		else if (arg == "--match-opcode" && i + 1 < argc && cmd == "spu-ir")
 		{
@@ -1282,6 +1284,7 @@ int main(int argc, char** argv)
 			clean_exit(1);
 		}
 		std::vector<u32> pending(spu_entries.begin(), spu_entries.end());
+		std::vector<u32> failed_entries;
 		const auto enqueue = [&](u32 target)
 		{
 			if (decodes_at(target) && spu_entries.insert(target).second)
@@ -1292,6 +1295,9 @@ int main(int argc, char** argv)
 		for (size_t i = 0; i < pending.size(); ++i)
 		{
 			const u32 pc = pending[i];
+			const usz previous_overlay_size = overlay_entries.size();
+			const usz previous_program_size = program_catalog.size();
+			const u32 previous_overlay_extent = overlay_extent;
 			std::map<u32, std::vector<u32>> targets;
 			std::vector<u32> dispatch_targets;
 			auto program = compiler->analyse(local_store.data(), pc, follow_spu_targets ? &targets : nullptr,
@@ -1329,7 +1335,13 @@ int main(int argc, char** argv)
 			if (program.data.empty() || !compiler->compile(std::move(program)))
 			{
 				std::cerr << "[spu-ir] compilation failed for " << input_path << " at LS PC 0x" << std::hex << pc << "\n";
-				clean_exit(1);
+				if (!allow_uncompiled_spu_entries)
+					clean_exit(1);
+				overlay_entries.resize(previous_overlay_size);
+				program_catalog.resize(previous_program_size);
+				overlay_extent = previous_overlay_extent;
+				failed_entries.push_back(pc);
+				continue;
 			}
 			for (const auto& [block, exits] : targets)
 			{
@@ -1343,6 +1355,8 @@ int main(int argc, char** argv)
 				enqueue(target);
 			}
 		}
+		for (u32 pc : failed_entries)
+			spu_entries.erase(pc);
 		if (!spu_overlay_catalog.empty())
 		{
 			const auto data = overlay_base && !overlay_entries.empty()
