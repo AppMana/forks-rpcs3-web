@@ -2,9 +2,7 @@
 #include <unordered_map>
 #include "Utilities/JIT.h"
 #include "Utilities/date_time.h"
-#ifndef RPCS3_WEB
 #include "Utilities/FrameTiming.h"
-#endif
 #include "Emu/Memory/vm.h"
 #include "Emu/Memory/vm_ptr.h"
 #include "Emu/Memory/vm_reservation.h"
