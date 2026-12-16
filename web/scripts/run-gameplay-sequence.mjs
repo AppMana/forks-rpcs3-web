@@ -8,6 +8,8 @@
 // --probe <gameplay-summary.json> checks three 3D intervals after the initial
 // flip. This includes renderer startup, so it intentionally has no FPS verdict.
 // RPCS3_TITLE_AOT_DIR selects all bundles from an inventory under web/public.
+// RPCS3_GAMEPLAY_MIN_DRAW_COVERAGE requires this fraction of measured flips
+// to have an individually observed interval at or above the draw threshold.
 import { spawn } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -86,6 +88,10 @@ const gameplayStartFlip = Number(process.env.RPCS3_GAMEPLAY_START_FLIP ?? 0);
 const gameplayEndFlip = process.env.RPCS3_GAMEPLAY_END_FLIP === undefined ? Infinity : Number(process.env.RPCS3_GAMEPLAY_END_FLIP);
 const menuRetryUntil = Number(process.env.RPCS3_GAMEPLAY_MENU_RETRY_UNTIL ?? 3340);
 const minimumFps = Number(process.env.RPCS3_GAMEPLAY_MIN_FPS ?? 0);
+const minimumDrawCoverage = Number(process.env.RPCS3_GAMEPLAY_MIN_DRAW_COVERAGE ?? 0);
+if (!Number.isFinite(minimumDrawCoverage) || minimumDrawCoverage < 0 || minimumDrawCoverage > 1) {
+  throw new Error("RPCS3_GAMEPLAY_MIN_DRAW_COVERAGE must be between 0 and 1");
+}
 const minimumGameplayFlips = Number(process.env.RPCS3_GAMEPLAY_MIN_FLIPS ?? 1);
 if (!Number.isSafeInteger(gameplayStartFlip) || gameplayStartFlip < 0) {
   throw new Error("Expected a nonnegative gameplay start flip");
@@ -208,7 +214,8 @@ const gameplayElapsedMs = lastGameplay ? lastGameplay.hostTimeMs - beforeGamepla
 const pct = q => percentile(intervals, q);
 const mean = gameplayFlips ? gameplayElapsedMs / gameplayFlips : null;
 const fps = probe || mean === null ? null : 1000 / mean;
-const meetsGameplayTarget = gameplayFlips >= minimumGameplayFlips && (probe
+const drawCoverage = gameplayFlips ? drawActiveIntervals / gameplayFlips : 0;
+const meetsGameplayTarget = gameplayFlips >= minimumGameplayFlips && drawCoverage >= minimumDrawCoverage && (probe
   ? beforeGameplay?.emuFlipId === 1 && gameplay.length === 3 &&
     gameplay.every(({ emuFlipId, dpf }, index) => emuFlipId === index + 2 && dpf >= gameplayAnchor)
   : fps !== null && fps >= minimumFps);
@@ -274,6 +281,7 @@ const summary = {
     thresholdPerFlip: gameplayAnchor,
     observedIntervals: intervals.length,
     intervalsAtOrAboveThreshold: drawActiveIntervals,
+    coverage: drawCoverage,
   },
   gameplayElapsedMs,
   hostCpuPressure: report.acceptance?.hostCpuPressure,
@@ -317,6 +325,7 @@ const summary = {
   },
   fps,
   target: { minimumFps: probe ? undefined : minimumFps, minimumGameplayFlips,
+    minimumDrawCoverage,
     minimumDrawsPerFlip: probe ? gameplayAnchor : undefined, met: meetsGameplayTarget },
 };
 await writeFile(path.join(out, "gameplay-summary.json"), JSON.stringify(summary, null, 2) + "\n");
