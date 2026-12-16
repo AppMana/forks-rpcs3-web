@@ -753,6 +753,7 @@ async function main() {
     report.shutdown = {
       stoppedCleanly: shutdown?.stoppedCleanly === true,
       stopMs: shutdown?.stopMs,
+      descriptorTimeline: shutdown?.descriptorTimeline,
     };
     let strictAotError;
     if (bundleOptions.strictAot) {
