@@ -646,6 +646,9 @@ void WebGPUDirectGSRender::on_init_thread()
 
 void WebGPUDirectGSRender::on_exit()
 {
+	// The base shutdown still services pending RSX work, including flips.
+	GSRender::on_exit();
+
 #ifdef RPCS3_WEB_JSPI
 	rpcs3_web_direct_mlaa_release();
 	release_surface_readback();
@@ -679,7 +682,6 @@ void WebGPUDirectGSRender::on_exit()
 	if (m_queue) { wgpuQueueRelease(m_queue); m_queue = nullptr; }
 	if (m_device) { wgpuDeviceRelease(m_device); m_device = nullptr; }
 	if (m_instance) { wgpuInstanceRelease(m_instance); m_instance = nullptr; }
-	GSRender::on_exit();
 }
 
 // ---------------------------------------------------------------------------------------------
