@@ -50,6 +50,10 @@ const spuBundler = fileURLToPath(new URL("./build-spu-aot-bundle.mjs", import.me
 const output = resolve(outputArg);
 const ppuRegions = args.includes("--no-ppu-regions") ? ["--no-regions"] : [];
 const ppuStores = args.includes("--inline-ppu-writes") ? ["--inline-writes"] : [];
+const ppuCodegenEnvironment = Object.fromEntries([
+  "RPCS3_PPU_BACKEND", "RPCS3_PPU_LLVM_OPT", "RPCS3_PPU_WASM_INLINE_READS",
+  "RPCS3_PPU_WASM_INLINE_WRITES", "RPCS3_PPU_WASM_TRACE_WRITE_PC",
+].filter(key => Object.hasOwn(process.env, key)).map(key => [key, process.env[key]]));
 const executable = /(?:\.(?:elf|self|spu|s?prx)|^eboot\.bin)$/i;
 const prxExecutable = /\.s?prx$/i;
 const standaloneFirmwareApps = new Set(["bdplayer", "ps1emu", "ps2emu", "pspemu", "vsh"]);
@@ -239,13 +243,12 @@ function writeLinkJson(path, value) {
 
 function readCachedPpu(moduleDir, sha1, relocatable, sourceHash) {
   try {
-    let stamp;
     try {
-      stamp = JSON.parse(readFileSync(join(moduleDir, "build-input.json"), "utf8"));
+      const stamp = JSON.parse(readFileSync(join(moduleDir, "build-input.json"), "utf8"));
+      if (stamp?.sourceHash !== sourceHash) return;
     } catch (error) {
-      if (error.code !== "ENOENT" || !adoptExistingPpu) throw error;
+      if (error.code !== "ENOENT" || !adoptExistingPpu || Object.keys(ppuCodegenEnvironment).length) throw error;
     }
-    if (stamp && stamp.sourceHash !== sourceHash) return;
     const manifest = JSON.parse(readFileSync(join(moduleDir, "manifest.json"), "utf8"));
     const policy = manifest.codegen;
     if (manifest.version !== 2 || manifest.sha1 !== sha1 || policy?.returnDispatch !== true ||
@@ -484,6 +487,7 @@ function buildTitle(scratch) {
         const codegenArgs = ["--return-dispatch", ...hleExports, ...ppuRegions, ...ppuStores];
         const sourceHash = createHash("sha256").update(JSON.stringify({
           hash, sha1, relocatable, compiler, compilerSize, compilerModified, codegenArgs,
+          environment: Object.keys(ppuCodegenEnvironment).length ? ppuCodegenEnvironment : undefined,
         })).digest("hex");
         let manifest = readCachedPpu(moduleDir, sha1, relocatable, sourceHash);
         if (!manifest) {
