@@ -176,7 +176,9 @@ function summarizeReportJson(data, opts) {
     const probe = nativeReport.stateProbe ?? nativeReport.flips?.stateProbe;
     const expected = Object.entries(probe?.debugWords ?? {});
     if (!Number.isSafeInteger(probe?.emuFlipId) || !expected.length) throw new Error("Native reference has no state probe");
-    const browser = (frames.length ? frames : [result]).find(({ emuFlipId }) => emuFlipId === probe.emuFlipId)?.debugWords ?? {};
+    const browserSample = Object.hasOwn(result.shutdown ?? {}, "stateProbe") ? result.shutdown.stateProbe
+      : (frames.length ? frames : [result]).find(({ emuFlipId }) => emuFlipId === probe.emuFlipId);
+    const browser = browserSample?.emuFlipId === probe.emuFlipId ? browserSample.debugWords ?? {} : {};
     const differences = expected.flatMap(([address, native]) => {
       const observed = browser[address];
       if (Number.isInteger(native) && Number.isInteger(observed) && observed === native) return [];

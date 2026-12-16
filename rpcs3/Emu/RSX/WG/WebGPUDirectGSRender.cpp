@@ -27,6 +27,46 @@
 
 extern volatile u32 g_rpcs3_web_spawn_pending[3];
 
+static std::mutex g_web_state_probe_mutex;
+static std::string g_web_state_probe_result;
+
+extern "C" EMSCRIPTEN_KEEPALIVE bool rpcs3_web_state_probe_configure(u32 frame, const u32* addresses, u32 count)
+{
+	if (!frame || !count || count > 64 || std::any_of(addresses, addresses + count, [](u32 address) { return address % sizeof(u32); }))
+		return false;
+	{
+		const std::lock_guard lock(g_web_state_probe_mutex);
+		g_web_state_probe_result.clear();
+	}
+	utils::frame_timing::set_probe(frame, [frame, words = std::vector<u32>(addresses, addresses + count)]
+	{
+		std::string result = fmt::format(R"({"emuFlipId":%u,"debugWords":{)", frame);
+		bool first = true;
+		for (const u32 address : words)
+		{
+			be_t<u32> value{};
+			fmt::append(result, R"(%s"0x%x":)", first ? "" : ",", address);
+			if (vm::try_access(address, &value, sizeof(value), false))
+				fmt::append(result, "%u", +value);
+			else
+				result += "null";
+			first = false;
+		}
+		result += "}}";
+		const std::lock_guard lock(g_web_state_probe_mutex);
+		g_web_state_probe_result = std::move(result);
+	});
+	return true;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE const char* rpcs3_web_state_probe_report()
+{
+	static thread_local std::string result;
+	const std::lock_guard lock(g_web_state_probe_mutex);
+	result = g_web_state_probe_result;
+	return result.empty() ? "null" : result.c_str();
+}
+
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_frame_timing_set_waits_only(int enabled)
 {
 	utils::frame_timing::waits_only.store(enabled != 0, std::memory_order_relaxed);

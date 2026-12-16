@@ -22,6 +22,7 @@ let watchAddress = 0;
 let watchSpuDmaAddress = 0;
 let watchSpuDmaLs;
 let descriptorTraceEnabled = false;
+let stateProbeEnabled = false;
 
 function setSpuDmaWatch(armed) {
   if (watchSpuDmaLs !== undefined) module._rpcs3_web_set_spu_dma_watch_ls?.(armed ? watchSpuDmaLs : 0xffffffff);
@@ -861,6 +862,8 @@ scope.addEventListener("message", async (event) => {
       const descriptorTimeline = descriptorTraceEnabled && module?._rpcs3_web_spu_dispatch_profile_report
         ? JSON.parse(module.ccall("rpcs3_web_spu_dispatch_profile_report", "string", [], [])).descriptorTimeline
         : undefined;
+      const stateProbe = stateProbeEnabled && module
+        ? JSON.parse(module.ccall("rpcs3_web_state_probe_report", "string", [], [])) : undefined;
       const liveThreadNames = module ? module.ccall("rpcs3_web_live_thread_names", "string", [], []).split("\n").filter(Boolean) : [];
       const keepRuntime = event.data.keepRuntime === true && stoppedCleanly;
       if (!keepRuntime) module?.PThread?.terminateAllThreads();
@@ -873,6 +876,7 @@ scope.addEventListener("message", async (event) => {
         savestateBytes,
         spuDmaCapture,
         descriptorTimeline,
+        stateProbe,
         mlaaFramebufferCapture,
         mlaaFramebufferGuestAddress,
         stopMs: performance.now() - stopStartedAt,
@@ -1359,13 +1363,31 @@ scope.addEventListener("message", async (event) => {
       if (!enableSlices) startup.spuExecutionSlices = false;
     }
     const waitsOnly = event.data.frameTiming === "waits";
-    collectFrameTiming = benchmark || event.data.frameTiming === true || waitsOnly;
+    const probeFrame = event.data.capture?.hashFrame;
+    stateProbeEnabled = Boolean(probeFrame && debugAddresses.length);
+    collectFrameTiming = benchmark || event.data.frameTiming === true || waitsOnly || stateProbeEnabled;
     if (collectFrameTiming) {
       if (waitsOnly && !module._rpcs3_web_frame_timing_set_waits_only) {
         throw new Error("Waits-only frame timing requires a JSPI core with wait timing support");
       }
       module._rpcs3_web_frame_timing_set_waits_only?.(waitsOnly ? 1 : 0);
       module.ccall("rpcs3_web_frame_timing_start", null, [], []);
+    }
+    if (stateProbeEnabled) {
+      if (!module._rpcs3_web_state_probe_configure) throw new Error("This core does not support flip-time state probes");
+      if (debugAddresses.length > 64 || debugAddresses.some(address => !Number.isInteger(address) || address < 0 || address > 0xfffffffc || address % 4)) {
+        throw new Error("Expected up to 64 aligned guest word addresses for the flip-time state probe");
+      }
+      const addressList = module._malloc(debugAddresses.length * 4) >>> 0;
+      if (!addressList) throw new Error("Could not allocate the flip-time state probe");
+      try {
+        module.HEAPU32.set(debugAddresses, addressList >>> 2);
+        if (!module._rpcs3_web_state_probe_configure(probeFrame, addressList, debugAddresses.length)) {
+          throw new Error("The core rejected the flip-time state probe");
+        }
+      } finally {
+        module._free(addressList);
+      }
     }
     if (benchmark || spuProfileStartFlip === 0) {
       module.ccall("rpcs3_web_spu_dispatch_profile_enable", null, [], []);

@@ -156,6 +156,13 @@ namespace utils::frame_timing
 		enabled.store(true, std::memory_order_release);
 	}
 
+	inline void set_probe(std::uint32_t at_frame, std::function<void()> on_probe)
+	{
+		std::lock_guard lock(mutex);
+		probe_frame = at_frame;
+		probe = std::move(on_probe);
+	}
+
 	// Return a one-shot capture request after the configured guest flip.
 	inline bool note_flip(std::uint64_t vblank_count)
 	{
