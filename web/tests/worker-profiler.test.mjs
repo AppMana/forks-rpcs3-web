@@ -228,6 +228,13 @@ describe("benchmark accounting", () => {
         totalSamples: 4,
         callers: [{ caller: "host", samples: 4 }],
       });
+      const ranking = execFileSync(process.execPath, [indexer, target, "--cpu-report", report,
+        "--gameplay-start-flip", "1", "--gameplay-end-flip", "4", "--min-flip-ms", "33"],
+      { encoding: "utf8" });
+      expect(JSON.parse(ranking)).toMatchObject({
+        totalSamples: 4,
+        topFunctions: [{ name: "guest", samples: 4, pct: 100 }],
+      });
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

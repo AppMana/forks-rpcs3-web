@@ -312,11 +312,11 @@ export function callersOf(profile, name, limit = 8, {
 // unmerged, an interpreter helper called from four opcodes reads as four small entries. Waiting is
 // excluded unless asked for, and percentages are over what is included — a worker that spends its
 // life in a futex would otherwise report nothing but the futex.
-export function selfTime(profile, limit = 25, { includeWaits = false, includeUnknown = false, excludeSpinWaits = false, lastSeconds = 0, trailingSeconds = 0, startTimeUs, endTimeUs } = {}) {
+export function selfTime(profile, limit = 25, { includeWaits = false, includeUnknown = false, excludeSpinWaits = false, lastSeconds = 0, trailingSeconds = 0, startTimeUs, endTimeUs, sampleIds } = {}) {
   const byId = new Map(profile.nodes.map((node) => [node.id, node]));
   const merged = new Map();
   let total = 0;
-  for (const id of windowed(profile, lastSeconds, trailingSeconds, startTimeUs, endTimeUs)) {
+  for (const id of sampleIds ?? windowed(profile, lastSeconds, trailingSeconds, startTimeUs, endTimeUs)) {
     const node = byId.get(id);
     if (!node) continue;
     const { functionName, url } = node.callFrame;

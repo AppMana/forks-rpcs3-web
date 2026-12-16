@@ -15,6 +15,7 @@
 //   node web/scripts/query-profile.mjs run.cpuprofile --search "cellGcm|sys_lwmutex|spu_"
 //   node web/scripts/query-profile.mjs run.cpuprofile --callers "rpcs3_hle_call" --depth 3
 //   node web/scripts/query-profile.mjs report.json --gameplay-anchor-dpf 300 --gameplay-start-flip 3340
+//   Add --min-flip-ms or --max-flip-ms to compare RSX phases on selected intervals.
 //   node web/scripts/query-profile.mjs report.json --thread-snapshot --search "RSX|SPU|sys_lwmutex"
 //   node web/scripts/query-profile.mjs report.json --replay-options
 //   node web/scripts/query-profile.mjs report.json --debug-words --gameplay-start-flip 4601 --top 3
@@ -341,17 +342,21 @@ function summarizeReportJson(data, opts) {
   const longestSemaphoreByAddress = new Map();
   const timedIntervals = [];
   const vblanksBetweenFlips = {};
+  const filterIntervals = opts.minFlipMs !== undefined || opts.maxFlipMs !== undefined;
   for (const timing of result.flipTimings ?? []) {
     if (!lastGameplay || timing.emuFlipId < flip(beforeGameplay) || timing.emuFlipId > flip(lastGameplay)) continue;
     if (!Number.isFinite(timing.hostTimeMs) || (previousTiming &&
       (timing.emuFlipId !== previousTiming.emuFlipId + 1 || timing.hostTimeMs <= previousTiming.hostTimeMs))) {
       completeTiming = false;
     }
-    if (previousTiming?.emuFlipId === timing.emuFlipId - 1 && timing.hostTimeMs > previousTiming.hostTimeMs) {
-      timedIntervals.push({ flip: timing.emuFlipId, durationMs: timing.hostTimeMs - previousTiming.hostTimeMs,
+    const adjacent = previousTiming?.emuFlipId === timing.emuFlipId - 1;
+    const durationMs = adjacent ? timing.hostTimeMs - previousTiming.hostTimeMs : NaN;
+    const selected = durationMs > (opts.minFlipMs ?? 0) && durationMs <= (opts.maxFlipMs ?? Infinity);
+    if (selected) {
+      timedIntervals.push({ flip: timing.emuFlipId, durationMs,
         stall: timing.longestSemaphore, totalWaitUs: timing.phasesUs?.semaphoreWait });
     }
-    if (previousTiming?.emuFlipId === timing.emuFlipId - 1 &&
+    if (adjacent && (!filterIntervals || selected) &&
         Number.isSafeInteger(previousTiming.vblankCount) && Number.isSafeInteger(timing.vblankCount) &&
         timing.vblankCount >= previousTiming.vblankCount) {
       const count = timing.vblankCount - previousTiming.vblankCount;
@@ -363,7 +368,7 @@ function summarizeReportJson(data, opts) {
       continue;
     }
     if (timing.emuFlipId === flip(lastGameplay)) closingTime = timing.hostTimeMs;
-    if (!timing.phasesUs) continue;
+    if (!timing.phasesUs || (filterIntervals && !selected)) continue;
     timedFlips++;
     const stall = timing.longestSemaphore;
     if (Number.isInteger(stall?.address) && stall.durationUs > 0) {
@@ -439,6 +444,7 @@ function summarizeReportJson(data, opts) {
     ...(timedFlips ? {
       rsxTiming: { mode: data.options?.frameTiming === "waits" ? "waits" : "detailed",
         timedFlips, expectedFlips: gameplayFlips, dropped: result.timingDrops,
+        ...(filterIntervals ? { minFlipMs: opts.minFlipMs, maxFlipMs: opts.maxFlipMs } : {}),
         ...(timedIntervals.length ? {
           intervalCount: timedIntervals.length,
           intervalMs: { p50: intervalPercentile(0.5), p95: intervalPercentile(0.95), p99: intervalPercentile(0.99) },
@@ -455,7 +461,7 @@ function summarizeReportJson(data, opts) {
           .map(({ address, flips, durationUs, maxUs, maxFlip }) => ({
             address: `0x${address.toString(16)}`, flips, durationUs: Math.round(durationUs), maxUs: Math.round(maxUs), maxFlip,
           })) } : {}),
-        ...(!probe && measuredMs !== undefined ? { flipFps: Number((1000 * gameplayFlips / measuredMs).toFixed(2)) } : {}),
+        ...(!probe && !filterIntervals && measuredMs !== undefined ? { flipFps: Number((1000 * gameplayFlips / measuredMs).toFixed(2)) } : {}),
         meanUs: Object.fromEntries([...rsxPhases].map(([phase, duration]) => [phase, Math.round(duration / timedFlips)])) },
     } : {}),
     dpfMax: data.gameplay?.dpfMax ?? gameplaySummary?.dpfMax ?? maxDpf,
@@ -532,10 +538,7 @@ function analyzeCpuProfile(profile, label, opts, targetInfo) {
 
   let rows = selfTime(profile, opts.combineWorkers ? Infinity : 500, {
     excludeSpinWaits: opts.category !== "spin_wait",
-    lastSeconds: opts.windowSec,
-    trailingSeconds: opts.trailingSec,
-    startTimeUs,
-    endTimeUs,
+    sampleIds: samples,
   });
 
   if (opts.category === "spin_wait") {
