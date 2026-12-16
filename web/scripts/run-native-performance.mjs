@@ -34,7 +34,9 @@ if (perfFromFrame) {
   await writeFile(progressFile, JSON.stringify({ frame: 0 }));
   args.push("--benchmark-progress", progressFile);
 }
-if (process.env.RPCS3_INPUT_TRACE) args.push("--input-trace", path.resolve(process.env.RPCS3_INPUT_TRACE));
+const inputTracePath = process.env.RPCS3_INPUT_TRACE && path.resolve(process.env.RPCS3_INPUT_TRACE);
+const inputEntries = inputTracePath ? JSON.parse(await readFile(inputTracePath, "utf8")).entries : [];
+if (inputTracePath) args.push("--input-trace", inputTracePath);
 const captureFrame = Number(process.env.RPCS3_CAPTURE_RSX_FRAME || 0);
 const stateFrame = process.env.RPCS3_STATE_PROBE_FRAME;
 if (stateFrame) args.push("--benchmark-state-frame", stateFrame, "--benchmark-state-addresses", process.env.RPCS3_DEBUG_ADDRESSES ?? "");
@@ -172,6 +174,12 @@ try {
       sha256: createHash("sha256").update(capture).digest("hex") };
   }
   if (report.exit.code !== 0 || !report.flips.frames.length) throw new Error("native benchmark did not finish with guest frames");
+  const finalFlip = report.flips.frames.at(-1).emuFlipId;
+  const inputEntriesDue = inputEntries.filter(({ frame }) => frame < finalFlip).length;
+  report.replayInput = { due: inputEntriesDue, applied: report.flips.inputEntriesApplied };
+  if (inputEntriesDue && !(report.flips.inputEntriesApplied >= inputEntriesDue)) {
+    throw new Error(`Native replay applied ${report.flips.inputEntriesApplied ?? "an unknown number of"} input entries, expected at least ${inputEntriesDue}`);
+  }
 } catch (error) {
   report.failures.push(error.stack);
   process.exitCode = 1;

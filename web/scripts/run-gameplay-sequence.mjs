@@ -230,8 +230,12 @@ const saved = typeof report.result?.shutdown?.savestatePath === "string" &&
   report.result.shutdown.savestatePath.length > 0 && report.result.shutdown.savestateBytes > 0;
 const lastProgress = report.result?.events?.findLast((event) => event.type === "runtime-progress");
 const spursJobChainHleCreations = list.at(-1)?.spursJobChainHleCreations ?? null;
+const finalReplayFlip = list.at(-1)?.emuFlipId ?? 0;
+const inputEntriesDue = replayInputs?.filter(({ frame }) => frame < finalReplayFlip).length ?? 0;
+const inputEntriesApplied = list.at(-1)?.padScheduleApplied ?? null;
+const replayInputVerified = inputEntriesDue === 0 || inputEntriesApplied >= inputEntriesDue;
 const verifiedSpursControl = env.RPCS3_SPURS_JOB_CHAIN_HLE !== "0" || spursJobChainHleCreations === 0;
-const runtimeOk = code === 0 && verifiedSpursControl &&
+const runtimeOk = code === 0 && verifiedSpursControl && replayInputVerified &&
   (env.RPCS3_STRICT_AOT !== "1" || strictAotVerified) && (env.RPCS3_SAVE_STATE !== "1" || saved);
 const wallMs = Math.round(performance.now() - startedAt);
 const sampleReadyMs = lastGameplay ? Math.round(lastGameplay.hostTimeMs - performance.timeOrigin - startedAt) : undefined;
@@ -269,6 +273,9 @@ const summary = {
   } : undefined,
   traceEntries: replayInputs?.length,
   inputTrace: tracePath,
+  inputEntriesDue,
+  inputEntriesApplied,
+  replayInputVerified,
   gameplayFrames: gameplay.length,
   gameplayFlips,
   gameplayDraws: Math.round(gameplayDraws),
