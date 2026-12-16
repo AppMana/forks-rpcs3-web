@@ -774,6 +774,13 @@ static atomic_t<bool> g_spu_web_dispatch_profile{false};
 static constexpr bool g_spu_web_cache_profile_enabled = false;
 static atomic_t<bool> g_spu_web_dispatch_cache{true};
 static atomic_t<bool> g_spu_web_execution_slices{true};
+static atomic_t<bool> g_spu_web_single_block{false};
+#ifdef RPCS3_WEB_JSPI
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_single_block(u32 enabled)
+{
+	g_spu_web_single_block.release(enabled != 0);
+}
+#endif
 
 struct spu_web_chain_span { u32 begin, end, runner, profile_runner, wgsl_runner; const u32* region_runners; bool region_handoff; };
 static std::array<spu_web_chain_span, 64> g_spu_web_chain_spans{};
@@ -3573,6 +3580,15 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 	// published index at or below it is placed here
 	u32 hot_placed = rpcs3_web_spu_hot_sync();
 	u32 last_dispatch_entry = SPU_LS_SIZE;
+	const bool single_block = g_spu_web_single_block.load();
+	const bool capture_dispatch = g_spu_web_capture_mode.load() == spu_web_capture_mode::fault;
+	struct
+	{
+		u32 opcode = 0;
+		u32 exit = 0;
+		u32 blocks = 0;
+		u32 reason = umax;
+	} last_dispatch;
 #ifdef RPCS3_WEB_JSPI
 	// GPU-eligible kernels write only GPRs and the PC. Keep that result provisional
 	// until the current local-store image passes a prebuilt Wasm continuation's verifier.
@@ -3800,6 +3816,7 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 				// A program whose local-store verification fails increments block_failure and returns
 				// through spu_dispatch; any other return means it ran, whatever it did to pc.
 				const u32 pc_before = spu.pc;
+				const u32 opcode_before = capture_dispatch ? +spu._ref<be_t<u32>>(pc_before) : 0;
 				bool ran = false;
 				bool chained = false;
 
@@ -3843,7 +3860,7 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 					}
 					// Once the watched value is present, identify the AOT block that changes it.
 					const bool observe_store = watch_armed && g_spu_web_capture_dma_state.load() != 2;
-					if (last_chain_span && !observe_call && !observe_store)
+					if (!single_block && last_chain_span && !observe_call && !observe_store)
 					{
 						const auto& span = *last_chain_span;
 						candidate_cache.set_direct_target(pc_before, index);
@@ -3995,9 +4012,14 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 				}
 				u32 completed_blocks = chained ? chain.completed : 1;
 				bool interpret_tail = chained ? (chain.reason == SPU_CHAIN_INTERPRET) : (spu.pc == pc_before);
-				if (ran && completed_blocks) last_dispatch_entry = pc_before;
+				if (ran && completed_blocks)
+				{
+					last_dispatch_entry = pc_before;
+					if (capture_dispatch)
+						last_dispatch = {opcode_before, spu.pc, completed_blocks, chained ? chain.reason : umax};
+				}
 
-				if (!observe_call && (!chained || chain.reason == SPU_CHAIN_OTHER_MODULE) && ran && cache_dispatch && !interpret_tail)
+				if (!single_block && !observe_call && (!chained || chain.reason == SPU_CHAIN_OTHER_MODULE) && ran && cache_dispatch && !interpret_tail)
 				{
 					const u32 budget = web_slice_enabled ? std::min<u32>(1024, 65536 - web_slice_iterations) : 1024;
 					for (u32 n = completed_blocks; n < budget; ++n)
@@ -4015,6 +4037,7 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 						if (chain_spans && next_index < hot_base) break;
 						if (next_index >= hot_base && next_index > hot_placed) [[unlikely]] break;
 						const u64 step_failures = spu.block_failure;
+						const u32 step_opcode = capture_dispatch ? +spu._ref<be_t<u32>>(step_pc) : 0;
 						reinterpret_cast<spu_web_aot_func_t>(static_cast<uptr>(next_index))(&spu, ls_ptr, 0);
 #ifdef RPCS3_WEB_JSPI
 						check_watched_instruction("prebuilt Wasm", step_pc);
@@ -4028,6 +4051,8 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 						}
 						if constexpr (g_spu_web_cache_profile_enabled) ++candidate_cache.observations.preferred_hits;
 						last_dispatch_entry = step_pc;
+						if (capture_dispatch)
+							last_dispatch = {step_opcode, spu.pc, 1, umax};
 						completed_blocks++;
 						if (profile_dispatch) attempts++;
 						if (next_index >= hot_base) spu_web_note_hot_dispatch(next_index - hot_base, stats_slot);
@@ -4131,6 +4156,12 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 				(watch == umax || watch == spu.pc) && (opcode == umax || opcode == live_word);
 			if (fault_capture || live_capture || (!capture_ls_write && spu.pc == watch && opcode == live_word))
 			{
+				if (fault_capture && last_dispatch_entry < SPU_LS_SIZE)
+				{
+					std::fprintf(stderr, "RPCS3 Web SPU preceding dispatch: thread=0x%x entry=0x%05x opcode_before=0x%08x opcode_now=0x%08x exit=0x%05x blocks=%u reason=%u\n",
+						spu.id, last_dispatch_entry, last_dispatch.opcode, +spu._ref<be_t<u32>>(last_dispatch_entry),
+						last_dispatch.exit, last_dispatch.blocks, last_dispatch.reason);
+				}
 				// An SPU can generate or relocate instructions after DMA. Preserve
 				// the matching local-store window when no DMA source was observed.
 				spu_web_capture_local_store(spu, spu.pc, fault_capture || live_capture ? SPU_LS_SIZE : 0x4000);

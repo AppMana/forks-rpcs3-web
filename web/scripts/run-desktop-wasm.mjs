@@ -142,6 +142,7 @@ function parseArgs(argv) {
     else if (a === "--no-spu-execution-slices") opts.spuExecutionSlices = false;
     else if (a === "--spu-mlaa-mode" && argv[i + 1]) opts.spuMlaaMode = argv[++i];
     else if (a === "--no-spurs-job-chain-hle") opts.spursJobChainHle = false;
+    else if (a === "--spu-single-block") opts.spuSingleBlock = true;
     else if (a === "--spu-wgsl-min-prefix" && argv[i + 1] !== undefined) opts.spuWgslMinPrefix = Number(argv[++i]);
     else if (a === "--spu-profile-start-flip" && argv[i + 1] !== undefined) {
       const flip = Number(argv[++i]);
@@ -496,6 +497,7 @@ async function main() {
       spuExecutionSlices: opts.spuExecutionSlices,
       spuMlaaMode: bundleOptions.spuMlaaMode,
       spursJobChainHle: opts.spursJobChainHle,
+      spuSingleBlock: opts.spuSingleBlock,
       spuWgslMinPrefix: opts.spuWgslMinPrefix,
       spuProfileStartFlip: opts.spuProfileStartFlip,
       wasmRegions: opts.wasmRegions,

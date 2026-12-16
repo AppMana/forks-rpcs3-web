@@ -1209,6 +1209,11 @@ scope.addEventListener("message", async (event) => {
       throw new Error("This core does not support the SPURS job-chain AOT control");
     }
     module._rpcs3_web_set_spurs_job_chain_hle?.(event.data.spursJobChainHle === false ? 0 : 1);
+    if (event.data.spuSingleBlock === true && !module._rpcs3_web_set_spu_single_block) {
+      throw new Error("This core does not support single-block SPU AOT dispatch");
+    }
+    module._rpcs3_web_set_spu_single_block?.(event.data.spuSingleBlock === true ? 1 : 0);
+    if (event.data.spuSingleBlock === true) startup.spuSingleBlock = true;
     module._rpcs3_web_direct_set_submit_draws?.(event.data.directSubmitDraws ?? 0);
     if (module._rpcs3_web_mlaa_set_verify_bundle) {
       module.ccall("rpcs3_web_mlaa_set_verify_bundle", null, ["string"], [event.data.mlaaVerifyBundle ?? ""]);
