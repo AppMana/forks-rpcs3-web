@@ -1670,7 +1670,7 @@ void spursTasksetOnTaskExit(spu_thread& spu, u64 addr, u32 taskId, s32 exitCode,
 {
 	auto ctxt = spu._ptr<SpursTasksetContext>(0x2700);
 
-	std::memcpy(spu._ptr<void>(0x10000), vm::base(addr & -0x80), (addr & 0x7F) << 11);
+	std::memcpy(spu._ptr<void>(0x10000), vm::base(addr & -0x80), (addr & 0x7F) << 7);
 
 	spu.gpr[3]._u64[1] = ctxt->taskset.addr();
 	spu.gpr[4]._u32[3] = taskId;
@@ -1810,7 +1810,7 @@ void spursTasksetDispatch(spu_thread& spu)
 	}
 	else
 	{
-		if (taskset->enable_clear_ls)
+		if (taskset->enable_clear_ls & CELL_SPURS_TASKSET_CLEAR_LS)
 		{
 			std::memset(spu._ptr<void>(CELL_SPURS_TASK_TOP), 0, CELL_SPURS_TASK_BOTTOM - CELL_SPURS_TASK_TOP);
 		}

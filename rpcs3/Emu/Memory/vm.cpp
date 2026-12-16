@@ -108,10 +108,18 @@ namespace vm
 	void web_note_write_slow(u32 addr, u32 size) noexcept
 	{
 		if (!size) return;
+		__atomic_signal_fence(__ATOMIC_ACQ_REL);
 		const u32 first = addr >> 12;
-		const u32 last = static_cast<u32>((static_cast<u64>(addr) + size - 1) >> 12);
+		const u64 end = static_cast<u64>(addr) + size;
+		const u32 last = static_cast<u32>((end - 1) >> 12);
 		for (u32 page = first; page <= last && page < 0x100000; page++)
 		{
+			if (g_pages[page].load() & page_executable) [[unlikely]]
+			{
+				const u32 start = std::max(addr, page << 12);
+				const u64 stop = std::min(end, static_cast<u64>(page + 1) << 12);
+				ppu_web_code_invalidate(start, static_cast<u32>(stop - start));
+			}
 			web_note_write_page(page);
 		}
 		const u32 first_line = addr & -128u;
@@ -271,7 +279,7 @@ namespace vm
 			if (is_write)
 			{
 				std::memcpy(guest, bytes + offset, chunk);
-				web_note_write_page(current >> 12);
+				web_note_write(current, chunk);
 			}
 			else
 			{
@@ -870,7 +878,7 @@ namespace vm
 		return nullptr;
 	}
 
-	u64 reservation_lock_internal(u32 addr, atomic_t<u64>& res)
+	u64 reservation_lock_internal(u32 addr, atomic_t<u64>& res, u8 required_page_flags)
 	{
 		for (u64 i = 0;; i++)
 		{
@@ -890,7 +898,7 @@ namespace vm
 			else
 			{
 				// TODO: Accurate locking in this case
-				if (!(g_pages[addr / 4096] & page_writable))
+				if ((g_pages[addr / 4096] & required_page_flags) != required_page_flags)
 				{
 					return -1;
 				}
@@ -922,7 +930,12 @@ namespace vm
 
 			if (auto cpu = get_current_cpu_thread(); cpu && cpu->state)
 			{
+				// A PPU reservation caller may still need vm::writer_lock after this retry.
+				// check_state can clear its wait flag while processing contention.
+				const bool preserve_wait = cpu->get_class() == thread_class::ppu && !!(cpu->state & cpu_flag::wait);
 				cpu->check_state();
+				if (preserve_wait)
+					cpu->state += cpu_flag::wait;
 			}
 			else if (i < 15)
 			{

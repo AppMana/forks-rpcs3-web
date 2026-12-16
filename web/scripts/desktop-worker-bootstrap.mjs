@@ -374,6 +374,19 @@ Object.defineProperty(globalThis, "navigator", {
   },
 });
 
+globalThis.rpcs3InstallDesktopGpu = async () => {
+  if (navigator.gpu) return;
+  const dawnUrl = pathToFileURL(path.join(publicDir, "..", "node_modules", "webgpu", "index.js"));
+  globalThis.process = savedProcess;
+  try {
+    const { create, globals } = await import(dawnUrl.href);
+    Object.assign(globalThis, globals);
+    navigator.gpu = create([]);
+  } finally {
+    globalThis.process = undefined;
+  }
+};
+
 globalThis.XMLHttpRequest = class XMLHttpRequest {
   open(_method, url, asyncFlag = true) {
     this._url = url;

@@ -41,9 +41,8 @@ namespace wasm_codegen
 		return false;
 	}
 
-	// Mark PPU runtime helper declarations and block arguments as non-capturing so LLVM BasicAA
-	// proves that guest memory helpers (@rpcs3_web_vm_read*_raw / @rpcs3_web_vm_write*_raw)
-	// cannot alias %1 (ppu_thread*) or %0 (AOT dispatch table).
+	// Keep the PPU ABI pointer attributes. Guest VM helpers share memory
+	// with direct Wasm accesses and HLE, including before inline lowering.
 	inline void mark_nocapture_helpers(llvm::Module& module)
 	{
 		auto& ctx = module.getContext();
@@ -61,18 +60,13 @@ namespace wasm_codegen
 					fn.addParamAttr(0, nocap);
 				}
 				if (name == "rpcs3_web_vm_read8_raw" || name == "rpcs3_web_vm_read16_raw"
-					|| name == "rpcs3_web_vm_read32_raw" || name == "rpcs3_web_vm_read64_raw")
-				{
-					fn.addFnAttr(llvm::Attribute::NoUnwind);
-					fn.addFnAttr(llvm::Attribute::WillReturn);
-					fn.setMemoryEffects(llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
-				}
-				if (name == "rpcs3_web_vm_write8_raw" || name == "rpcs3_web_vm_write16_raw"
+					|| name == "rpcs3_web_vm_read32_raw" || name == "rpcs3_web_vm_read64_raw"
+					|| name == "rpcs3_web_vm_write8_raw" || name == "rpcs3_web_vm_write16_raw"
 					|| name == "rpcs3_web_vm_write32_raw" || name == "rpcs3_web_vm_write64_raw")
 				{
 					fn.addFnAttr(llvm::Attribute::NoUnwind);
 					fn.addFnAttr(llvm::Attribute::WillReturn);
-					fn.setMemoryEffects(llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+					fn.setMemoryEffects(llvm::MemoryEffects::unknown());
 				}
 				continue;
 			}
@@ -184,6 +178,7 @@ namespace wasm_codegen
 			llvm::Value* target_pc_val = nullptr;
 			llvm::CallInst* indirect_musttail_call = nullptr;
 			llvm::CallInst* direct_stub_call = nullptr;
+			const sce_stub_entry* direct_stub_target = nullptr;
 			const sce_stub_entry* target_stub = nullptr;
 
 			for (auto& bb : function)
@@ -200,7 +195,7 @@ namespace wasm_codegen
 								if (const auto* st = lookup_sce_stub_in(stubs, callee_pc))
 								{
 									direct_stub_call = call;
-									target_stub = st;
+									direct_stub_target = st;
 								}
 							}
 						}
@@ -224,10 +219,16 @@ namespace wasm_codegen
 					else if (field == 166 && store->getValueOperand()->getType()->isIntegerTy(32)
 						&& llvm::isa<llvm::ReturnInst>(bb.getTerminator()))
 					{
-						bailout_bb = &bb;
-						cia_store = store;
 						context_ty = gep->getSourceElementType();
-						target_pc_val = store->getValueOperand();
+						// Local compiled calls also store CIA before returning.
+						// Their musttail call owns the return edge.
+						const auto* tail = llvm::dyn_cast_or_null<llvm::CallInst>(bb.getTerminator()->getPrevNode());
+						if (!tail || !tail->isMustTailCall())
+						{
+							bailout_bb = &bb;
+							cia_store = store;
+							target_pc_val = store->getValueOperand();
+						}
 					}
 				}
 			}
@@ -257,7 +258,22 @@ namespace wasm_codegen
 				// HLE fallback even when the surrounding page-test CFG does not have
 				// the caller-rewrite predecessor shape matched below.
 			}
-			else if (indirect_musttail_call && bailout_bb)
+			else if (direct_stub_call && direct_stub_target && direct_stub_target->is_direct_hle && context_ty)
+			{
+				// A translated function may have several independent exits.
+				// The direct call's target, registers, and block belong together.
+				target_stub = direct_stub_target;
+				target_pc_val = nullptr;
+				cia_store = nullptr;
+				const_lr = find_const_lr_for_call(function, direct_stub_call);
+				r0_latest = direct_stub_call->getArgOperand(4);
+				r1_latest = direct_stub_call->getArgOperand(5);
+				r2_latest = direct_stub_call->getArgOperand(6);
+				have_exact_regs = true;
+				bailout_bb = direct_stub_call->getParent();
+				direct_stub_call->eraseFromParent();
+			}
+			else if (indirect_musttail_call && bailout_bb && target_stub && target_stub->is_direct_hle)
 			{
 				auto* call_bb = indirect_musttail_call->getParent();
 				auto* slot_bb = call_bb->getSinglePredecessor();
@@ -295,16 +311,6 @@ namespace wasm_codegen
 				{
 					continue;
 				}
-			}
-			else if (!self_stub && direct_stub_call && target_stub && target_stub->is_direct_hle && context_ty)
-			{
-				const_lr = find_const_lr_for_call(function, direct_stub_call);
-				r0_latest = direct_stub_call->getArgOperand(4);
-				r1_latest = direct_stub_call->getArgOperand(5);
-				r2_latest = direct_stub_call->getArgOperand(6);
-				have_exact_regs = true;
-				bailout_bb = direct_stub_call->getParent();
-				direct_stub_call->eraseFromParent();
 			}
 
 			if (!context_ty || !bailout_bb) continue;
@@ -352,6 +358,22 @@ namespace wasm_codegen
 
 			auto* term = bailout_bb->getTerminator();
 			llvm::IRBuilder<> ir(term);
+			const auto branch_to_local_slot = [&](llvm::IRBuilder<>& builder, llvm::Value* index,
+				llvm::BasicBlock* call, llvm::BasicBlock* dispatcher)
+			{
+				auto* bounds = llvm::BasicBlock::Create(ctx, "import_table_bounds", &function);
+				auto* dispatch_context = function.getArg(3);
+				auto* callable = builder.CreateICmpULT(builder.CreateSub(index, builder.getInt32(1)), builder.getInt32(0x7fffffff));
+				builder.CreateCondBr(builder.CreateAnd(callable, builder.CreateIsNotNull(dispatch_context)), bounds, dispatcher);
+
+				// The fourth Wasm block argument starts with the initialized table span for this worker's current instance.
+				llvm::IRBuilder<> check(bounds);
+				auto* begin = check.CreateAlignedLoad(i32_ty, dispatch_context, llvm::Align(4));
+				auto* end_ptr = check.CreateGEP(check.getInt8Ty(), dispatch_context, check.getInt32(sizeof(uint32_t)));
+				auto* end = check.CreateAlignedLoad(i32_ty, end_ptr, llvm::Align(4));
+				auto* in_span = check.CreateAnd(check.CreateICmpUGE(index, begin), check.CreateICmpULT(index, end));
+				check.CreateCondBr(in_span, call, dispatcher);
+			};
 
 			// Case A: Caller of an LLE .sprx stub (!target_stub->is_direct_hle).
 			// Inline the OPD read and 1-hop dispatch into the caller so it never visits 0004YN.
@@ -416,8 +438,7 @@ namespace wasm_codegen
 				auto* tier_gep = irl2.CreateGEP(i32_ty, tier_base, slot);
 				auto* tier_idx = irl2.CreateAlignedLoad(i32_ty, tier_gep, llvm::Align(4));
 				auto* fn_idx = irl2.CreateSelect(irl2.CreateICmpEQ(bundled_idx, irl2.getInt32(0)), tier_idx, bundled_idx);
-				auto* callable = irl2.CreateICmpULT(irl2.CreateSub(fn_idx, irl2.getInt32(1)), irl2.getInt32(0x7fffffff));
-				irl2.CreateCondBr(callable, lle_c, lle_miss);
+				branch_to_local_slot(irl2, fn_idx, lle_c, lle_miss);
 
 				llvm::IRBuilder<> irlc(lle_c);
 				auto* gep_cia_hit = irlc.CreateInBoundsGEP(context_ty, function.getArg(1), {irlc.getInt32(0), irlc.getInt32(166)});
@@ -485,11 +506,17 @@ namespace wasm_codegen
 			if (direct_stub && direct_stub->is_direct_hle)
 			{
 				ensure_vm_helpers();
-				if (!cia_store)
+				const auto rebase = [&](uint32_t offset) -> llvm::Value*
 				{
-					auto* gep_cia = ir_hle.CreateInBoundsGEP(context_ty, function.getArg(1), {ir_hle.getInt32(0), ir_hle.getInt32(166)});
-					ir_hle.CreateAlignedStore(ir_hle.getInt32(direct_stub->stub_pc), gep_cia, llvm::Align(4));
-				}
+					if (!is_relocatable_wasm) return ir_hle.getInt32(offset);
+					return ir_hle.CreateAdd(ir_hle.CreateTrunc(function.getArg(2), i32_ty), ir_hle.getInt32(offset));
+				};
+				// The dispatch miss can already have committed the resolved callee's
+				// CIA. From here the context carries the caller's pre-stub registers.
+				// An interrupt or JSPI yield before the bridge resolves the import
+				// must retry the stub with those registers, including the caller's TOC.
+				auto* gep_cia = ir_hle.CreateInBoundsGEP(context_ty, function.getArg(1), {ir_hle.getInt32(0), ir_hle.getInt32(166)});
+				ir_hle.CreateAlignedStore(rebase(direct_stub->stub_pc), gep_cia, llvm::Align(4));
 				auto* bswap64 = llvm::Intrinsic::getOrInsertDeclaration(&module, llvm::Intrinsic::bswap, {i64_ty});
 				auto* toc_off = ir_hle.CreateAdd(r1_current, ir_hle.getInt64(40));
 				auto* toc_addr = ir_hle.CreateTrunc(toc_off, i32_ty);
@@ -500,7 +527,7 @@ namespace wasm_codegen
 				ir_hle.CreateAlignedStore(r0_current, gep0_pre, llvm::Align(8));
 				auto* gep2_pre = ir_hle.CreateInBoundsGEP(context_ty, function.getArg(1), {ir_hle.getInt32(0), ir_hle.getInt32(5)});
 				ir_hle.CreateAlignedStore(r2_current, gep2_pre, llvm::Align(8));
-				hle_target_arg = ir_hle.getInt32(direct_stub->faddr | 0x80000000u);
+				hle_target_arg = ir_hle.CreateOr(rebase(direct_stub->faddr), ir_hle.getInt32(0x80000000u));
 				hle_fnid_arg = direct_stub->fnid;
 			}
 			else
@@ -517,15 +544,9 @@ namespace wasm_codegen
 				function.getArg(1), hle_target_arg, ir_hle.getInt32(hle_fnid_arg), ir_hle.getInt32(const_lr)
 			}, "hle_ret_pc");
 
-			// The HLE hook may yield through JSPI and use the guest stack or TOC
-			// registers internally. Restore the caller-visible ABI registers in
-			// the generated continuation before dispatching back to guest code.
-			// The C++ boundary also restores these values, but making the lowering
-			// explicit keeps cached Wasm artifacts correct across suspension.
-			auto* gep1_post = ir_hle.CreateInBoundsGEP(context_ty, function.getArg(1), {ir_hle.getInt32(0), ir_hle.getInt32(4)});
-			ir_hle.CreateAlignedStore(r1_current, gep1_post, llvm::Align(8));
-			auto* gep2_post = ir_hle.CreateInBoundsGEP(context_ty, function.getArg(1), {ir_hle.getInt32(0), ir_hle.getInt32(5)});
-			ir_hle.CreateAlignedStore(r2_current, gep2_post, llvm::Align(8));
+			// The bridge commits the next guest context. HLE returns with the
+			// caller's registers, while an LLE import supplies the callee's TOC.
+			// Load that committed state in the continuation below.
 
 			auto* lookup1_bb = llvm::BasicBlock::Create(ctx, "hle_l1", &function);
 			auto* lookup2_bb = llvm::BasicBlock::Create(ctx, "hle_l2", &function);
@@ -583,8 +604,7 @@ namespace wasm_codegen
 			auto* tier_gep = ir2.CreateGEP(i32_ty, tier_base, slot);
 			auto* tier_idx = ir2.CreateAlignedLoad(i32_ty, tier_gep, llvm::Align(4));
 			auto* fn_idx = ir2.CreateSelect(ir2.CreateICmpEQ(bundled_idx, ir2.getInt32(0)), tier_idx, bundled_idx);
-			auto* callable = ir2.CreateICmpULT(ir2.CreateSub(fn_idx, ir2.getInt32(1)), ir2.getInt32(0x7fffffff));
-			ir2.CreateCondBr(callable, cont_bb, unwind_bb);
+			branch_to_local_slot(ir2, fn_idx, cont_bb, unwind_bb);
 
 			llvm::IRBuilder<> irc(cont_bb);
 			auto* gep_cia_cont = irc.CreateInBoundsGEP(context_ty, function.getArg(1), {irc.getInt32(0), irc.getInt32(166)});
@@ -1328,22 +1348,6 @@ namespace wasm_codegen
 			}
 		}
 		return forwarded;
-	}
-
-	inline void restore_vm_helper_memory_effects(llvm::Module& module)
-	{
-		for (auto& fn : module)
-		{
-			if (!fn.isDeclaration()) continue;
-			const auto name = fn.getName();
-			if (name == "rpcs3_web_vm_read8_raw" || name == "rpcs3_web_vm_read16_raw"
-				|| name == "rpcs3_web_vm_read32_raw" || name == "rpcs3_web_vm_read64_raw"
-				|| name == "rpcs3_web_vm_write8_raw" || name == "rpcs3_web_vm_write16_raw"
-				|| name == "rpcs3_web_vm_write32_raw" || name == "rpcs3_web_vm_write64_raw")
-			{
-				fn.setMemoryEffects(llvm::MemoryEffects::unknown());
-			}
-		}
 	}
 
 	inline llvm::BitCastInst* match_lvx_vec_cast(llvm::CallInst* call_lo, llvm::CallInst* call_hi)

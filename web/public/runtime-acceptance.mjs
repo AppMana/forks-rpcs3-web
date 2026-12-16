@@ -103,13 +103,35 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
     const workerErrors = [];
     let timingDrops = 0;
     let firstResult;
-    const timeout = setTimeout(() => {
+    let failing = false;
+    let lastProgressLog = performance.now();
+    const stopHostProfilers = async () => {
+      if (typeof window.__rpcs3BeforeShutdown === "function") {
+        try { await window.__rpcs3BeforeShutdown(); } catch (_) {}
+      }
+    };
+    let frameTimeout;
+    const clearDeadlines = () => {
+      clearTimeout(timeout);
+      clearTimeout(frameTimeout);
+    };
+    const failTimeout = async (message) => {
+      if (failing) return;
+      failing = true;
+      clearDeadlines();
+      const snapshot = await requestWorker(worker, "snapshot", "runtime-progress", 1_000);
+      await stopHostProfilers();
       worker.terminate();
-      const error = new Error("real RPCS3 runtime timed out");
+      const error = new Error(message);
+      const recentEvents = events.slice(snapshot ? -39 : -40);
+      if (snapshot) recentEvents.push(compactFrame(snapshot, false));
       error.partial = { ok: false, detail: error.message, frames, flipTimings, timingDrops,
-        events: events.slice(-40) };
+        events: recentEvents };
       reject(error);
-    }, timeoutMs);
+    };
+    const timeout = setTimeout(() => failTimeout("real RPCS3 runtime timed out"), timeoutMs);
+    const directFrameTimeoutMs = direct && Number.isFinite(options.packetTimeoutMs) && options.packetTimeoutMs > 0
+      ? options.packetTimeoutMs : 0;
     let frameRequestedAt = performance.now();
     worker.addEventListener("message", worker.__rpcs3Handler = async (event) => {
       if (event.data?.type === "worker-error") {
@@ -117,17 +139,26 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
         return;
       }
       if (event.data?.type === "runtime-fatal") {
-        clearTimeout(timeout);
+        if (failing) return;
+        failing = true;
+        clearDeadlines();
         const error = new Error(`real RPCS3 runtime failed: ${event.data.detail}; logs=${JSON.stringify(event.data.logs ?? [])}`);
         error.partial = { ok: false, detail: event.data.detail, logs: event.data.logs,
-          frames, flipTimings, timingDrops, events: events.slice(-40) };
+          frames, flipTimings, timingDrops, events: events.slice(-40), spuDmaCapture: event.data.spuDmaCapture };
+        await stopHostProfilers();
         worker.terminate();
         reject(error);
         return;
       }
-      if (event.data?.frameTimings) {
+      if (failing) return;
+      if (event.data?.frameTimings && event.data.type !== "runtime-shutdown") {
         flipTimings.push(...event.data.frameTimings.frames);
         timingDrops = event.data.frameTimings.dropped;
+      }
+      if (options.progressEvery > 0 && event.data?.type === "runtime-progress" && performance.now() - lastProgressLog >= 30_000) {
+        lastProgressLog = performance.now();
+        const { bootResult, workingSet, ppuAotDispatches, spuAotTable } = event.data;
+        console.info(`[rpcs3-progress] boot=${bootResult ?? "pending"} flip=${workingSet?.flipCounter ?? 0} captures=${frames.length} ppuAot=${ppuAotDispatches ?? 0} spuAot=${spuAotTable?.dispatches ?? 0}`);
       }
       if (event.data?.type === "runtime-capture") {
         directScratch?.getContext("2d", { willReadFrequently: false }).drawImage(event.data.bitmap, 0, 0);
@@ -147,6 +178,10 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
         return;
       }
       if (event.data?.type === "runtime-presented") { presentedFrames += 1; return; }
+      if (event.data?.type === "runtime-frame-hash") {
+        console.info("[rpcs3-frame-hash] " + JSON.stringify(event.data.hash));
+        return;
+      }
       const { packetBuffers = [], ...eventWithoutPackets } = event.data ?? {};
       const observation = compactFrame(eventWithoutPackets, requestedFrames <= 60 || events.length < 8);
       if (events.length >= 4_000) events.shift();
@@ -274,24 +309,36 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
           const finalFrame = dispatchCompletion || frameCount(frame) >= requestedFrames || Boolean(renderError)
             || (untilDraw && (frame.drawPacketCount ?? 0) > 0 && packetBuffers.length > 0);
           frames.push(compactFrame(frame, keepDetail(frames.length, finalFrame)));
+          if (options.progressEvery > 0 && frames.length % options.progressEvery === 0) {
+            lastProgressLog = performance.now();
+            console.info(`[rpcs3-progress] flip=${frame.emuFlipId} captures=${frames.length} draws=${frame.directStats?.draws ?? 0} wgsl=${frame.spuAotTable?.wgslDispatches ?? 0}`);
+          }
           firstResult ??= frames[0];
           if (!finalFrame) {
+            if (directFrameTimeoutMs) {
+              clearTimeout(frameTimeout);
+              frameTimeout = setTimeout(() => failTimeout(
+                `real RPCS3 direct renderer stalled after flip ${frame.emuFlipId ?? frames.length}`
+              ), directFrameTimeoutMs);
+            }
             frameRequestedAt = performance.now();
             worker.postMessage({ type: "next-frame", discardPackets: !needsPackets(frames.length + 1), untilDraw });
             return;
           }
-          clearTimeout(timeout);
+          clearDeadlines();
           // Recorded SPU AOT misses (SPU cache format) travel separately: they can be megabytes
           const spuMissBase64 = options.spuFallbackHistogram ? (await requestWorker(worker, "spu-misses", "spu-misses"))?.base64 : undefined;
           // The entered guest addresses travel the same way, for the same reason: they are far larger
           // than a frame record and are wanted once, after the run has produced its frames
           const ppuProfileBase64 = options.ppuProfile ? (await requestWorker(worker, "ppu-profile", "ppu-profile"))?.base64 : undefined;
+          const spuDispatchProfile = Number.isSafeInteger(options.spuProfileStartFlip)
+            ? (await requestWorker(worker, "spu-dispatch-profile", "spu-dispatch-profile"))?.report : undefined;
           let spuWasmSelftest;
           if (options.spuWasmSelftestBase64) {
             worker.postMessage({ type: "spu-wasm-selftest", base64: options.spuWasmSelftestBase64 });
             spuWasmSelftest = (await requestWorker(worker, "spu-wasm-selftest-noop", "spu-wasm-selftest", 120_000))?.report;
           }
-          const result = { flipTimings, timingDrops, workerErrors, ...firstResult, ...frames.at(-1), gpu, renderError, packetFixture, events, spuMissBase64, ppuProfileBase64, spuWasmSelftest, frames: requestedFrames > 1 || untilDraw ? frames : undefined };
+          const result = { flipTimings, timingDrops, workerErrors, ...firstResult, ...frames.at(-1), gpu, renderError, packetFixture, events, spuMissBase64, ppuProfileBase64, spuDispatchProfile, spuWasmSelftest, frames: requestedFrames > 1 || untilDraw ? frames : undefined };
           // The returned result retains detailed evidence. Duplicating thousands of
           // frame records and base64 pixels into a DOM text node creates a large
           // transient allocation precisely when a long device run finishes.
@@ -303,6 +350,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
           }, null, 2);
           // The worker waits up to 5 s (or 65 s when saving state) for RPCS3's
           // threads to exit and then reports; allow that report to arrive before giving up on it.
+          await stopHostProfilers();
           const shutdownWaitMs = options.saveState === true || Boolean(options.saveStatePath) ? 65_000 : 8_000;
           const shutdownTimer = setTimeout(() => {
             worker.terminate();
@@ -317,7 +365,11 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
             if (activeWorker === worker) activeWorker = undefined;
             // Stack high-water marks and the final working set are known only
             // after RPCS3's threads have exited.
-            const { type: _type, ...shutdown } = shutdownEvent.data;
+            const { type: _type, frameTimings: finalTimings, ...shutdown } = shutdownEvent.data;
+            if (finalTimings) {
+              flipTimings.push(...finalTimings.frames);
+              result.timingDrops = finalTimings.dropped;
+            }
             result.shutdown = shutdown;
             if (shutdown.kept) {
               worker.removeEventListener("message", worker.__rpcs3Handler);
@@ -326,11 +378,6 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
             resolve(result);
           };
           worker.addEventListener("message", onShutdown);
-          // A host (the acceptance runner) may need the pthread workers alive a moment longer,
-          // e.g. to stop CPU profilers attached to them, before RPCS3 releases them.
-          if (typeof window.__rpcs3BeforeShutdown === "function") {
-            try { await window.__rpcs3BeforeShutdown(); } catch (_) {}
-          }
           worker.postMessage({
             type: "shutdown",
             keepRuntime: options.keepRuntime === true,
@@ -338,14 +385,21 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
             saveStatePath: typeof options.saveStatePath === "string" ? options.saveStatePath : undefined,
           });
         } catch (error) {
-          clearTimeout(timeout);
+          clearDeadlines();
+          if (failing) return;
+          failing = true;
+          if (error instanceof Error) {
+            error.partial ??= { ok: false, detail: error.message, frames, flipTimings, timingDrops,
+              events: events.slice(-40), workerErrors };
+          }
+          await stopHostProfilers();
           worker.terminate();
           reject(error);
         }
       }
     });
     worker.addEventListener("error", (event) => {
-      clearTimeout(timeout);
+      clearDeadlines();
       worker.terminate();
       const error = new Error(`real RPCS3 runtime worker failed: ${event.message || ""} ${event.filename || ""}:${event.lineno || 0} ${String(event.error ?? "")}; events=${JSON.stringify(events.slice(-40))}`.trim());
       error.partial = { ok: false, detail: error.message, frames, flipTimings, timingDrops, events: events.slice(-40) };
@@ -357,7 +411,11 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       bindGroupCache: options.bindGroupCache === true,
       presentationYield: options.presentationYield ?? "timer",
       gpuCanvas: directCanvas,
-      capture: wantsCapture ? { frame: requestedFrames - 1, every: options.readback === true || untilDraw ? 1 : captureEvery } : undefined,
+      capture: wantsCapture || options.presentationHashFrame ? {
+        frame: wantsCapture ? requestedFrames - 1 : undefined,
+        every: wantsCapture ? (options.readback === true || untilDraw ? 1 : captureEvery) : undefined,
+        hashFrame: options.presentationHashFrame,
+      } : undefined,
       reuse,
       fixture,
       path: bootPath,
@@ -366,10 +424,11 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       untilDraw: untilDraw && !dispatchCompletion,
       diagnostics: options.diagnostics === true,
       benchmark: options.benchmark === true,
+      frameTiming: options.frameTiming === "waits" ? "waits" : options.frameTiming === true,
       spuDispatchCache: options.spuDispatchCache !== false,
       spuExecutionSlices: options.spuExecutionSlices !== false,
       spuPortableCalls: options.spuPortableCalls === true,
-      wasmRegions: options.wasmRegions === true,
+      wasmRegions: options.strictAot === true ? options.wasmRegions : options.wasmRegions === true,
       dumpSurfaces: options.dumpSurfaces === true,
       skipDraws: Array.isArray(options.skipDraws) ? options.skipDraws : undefined,
       vertexDiagnostics: options.vertexDiagnostics === true,
@@ -380,18 +439,26 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       expectedVerdict: options.expectedVerdict ?? "",
       dispatchTimeoutMs: options.dispatchTimeoutMs ?? 30_000,
       ppuAot: options.ppuAot === true,
+      strictAot: options.strictAot === true,
+      prxAotIndex: options.prxAotIndex,
       ppuAotBundle: typeof options.ppuAotBundle === "string" ? options.ppuAotBundle : undefined,
       ppuBackend: typeof options.ppuBackend === "string" ? options.ppuBackend : undefined,
       ppuFailClosed: typeof options.ppuFailClosed === "boolean" ? options.ppuFailClosed : undefined,
       autoRecomp: typeof options.autoRecomp === "boolean" ? options.autoRecomp : undefined,
       spuAotBundle: typeof options.spuAotBundle === "string" ? options.spuAotBundle : undefined,
+      spuWgsl: options.spuWgsl === true,
+      spuMlaaMode: options.spuMlaaMode,
+      spuAotRegions: options.spuAotRegions,
+      spuWgslMinPrefix: options.spuWgslMinPrefix,
       spuTraceRange: Array.isArray(options.spuTraceRange) ? options.spuTraceRange : undefined,
       spuFallbackHistogram: options.spuFallbackHistogram === true,
       spuDecoder: options.spuDecoder,
       ppuProfile: options.ppuProfile === true,
+      spuProfileStartFlip: options.spuProfileStartFlip,
       ppuJit: options.ppuJit === true,
       ppuReturnDispatch: options.ppuReturnDispatch === true,
       ppuInlineReads: options.ppuInlineReads === true,
+      ppuInlineWrites: options.ppuInlineWrites === true,
       llvmCompilerUrl: typeof options.llvmCompilerUrl === "string" ? options.llvmCompilerUrl : undefined,
       ppuBatchedDiagnostics: options.ppuBatchedDiagnostics !== false,
       ppuJitThreshold: options.ppuJitThreshold,
@@ -409,6 +476,34 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       traceDelayPc: options.traceDelayPc,
       traceDelayMs: options.traceDelayMs,
       watchAddress: options.watchAddress,
+      watchSpuDmaAddress: options.watchSpuDmaAddress,
+      captureSpuPutPc: options.captureSpuPutPc,
+      captureSpuPutWord: options.captureSpuPutWord,
+      watchSpuDmaLs: options.watchSpuDmaLs,
+      watchStartFlip: options.watchStartFlip,
+      watchSpuLs: options.watchSpuLs,
+      watchSpuFaultEa: options.watchSpuFaultEa,
+      watchSpuFaultEas: options.watchSpuFaultEas,
+      watchPpuDescriptorPublish: options.watchPpuDescriptorPublish,
+      captureSpuPutTransition: options.captureSpuPutTransition,
+      watchSpuDmaSize: options.watchSpuDmaSize,
+      captureSpuDmaOpcode: options.captureSpuDmaOpcode,
+      captureSpuLive: options.captureSpuLive,
+      spuDmaTraceRange: options.spuDmaTraceRange,
+      captureSpuEntry: options.captureSpuEntry,
+      captureSpuCall: options.captureSpuCall,
+      captureSpuCallSkip: options.captureSpuCallSkip,
+      captureSpuCallRegister: options.captureSpuCallRegister,
+      captureSpuCallRegister2: options.captureSpuCallRegister2,
+      captureSpuCallLs: options.captureSpuCallLs,
+      captureSpuCallReturn: options.captureSpuCallReturn,
+      captureSpuCallReturn2: options.captureSpuCallReturn2,
+      captureSpuLsWrite: options.captureSpuLsWrite,
+      mlaaCaptureStart: options.mlaaCaptureStart,
+      mlaaSyncSpuCapture: options.mlaaSyncSpuCapture,
+      mlaaVerifyBundle: options.mlaaVerifyBundle,
+      directSubmitDraws: options.directSubmitDraws,
+      captureSpuFault: options.captureSpuFault,
       packetTimeoutMs: options.packetTimeoutMs ?? Math.max(1_000, timeoutMs - 5_000),
       progressIntervalMs: options.progressIntervalMs,
       pthreadPoolSize: options.pthreadPoolSize,

@@ -287,8 +287,8 @@ error_code sys_prx_get_my_module_id(ppu_thread& ppu_do_not_call, ppu_thread&, pp
 
 void sysPrxForUser_sys_prx_init()
 {
-	REG_FUNC(sysPrxForUser, sys_prx_load_module);
-	REG_FUNC(sysPrxForUser, sys_prx_load_module_by_fd);
+	REG_FUNC(sysPrxForUser, sys_prx_load_module).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(sysPrxForUser, sys_prx_load_module_by_fd).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sysPrxForUser, sys_prx_load_module_on_memcontainer);
 	REG_FUNC(sysPrxForUser, sys_prx_load_module_on_memcontainer_by_fd);
 	REG_FUNC(sysPrxForUser, sys_prx_load_module_list);
@@ -300,7 +300,7 @@ void sysPrxForUser_sys_prx_init()
 	REG_FUNC(sysPrxForUser, sys_prx_unregister_library);
 	REG_FUNC(sysPrxForUser, sys_prx_get_module_list);
 	REG_FUNC(sysPrxForUser, sys_prx_get_module_info);
-	REG_FUNC(sysPrxForUser, sys_prx_get_module_id_by_name);
+	REG_FUNC(sysPrxForUser, sys_prx_get_module_id_by_name).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sysPrxForUser, sys_prx_get_module_id_by_address);
 	REG_FUNC(sysPrxForUser, sys_prx_exitspawn_with_level);
 	REG_FUNC(sysPrxForUser, sys_prx_get_my_module_id);

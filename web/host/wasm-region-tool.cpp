@@ -93,7 +93,7 @@ namespace
 			return false;
 		}
 		const auto exits = opts.direct_exits ? wasm_codegen::lower_spu_dispatch_returns(*module) : 0;
-		if (opts.regions || opts.inline_reads || opts.inline_writes)
+		if (opts.regions || opts.stubs_only || opts.inline_reads || opts.inline_writes)
 		{
 			wasm_codegen::mark_nocapture_helpers(*module);
 		}
@@ -103,10 +103,6 @@ namespace
 		const auto stats = opts.regions
 			? wasm_codegen::form_regions(*module)
 			: wasm_codegen::region_statistics{};
-		if (opts.regions || opts.inline_reads || opts.inline_writes)
-		{
-			wasm_codegen::restore_vm_helper_memory_effects(*module);
-		}
 		const auto inlined_reads = opts.inline_reads ? wasm_codegen::inline_vm_reads(*module) : 0;
 		const auto inlined_writes = opts.inline_writes ? wasm_codegen::inline_vm_writes(*module) : 0;
 		const auto swizzles = opts.unary_swizzles ? wasm_codegen::lower_unary_byte_shuffles(*module) : 0;

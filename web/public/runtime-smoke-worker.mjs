@@ -19,6 +19,19 @@ let tracePc = 0;
 let tracePcs = [];
 let traceDelayPc = 0;
 let watchAddress = 0;
+let watchSpuDmaAddress = 0;
+let watchSpuDmaLs;
+let descriptorTraceEnabled = false;
+
+function setSpuDmaWatch(armed) {
+  if (watchSpuDmaLs !== undefined) module._rpcs3_web_set_spu_dma_watch_ls?.(armed ? watchSpuDmaLs : 0xffffffff);
+  else module._rpcs3_web_set_spu_dma_watch_address?.(armed ? watchSpuDmaAddress : 0);
+}
+let watchStartFlip = 0;
+let watchCaptureLive = false;
+let watchCaptureLsWriteOpcode;
+let watchCaptureCallOpcode;
+let captureSpuCallMode = 4;
 let clockScale = 0;
 let accurateSpuDma;
 let atomicNotifyReentry = 0;
@@ -30,6 +43,8 @@ let dispatchLines = [];
 let ppuDispatcher;
 let ppuAotTable = null;
 let spuAotTable = null;
+let persistentStrictAot = false;
+let strictAotFailure = false;
 let spuLlvmPool = null;
 let ppuJit = false;
 let autoRecomp = false;
@@ -42,28 +57,69 @@ const pendingScheduledInput = [];
 let inputScheduleReady = false;
 let scheduledInputLastFrame = 0;
 let spuFallbackHistogram = false;
+let spuMlaaMode = "off";
 let ppuProfile = false;
 let diagnostics = false;
 let presentLatestOnly = false;
 let consumedFlips = 0;
 let directGpu;
+let consumedDirectDraws = 0;
 // A core whose guest threads can suspend: its file-touching entry points return promises, and the
 // boot has to run off this thread so this one can keep servicing them.
 let suspendingCore = false;
 let presentedSkips = 0;
 let frameCounterAddress = 0;
 let benchmark = false;
+let spuProfileStartFlip;
+let spuProfileActualFlip;
+let collectFrameTiming = false;
+
+function spuAotStats() {
+  if (!spuAotTable) return null;
+  return {
+    ...spuAotTable,
+    dispatches: Number(module.ccall("rpcs3_web_spu_aot_dispatches", "number", [], [])),
+    fallbacks: Number(module.ccall("rpcs3_web_spu_aot_fallbacks", "number", [], [])),
+    overlaysLinked: module._rpcs3_web_spu_aot_overlays_linked?.() >>> 0,
+    wgslDispatches: module._rpcs3_web_spu_wgsl_dispatches?.() >>> 0,
+    mlaaMode: spuMlaaMode,
+    mlaaVerified: module._rpcs3_web_spu_mlaa_verified?.() >>> 0,
+    mlaaMismatches: module._rpcs3_web_spu_mlaa_mismatches?.() >>> 0,
+    mlaaDispatches: module._rpcs3_web_spu_mlaa_dispatches?.() >>> 0,
+    wgslRegions: module._rpcs3_web_spu_wgsl_regions?.() >>> 0,
+    wgslInstructions: Number(module._rpcs3_web_spu_wgsl_instructions?.() ?? 0n),
+  };
+}
 
 function frameTimings() {
-  if (!benchmark) return undefined;
+  if (!collectFrameTiming) return undefined;
   const batch = JSON.parse(module.ccall("rpcs3_web_frame_timing_drain", "string", [], []));
   const hostTimeMs = performance.timeOrigin + performance.now();
-  return { dropped: batch.dropped, frames: batch.frames.map((frame) => ({ emuFlipId: frame.emuFlipId, hostTimeMs: hostTimeMs + (frame.timeUs - batch.nowUs) / 1000, ...(frame.phasesUs ? { phasesUs: frame.phasesUs } : {}) })) };
+  return { dropped: batch.dropped, frames: batch.frames.map(({ timeUs, ...frame }) => ({
+    ...frame, hostTimeMs: hostTimeMs + (timeUs - batch.nowUs) / 1000,
+  })) };
+}
+
+function readSpuDmaCapture() {
+  const capture = module?._rpcs3_web_spu_dma_capture_address?.() >>> 0;
+  if (!capture) return undefined;
+  const heap = module.HEAPU8;
+  const [lsa, size, ea, watchedPc] = new Uint32Array(heap.buffer, capture, 4);
+  const gprs = module._rpcs3_web_spu_dma_capture_gpr_address?.() >>> 0;
+  return {
+    lsa, ea, watchedPc, bytes: heap.slice(capture + 16, capture + 16 + size),
+    threadId: module._rpcs3_web_spu_dma_capture_thread?.() >>> 0,
+    gprs: gprs ? heap.slice(gprs, gprs + (size === 0x80000 ? 2 : 1) * 128 * 16) : undefined,
+  };
 }
 
 function recordLog(line) {
   const text = String(line);
   logs.push(text);
+  if (persistentStrictAot && !strictAotFailure && text.startsWith("RPCS3 thread fatal error:")) {
+    strictAotFailure = true;
+    scope.postMessage({ type: "runtime-fatal", detail: text, logs: logs.slice(-30), spuDmaCapture: readSpuDmaCapture() });
+  }
   const marker = text.indexOf("RPCS3-DISPATCH/1 ");
   if (marker >= 0) {
     const protocolLine = text.slice(marker).split(/\r?\n/, 1)[0];
@@ -116,6 +172,8 @@ async function captureDispatch(expectedVerdict = "", timeoutMs = 30_000) {
     dispatchLines,
     verdict,
     expectedVerdict,
+    spursHleInitializations: module._rpcs3_web_spurs_hle_initializations?.(),
+    spursHleFinalizations: module._rpcs3_web_spurs_hle_finalizations?.(),
     ppuInstructions,
     ppuLastPc: module.ccall("rpcs3_web_ppu_last_pc", "number", [], []) >>> 0,
     spuInstructions,
@@ -130,9 +188,7 @@ async function captureDispatch(expectedVerdict = "", timeoutMs = 30_000) {
     ppuAotTable: ppuAotTable
       ? { ...ppuAotTable, dispatches: Number(module.ccall("rpcs3_web_ppu_aot_dispatches", "number", [], [])), blocksUsed: Number(module.ccall("rpcs3_web_ppu_blocks_used", "number", [], [])) }
       : null,
-    spuAotTable: spuAotTable
-      ? { ...spuAotTable, dispatches: Number(module.ccall("rpcs3_web_spu_aot_dispatches", "number", [], [])), fallbacks: Number(module.ccall("rpcs3_web_spu_aot_fallbacks", "number", [], [])) }
-      : null,
+    spuAotTable: spuAotStats(),
     spuAot: spuDispatcher?.snapshot() ?? null,
     spuAotAbi: Array.from({ length: 7 }, (_, field) =>
       module.ccall("rpcs3_web_spu_aot_abi", "number", ["number"], [field]) >>> 0),
@@ -140,7 +196,11 @@ async function captureDispatch(expectedVerdict = "", timeoutMs = 30_000) {
     spuLlvm: spuLlvmPool ? spuLlvmPool.stats() : undefined,
     ppuJitReport: (ppuJit || autoRecomp) ? JSON.parse(module.ccall("rpcs3_web_ppu_jit_report", "string", [], [])) : undefined,
     ppuHleHooks: module._rpcs3_web_ppu_hle_hooks ? Number(module.ccall("rpcs3_web_ppu_hle_hooks", "bigint", [], [])) : 0,
+    ppuDirectHleCalls: module._rpcs3_web_ppu_direct_hle_calls ? Number(module.ccall("rpcs3_web_ppu_direct_hle_calls", "bigint", [], [])) : undefined,
+    ppuFirmwareHleCalls: module._rpcs3_web_ppu_firmware_hle_calls ? Number(module.ccall("rpcs3_web_ppu_firmware_hle_calls", "bigint", [], [])) : undefined,
     ppuAotDispatches: Number(module.ccall("rpcs3_web_ppu_aot_dispatches", "number", [], [])),
+    ppuUnregisteredHleCalls: module._rpcs3_web_ppu_unregistered_hle_calls
+      ? Number(module.ccall("rpcs3_web_ppu_unregistered_hle_calls", "bigint", [], [])) : undefined,
     elapsedMs: performance.now() - bootStartedAt,
     logs: logs.slice(-300),
     detail: terminal || `dispatch protocol did not finish within ${timeoutMs} ms`,
@@ -300,14 +360,14 @@ async function progress(includeThreads = false) {
     ppuAotTable: ppuAotTable
       ? { ...ppuAotTable, dispatches: Number(module.ccall("rpcs3_web_ppu_aot_dispatches", "number", [], [])), blocksUsed: Number(module.ccall("rpcs3_web_ppu_blocks_used", "number", [], [])) }
       : null,
-    spuAotTable: spuAotTable
-      ? { ...spuAotTable, dispatches: Number(module.ccall("rpcs3_web_spu_aot_dispatches", "number", [], [])), fallbacks: Number(module.ccall("rpcs3_web_spu_aot_fallbacks", "number", [], [])) }
-      : null,
+    spuAotTable: spuAotStats(),
     ppuLastPc: module.ccall("rpcs3_web_ppu_last_pc", "number", [], []) >>> 0,
     ppuLastFunction: module.ccall("rpcs3_web_ppu_last_function", "string", [], []),
     ppuAotEntryReady: module.ccall("rpcs3_web_ppu_aot_entry_ready", "number", [], []),
     ppuAotDispatches: Number(module.ccall("rpcs3_web_ppu_aot_dispatches", "number", [], [])),
     ppuHleHooks: module._rpcs3_web_ppu_hle_hooks ? Number(module.ccall("rpcs3_web_ppu_hle_hooks", "bigint", [], [])) : 0,
+    ppuDirectHleCalls: module._rpcs3_web_ppu_direct_hle_calls ? Number(module.ccall("rpcs3_web_ppu_direct_hle_calls", "bigint", [], [])) : undefined,
+    ppuFirmwareHleCalls: module._rpcs3_web_ppu_firmware_hle_calls ? Number(module.ccall("rpcs3_web_ppu_firmware_hle_calls", "bigint", [], [])) : undefined,
     ppuJitReport: (ppuJit || autoRecomp) ? JSON.parse(module.ccall("rpcs3_web_ppu_jit_report", "string", [], [])) : undefined,
     spuLlvm: spuLlvmPool ? spuLlvmPool.stats() : undefined,
     spuInstructions: Number(module.ccall("rpcs3_web_spu_instruction_count", "bigint", [], [])),
@@ -423,6 +483,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
   let packetCount = 0;
   let drawPacketCount = 0;
   let flipPacketCount = 0;
+  let directStats;
   const packetSummaries = [];
   const packets = [];
   const captureStartedAt = performance.now();
@@ -455,6 +516,10 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
         consumedFlips += pending;
         presentedSkips += pending - 1;
         flipPacketCount = 1;
+        directStats = JSON.parse(module.ccall("rpcs3_web_direct_stats", "string", [], []));
+        const draws = directStats.draws ?? consumedDirectDraws;
+        drawPacketCount = draws - consumedDirectDraws;
+        consumedDirectDraws = draws;
         break;
       }
     }
@@ -510,7 +575,34 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
       const address = (texture.address + offset) >>> 0;
       return [`0x${address.toString(16)}`, debugRead32(address)];
     })))) : undefined;
-  const frameOk = initialized === 1 && bootResult === 0 && flipPacketCount === 1;
+  const drawRequired = untilDraw;
+  const frameOk = initialized === 1 && bootResult === 0 && flipPacketCount === 1 && (!drawRequired || drawPacketCount > 0);
+  const emuFlipId = module.ccall("rpcs3_webgpu_frame_counter", "number", [], []) >>> 0;
+  if (watchStartFlip && emuFlipId >= watchStartFlip) {
+    if (watchCaptureLive) module._rpcs3_web_set_spu_dma_capture?.(0xffffffff, 1);
+    if (watchCaptureLsWriteOpcode !== undefined) module._rpcs3_web_set_spu_dma_capture?.(watchCaptureLsWriteOpcode, 5);
+    if (watchCaptureCallOpcode !== undefined) module._rpcs3_web_set_spu_dma_capture?.(watchCaptureCallOpcode, captureSpuCallMode);
+    module.ccall("rpcs3_web_set_watch_address", null, ["number"], [watchAddress]);
+    setSpuDmaWatch(true);
+    watchStartFlip = 0;
+  }
+  if (spuProfileStartFlip !== undefined && spuProfileActualFlip === undefined && emuFlipId >= spuProfileStartFlip) {
+    module.ccall("rpcs3_web_spu_dispatch_profile_enable", null, [], []);
+    spuProfileActualFlip = emuFlipId;
+  }
+  const ppuInstructions = Number(module.ccall("rpcs3_web_ppu_instruction_count", "bigint", [], []));
+  const spuInstructions = Number(module.ccall("rpcs3_web_spu_instruction_count", "bigint", [], []));
+  const spuHotReport = JSON.parse(module.ccall("rpcs3_web_spu_hot_report", "string", [], []));
+  const spuLlvm = spuLlvmPool?.stats();
+  if (persistentStrictAot) {
+    const recomp = spuLlvm?.recomp;
+    const modulesCompiled = recomp?.modulesCompiled ?? 0;
+    const shardsCompiled = recomp?.shardsCompiled ?? 0;
+    const spuCompiled = spuHotReport.compiled ?? 0;
+    if (ppuInstructions || spuInstructions || modulesCompiled || shardsCompiled || spuCompiled) {
+      throw new Error(`Strict AOT executed outside the prebuilt bundle (PPU interpreted=${ppuInstructions}, SPU interpreted=${spuInstructions}, runtime modules=${modulesCompiled}, runtime shards=${shardsCompiled}, runtime SPU blocks=${spuCompiled})`);
+    }
+  }
   let failRpcs3Log;
   if (!frameOk) {
     try {
@@ -522,7 +614,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     type,
     directGpu,
     dispatchProfile: benchmark ? JSON.parse(module.ccall("rpcs3_web_spu_dispatch_profile_report", "string", [], [])) : undefined,
-    directStats: directGpu ? JSON.parse(module.ccall("rpcs3_web_direct_stats", "string", [], [])) : undefined,
+    directStats,
     carriedSurfaceOps: packets.length ? carriedSurfaceOps.splice(0) : undefined,
     ok: frameOk,
     rpcs3Log: failRpcs3Log,
@@ -532,10 +624,12 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     status,
     frameSequence,
     packetCount,
-    emuFlipId: module.ccall("rpcs3_webgpu_frame_counter", "number", [], []) >>> 0,
+    emuFlipId,
     hostTimeMs: performance.timeOrigin + performance.now(),
     drawPacketCount,
     flipPacketCount,
+    ppuUnregisteredHleCalls: module._rpcs3_web_ppu_unregistered_hle_calls
+      ? Number(module.ccall("rpcs3_web_ppu_unregistered_hle_calls", "bigint", [], [])) : undefined,
     packetSummaries,
     packetBuffers,
     debugWords,
@@ -550,24 +644,29 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     threads: diagnostics ? module.ccall("rpcs3_web_thread_snapshot", "string", [], []) : "",
     spuFallbackReport: spuFallbackHistogram ? module.ccall("rpcs3_web_spu_aot_fallback_report", "string", ["number"], [48]) : undefined,
     spuHot: module.rpcs3SpuHotStats ? module.rpcs3SpuHotStats() : undefined,
-    spuHotReport: module ? JSON.parse(module.ccall("rpcs3_web_spu_hot_report", "string", [], [])) : undefined,
-    spuLlvm: spuLlvmPool ? spuLlvmPool.stats() : undefined,
+    spuHotReport,
+    spuLlvm,
     ppuJitReport: (ppuJit || autoRecomp) ? JSON.parse(module.ccall("rpcs3_web_ppu_jit_report", "string", [], [])) : undefined,
     ppuHot: (ppuJit || autoRecomp) && module.rpcs3PpuHotStats ? module.rpcs3PpuHotStats() : undefined,
     ppuHleHooks: module._rpcs3_web_ppu_hle_hooks ? Number(module.ccall("rpcs3_web_ppu_hle_hooks", "bigint", [], [])) : 0,
+    ppuDirectHleCalls: module._rpcs3_web_ppu_direct_hle_calls ? Number(module.ccall("rpcs3_web_ppu_direct_hle_calls", "bigint", [], [])) : undefined,
+    ppuFirmwareHleCalls: module._rpcs3_web_ppu_firmware_hle_calls ? Number(module.ccall("rpcs3_web_ppu_firmware_hle_calls", "bigint", [], [])) : undefined,
     ppuAotDispatches: Number(module.ccall("rpcs3_web_ppu_aot_dispatches", "number", [], [])),
+    spursTasksetHleCreations: module._rpcs3_web_spurs_taskset_hle_creations?.(0),
+    spursTasksetAttributeHleCreations: module._rpcs3_web_spurs_taskset_hle_creations?.(1),
+    spursJobChainHleCreations: module._rpcs3_web_spurs_job_chain_hle_creations?.(),
+    spursHleInitializations: module._rpcs3_web_spurs_hle_initializations?.(),
+    spursHleFinalizations: module._rpcs3_web_spurs_hle_finalizations?.(),
     spuMissCount: spuFallbackHistogram ? module.ccall("rpcs3_web_spu_miss_count", "number", [], []) >>> 0 : 0,
     stackReport: diagnostics ? stackReport() : undefined,
-    ppuInstructions: Number(module.ccall("rpcs3_web_ppu_instruction_count", "bigint", [], [])),
+    ppuInstructions,
     ppuAotTable: ppuAotTable
       ? { ...ppuAotTable, dispatches: Number(module.ccall("rpcs3_web_ppu_aot_dispatches", "number", [], [])), blocksUsed: Number(module.ccall("rpcs3_web_ppu_blocks_used", "number", [], [])) }
       : null,
-    spuAotTable: spuAotTable
-      ? { ...spuAotTable, dispatches: Number(module.ccall("rpcs3_web_spu_aot_dispatches", "number", [], [])), fallbacks: Number(module.ccall("rpcs3_web_spu_aot_fallbacks", "number", [], [])) }
-      : null,
+    spuAotTable: spuAotStats(),
     ppuLastPc: module.ccall("rpcs3_web_ppu_last_pc", "number", [], []) >>> 0,
     ppuLastFunction: module.ccall("rpcs3_web_ppu_last_function", "string", [], []),
-    spuInstructions: Number(module.ccall("rpcs3_web_spu_instruction_count", "bigint", [], [])),
+    spuInstructions,
     spuLastPcs: Array.from({ length: 6 }, (_, index) =>
       module.ccall("rpcs3_web_spu_last_pc", "number", ["number"], [index]) >>> 0),
     spuLsBoundaryCount: Number(module.ccall("rpcs3_web_spu_ls_boundary_count", "bigint", [], [])),
@@ -583,7 +682,11 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     moduleCreateMs,
     fixtureBytes,
     logs: diagnostics || frameSequence <= 1 ? logs.slice(-200) : undefined,
-    detail: `Emu.Init=${initialized}; System::BootGame=${bootResult}; frame=${frameSequence}`,
+    detail: flipPacketCount === 0 && performance.now() >= packetDeadline
+      ? `No RSX flip after ${Math.round(captureMs)} ms at guest flip ${consumedFlips} (boot=${bootResult}, status=${status})`
+      : drawRequired && drawPacketCount === 0
+      ? `No frame with RSX draws arrived before the capture deadline (skipped ${skippedFrames} empty frames)`
+      : `Emu.Init=${initialized}; System::BootGame=${bootResult}; frame=${frameSequence}`,
   }, packetBuffers);
 }
 
@@ -658,6 +761,13 @@ scope.addEventListener("message", async (event) => {
     scope.postMessage({ type: "ppu-profile", base64: module ? ppuUsedBase64() : "" });
     return;
   }
+  if (event.data?.type === "spu-dispatch-profile") {
+    const report = spuProfileActualFlip !== undefined && module
+      ? { startFlip: spuProfileActualFlip, ...JSON.parse(module.ccall("rpcs3_web_spu_dispatch_profile_report", "string", [], [])) }
+      : undefined;
+    scope.postMessage({ type: "spu-dispatch-profile", report });
+    return;
+  }
 
   if (event.data?.type === "spu-misses") {
     // Recorded SPU AOT misses (SPU cache format) for the native compile pass
@@ -673,6 +783,11 @@ scope.addEventListener("message", async (event) => {
         try { await hostTaskPromise; } catch {}
       }
       const stopStartedAt = performance.now();
+      const spuDmaCapture = readSpuDmaCapture();
+      const mlaaCaptureAddress = module?._rpcs3_web_mlaa_capture_address?.() >>> 0;
+      const mlaaFramebufferCapture = mlaaCaptureAddress
+        ? module.HEAPU8.slice(mlaaCaptureAddress, mlaaCaptureAddress + 2 * 1280 * 720 * 4) : undefined;
+      const mlaaFramebufferGuestAddress = mlaaCaptureAddress ? module._rpcs3_web_mlaa_capture_guest_address?.() >>> 0 : undefined;
       const saveState = event.data.saveState === true;
       const stopTimeoutMs = saveState ? 60_000 : 5_000;
       await module?.ccall(saveState ? "rpcs3_web_save_state" : "rpcs3_web_stop", null, [], []);
@@ -742,6 +857,10 @@ scope.addEventListener("message", async (event) => {
       }
       const shutdownStackReport = stackReport();
       const shutdownWorkingSet = workingSet({ arena: true });
+      const shutdownTimings = stoppedCleanly && module ? frameTimings() : undefined;
+      const descriptorTimeline = descriptorTraceEnabled && module?._rpcs3_web_spu_dispatch_profile_report
+        ? JSON.parse(module.ccall("rpcs3_web_spu_dispatch_profile_report", "string", [], [])).descriptorTimeline
+        : undefined;
       const liveThreadNames = module ? module.ccall("rpcs3_web_live_thread_names", "string", [], []).split("\n").filter(Boolean) : [];
       const keepRuntime = event.data.keepRuntime === true && stoppedCleanly;
       if (!keepRuntime) module?.PThread?.terminateAllThreads();
@@ -752,9 +871,14 @@ scope.addEventListener("message", async (event) => {
         stoppedCleanly,
         savestatePath,
         savestateBytes,
+        spuDmaCapture,
+        descriptorTimeline,
+        mlaaFramebufferCapture,
+        mlaaFramebufferGuestAddress,
         stopMs: performance.now() - stopStartedAt,
         stackReport: shutdownStackReport,
         workingSet: shutdownWorkingSet,
+        frameTimings: shutdownTimings,
         liveThreadNames,
         logs: logs.slice(-50),
       });
@@ -805,6 +929,15 @@ scope.addEventListener("message", async (event) => {
   tracePc = tracePcs[0] ?? 0;
   traceDelayPc = Number(event.data.traceDelayPc) >>> 0;
   watchAddress = Number(event.data.watchAddress) >>> 0;
+  watchSpuDmaAddress = Number(event.data.watchSpuDmaAddress) >>> 0;
+  watchSpuDmaLs = event.data.watchSpuDmaLs;
+  watchStartFlip = watchAddress || watchSpuDmaAddress || watchSpuDmaLs !== undefined || event.data.captureSpuCall === true || event.data.captureSpuLsWrite === true
+    ? Number(event.data.watchStartFlip) >>> 0 : 0;
+  watchCaptureCallOpcode = watchStartFlip > 0 && event.data.captureSpuCall === true ? event.data.captureSpuDmaOpcode : undefined;
+  watchCaptureLsWriteOpcode = watchStartFlip > 0 && event.data.captureSpuLsWrite === true ? event.data.captureSpuDmaOpcode : undefined;
+  captureSpuCallMode = ((event.data.captureSpuCallSkip ?? 0) << 8) | 4;
+  watchCaptureLive = watchStartFlip > 0 && event.data.captureSpuLive === true
+    && event.data.captureSpuDmaOpcode === undefined && event.data.watchSpuLs === undefined;
   clockScale = Math.max(0, Math.min(3_000, Number(event.data.clockScale) || 0)) >>> 0;
   accurateSpuDma = typeof event.data.accurateSpuDma === "boolean" ? event.data.accurateSpuDma : undefined;
   packetTimeoutMs = Math.max(1_000, Math.min(1_800_000, Number(event.data.packetTimeoutMs) || 10_000));
@@ -817,7 +950,15 @@ scope.addEventListener("message", async (event) => {
   scheduledInputLastFrame = 0;
   consumedFlips = 0;
   presentedSkips = 0;
+  consumedDirectDraws = 0;
   progressIntervalMs = Math.max(100, Math.min(10_000, Number(event.data.progressIntervalMs) || 250));
+  const startup = {};
+  let phaseStart = performance.now();
+  const finishPhase = (phase) => {
+    const now = performance.now();
+    startup[phase] = Math.round(now - phaseStart);
+    phaseStart = now;
+  };
   try {
     // Keep Emscripten out of module evaluation so the host can acquire and
     // configure its WebGPU device before allocating the shared Wasm memory.
@@ -833,6 +974,10 @@ scope.addEventListener("message", async (event) => {
     // the GPU worker (Safari does not release a 512 MiB shared memory promptly enough to allocate
     // another one for the next run)
     const reuse = Boolean(module) && event.data.reuse === true;
+    const strictAot = event.data.strictAot === true;
+    if (reuse && (strictAot || persistentStrictAot)) {
+      throw new Error("Strict AOT requires a fresh runtime for each boot");
+    }
     if (reuse) {
       recordLog("persistent runtime: booting again in the existing module");
       consumedFlips = module.ccall("rpcs3_webgpu_frame_counter", "number", [], []) >>> 0;
@@ -852,6 +997,7 @@ scope.addEventListener("message", async (event) => {
         ? WebAssembly.compileStreaming(fetch("./fixtures/web_dispatch_conformance-spu-aot.wasm")) : undefined,
     ]);
     const moduleCreateStartedAt = performance.now();
+    finishPhase("loadCoreMs");
     if (!reuse) module = await createRPCS3({
       locateFile: resolveCoreFile,
       // A smaller shared-memory ceiling reduces WebKit's up-front reservation. Explicit
@@ -875,6 +1021,17 @@ scope.addEventListener("message", async (event) => {
       } : {}),
     });
     moduleCreateMs = performance.now() - moduleCreateStartedAt;
+    finishPhase("createModuleMs");
+    // Start fetching after the core's pool is ready. Earlier requests contend
+    // with worker startup. Keep this import dynamic for Blob-backed devices.
+    const { openAotBundle } = strictAot && suspendingCore ? await import("./rpcs3-aot-workers.mjs") : {};
+    const prepareBundle = (kind, url) => {
+      if (reuse || typeof url !== "string") return;
+      const manifestUrl = new URL(url, scope.location.href).href;
+      return { manifestUrl, bundle: openAotBundle?.(kind, manifestUrl, { eager: true }) };
+    };
+    const spuBundle = prepareBundle("SPU", event.data.spuAotBundle);
+    const ppuBundle = prepareBundle("PPU", event.data.ppuAotBundle);
     persistentMainInstance = mainInstance;
     persistentMainMemory = mainMemory;
     frameCounterAddress = module.ccall("rpcs3_webgpu_frame_counter_address", "number", [], []) >>> 0;
@@ -901,6 +1058,7 @@ scope.addEventListener("message", async (event) => {
       const flagAddress = module.ccall("rpcs3_web_rsx_spawn_flag_address", "number", [], []) >>> 0;
       module.rpcs3OnPresent = (data) => scope.postMessage({ type: "runtime-present", frame: data.frame, bitmap: data.rpcs3Present }, [data.rpcs3Present]);
       module.rpcs3OnCapture = (data) => scope.postMessage({ type: "runtime-capture", frame: data.frame, bitmap: data.rpcs3Capture }, [data.rpcs3Capture]);
+      module.rpcs3OnFrameHash = (hash) => scope.postMessage({ type: "runtime-frame-hash", hash });
       module.rpcs3OnPresented = (frame) => scope.postMessage({ type: "runtime-presented", frame });
       module.rpcs3OnWorkerError = (err) => {
         const msg = String(err || "").slice(0, 2000);
@@ -920,6 +1078,7 @@ scope.addEventListener("message", async (event) => {
     // A suspending core's file-touching entry points return a promise, because the file system they
     // reach suspends the calling stack rather than blocking it.
     initialized = await module.ccall("rpcs3_web_init", "number", [], []);
+    finishPhase("initializeMs");
     if (stagedElf && (event.data.saveState || event.data.saveStatePath)) {
       try {
         module.FS.writeFile("/opfs/rpcs3/dev_hdd0/acceptance-homebrew.elf", stagedElf);
@@ -930,7 +1089,7 @@ scope.addEventListener("message", async (event) => {
     module.ccall("rpcs3_webgpu_set_capture_level", null, ["number"], [Number(event.data.packetCaptureLevel ?? 4)]);
     if (clockScale) module.ccall("rpcs3_web_set_clock_scale", null, ["number"], [clockScale]);
     // RPCS3's SPU decoder: static (interpreter only), asmjit (SPU->wasm recompiler), llvm (adds the LLVM tier)
-    const spuDecoder = ["static", "asmjit", "llvm"].includes(event.data.spuDecoder) ? event.data.spuDecoder : "asmjit";
+    const spuDecoder = strictAot ? "static" : (["static", "asmjit", "llvm"].includes(event.data.spuDecoder) ? event.data.spuDecoder : "asmjit");
     module.ccall("rpcs3_web_set_spu_decoder", null, ["number"], [{ static: 0, asmjit: 1, llvm: 2 }[spuDecoder]]);
     // How much code one SPU program may cover: safe, mega or giga (RPCS3's own setting)
     const spuBlockSize = ["safe", "mega", "giga"].includes(event.data.spuBlockSize) ? event.data.spuBlockSize : "safe";
@@ -945,12 +1104,108 @@ scope.addEventListener("message", async (event) => {
       traceDelayPc,
       Number(event.data.traceDelayMs) >>> 0,
     ]);
-    module.ccall("rpcs3_web_set_watch_address", null, ["number"], [watchAddress]);
+    module.ccall("rpcs3_web_set_watch_address", null, ["number"], [watchStartFlip ? 0 : watchAddress]);
+    if (watchSpuDmaAddress && !module._rpcs3_web_set_spu_dma_watch_address) {
+      throw new Error("SPU DMA address tracing requires a core with independent watch support");
+    }
+    if (watchSpuDmaLs !== undefined && !module._rpcs3_web_set_spu_dma_watch_ls) {
+      throw new Error("SPU DMA local-store tracing requires a core with local-store watch support");
+    }
+    if (event.data.captureSpuPutPc !== undefined && !module._rpcs3_web_set_spu_capture_put_pc) {
+      throw new Error("SPU DMA PUT PC capture requires core support");
+    }
+    module._rpcs3_web_set_spu_capture_put_pc?.(event.data.captureSpuPutPc ?? 0xffffffff,
+      Number(event.data.captureSpuPutWord !== undefined), event.data.captureSpuPutWord ?? 0);
+    setSpuDmaWatch(!watchStartFlip);
+    if (event.data.watchTocThread) {
+      module.ccall("rpcs3_web_set_watch_toc_thread", null, ["number"], [event.data.watchTocThread]);
+    }
+    module._rpcs3_web_set_watch_spu_ls?.(event.data.watchSpuLs ?? 0xffffffff, event.data.watchSpuDmaSize ?? 0);
+    const spuDmaTraceRange = event.data.spuDmaTraceRange;
+    if (spuDmaTraceRange && !module._rpcs3_web_set_spu_dma_trace_range) {
+      throw new Error("This core does not support SPU DMA range tracing");
+    }
+    module._rpcs3_web_set_spu_dma_trace_range?.(spuDmaTraceRange?.[0] ?? 0, spuDmaTraceRange?.[1] ?? 0,
+      spuDmaTraceRange?.[2] ?? 0, spuDmaTraceRange?.[3] ?? 0);
+    const faultWatch = event.data.watchSpuFaultEas ?? (event.data.watchSpuFaultEa ? [event.data.watchSpuFaultEa] : []);
+    descriptorTraceEnabled = event.data.captureSpuFault === true && faultWatch.length > 0;
+    if (faultWatch.length > 1 && !module._rpcs3_web_set_spu_fault_watch_ea_slot) {
+      throw new Error("This core does not support watching multiple SPU DMA fault addresses");
+    }
+    if (faultWatch.length && !module._rpcs3_web_set_spu_fault_watch_ea) {
+      throw new Error("This core does not support SPU DMA fault history by guest address");
+    }
+    module._rpcs3_web_set_spu_fault_watch_ea?.(faultWatch[0] ?? 0);
+    for (let slot = 1; slot < faultWatch.length; slot++) module._rpcs3_web_set_spu_fault_watch_ea_slot(slot, faultWatch[slot]);
+    const publishWatch = event.data.watchPpuDescriptorPublish;
+    if (publishWatch && !module._rpcs3_web_set_ppu_descriptor_publish_watch) {
+      throw new Error("This core does not support tracing PPU descriptor publications");
+    }
+    module._rpcs3_web_set_ppu_descriptor_publish_watch?.(publishWatch?.[0] ?? 0, publishWatch?.[1] ?? 0, publishWatch?.[2] ?? 0);
+    if (publishWatch?.[3] !== undefined && !module._rpcs3_web_set_ppu_descriptor_publish_source_stack) {
+      throw new Error("This core does not support tracing PPU descriptor copy sources");
+    }
+    module._rpcs3_web_set_ppu_descriptor_publish_source_stack?.(publishWatch?.[3] ?? 0xffffffff);
+    const putTransition = event.data.captureSpuPutTransition;
+    if (putTransition && !module._rpcs3_web_set_spu_put_transition) {
+      throw new Error("This core does not support SPU DMA PUT transition capture");
+    }
+    module._rpcs3_web_set_spu_put_transition?.(putTransition?.[0] ?? 0, putTransition?.[1] ?? 0);
+    module._rpcs3_web_set_spu_capture_call_register?.(event.data.captureSpuCallRegister?.[0] ?? 0xffffffff,
+      event.data.captureSpuCallRegister?.[1] ?? 0, event.data.captureSpuCallRegister?.[2] ?? 0xffffffff);
+    const secondSpuCallFilter = event.data.captureSpuCallRegister2;
+    if (secondSpuCallFilter && !module._rpcs3_web_set_spu_capture_call_register2) {
+      throw new Error("This core supports only one SPU call capture register filter");
+    }
+    module._rpcs3_web_set_spu_capture_call_register2?.(secondSpuCallFilter?.[0] ?? 0xffffffff,
+      secondSpuCallFilter?.[1] ?? 0, secondSpuCallFilter?.[2] ?? 0xffffffff);
+    const spuCallLsFilter = event.data.captureSpuCallLs;
+    const returnFilter = event.data.captureSpuCallReturn;
+    if (returnFilter && !module._rpcs3_web_set_spu_capture_call_return) {
+      throw new Error("SPU call return tracing requires a core with return filter support");
+    }
+    const [returnAddress = 0xffffffff, returnWord = 0, returnMask = 0xffffffff] = returnFilter ?? [];
+    module._rpcs3_web_set_spu_capture_call_return?.(returnAddress, returnWord, returnMask);
+    const secondReturnFilter = event.data.captureSpuCallReturn2;
+    if (secondReturnFilter && !module._rpcs3_web_set_spu_capture_call_return2) {
+      throw new Error("SPU call return tracing requires a core with two return filters");
+    }
+    const [secondAddress = 0xffffffff, secondWord = 0, secondMask = 0xffffffff] = secondReturnFilter ?? [];
+    module._rpcs3_web_set_spu_capture_call_return2?.(secondAddress, secondWord, secondMask);
+    if (spuCallLsFilter && !module._rpcs3_web_set_spu_capture_call_ls) {
+      throw new Error("This core does not support SPU call local-store filters");
+    }
+    if (spuCallLsFilter?.length >= 4) {
+      if (!module._rpcs3_web_set_spu_capture_call_ls_indirect) {
+        throw new Error("This core does not support indirect SPU call local-store filters");
+      }
+      const [reg, offset, word, mask, indirectOffset = 0xffffffff] = spuCallLsFilter;
+      module._rpcs3_web_set_spu_capture_call_ls_indirect(reg, offset, word, mask, indirectOffset);
+    } else {
+      module._rpcs3_web_set_spu_capture_call_ls?.(spuCallLsFilter?.[0] ?? 0xffffffff,
+        spuCallLsFilter?.[1] ?? 0, spuCallLsFilter?.[2] ?? 0);
+    }
+    module._rpcs3_web_set_spu_dma_capture?.(watchCaptureCallOpcode === undefined ? event.data.captureSpuDmaOpcode ?? 0xffffffff : 0xffffffff,
+      event.data.captureSpuCall === true ? captureSpuCallMode : event.data.captureSpuEntry === true ? 3 :
+        event.data.captureSpuLsWrite === true ? (watchCaptureLsWriteOpcode === undefined ? 5 : 0) :
+        event.data.captureSpuLive === true && !watchCaptureLive ? 1 : event.data.captureSpuFault === true ? 2 : 0);
     if (event.data.spuFallbackHistogram === true) {
       module.ccall("rpcs3_web_set_spu_fallback_histogram", null, ["number"], [1]);
       spuFallbackHistogram = true;
     }
     ppuProfile = event.data.ppuProfile === true;
+    const mlaaModes = new Map([["verify", 1], ["hle", 2], ["edges", 3], ["runs", 4], ["compact", 5], ["verify-compact", 6],
+      ["verify-transpose", 7], ["transpose", 8], ["hle-no-transpose", 9]]);
+    spuMlaaMode = module._rpcs3_web_set_spu_mlaa_mode && mlaaModes.has(event.data.spuMlaaMode)
+      ? event.data.spuMlaaMode : "off";
+    module._rpcs3_web_set_spu_mlaa_mode?.(mlaaModes.get(spuMlaaMode) ?? 0);
+    module._rpcs3_web_direct_set_submit_draws?.(event.data.directSubmitDraws ?? 0);
+    if (module._rpcs3_web_mlaa_set_verify_bundle) {
+      module.ccall("rpcs3_web_mlaa_set_verify_bundle", null, ["string"], [event.data.mlaaVerifyBundle ?? ""]);
+    }
+    module._rpcs3_web_mlaa_capture_arm?.(Number(event.data.mlaaCaptureStart !== undefined), Number(event.data.mlaaCaptureStart) >>> 0,
+      Number(event.data.mlaaSyncSpuCapture === true));
+    module._rpcs3_web_ppu_profile_blocks?.(ppuProfile ? 1 : 0);
     if (Array.isArray(event.data.spuTraceRange)) {
       module.ccall("rpcs3_web_set_spu_trace_range", null, ["number", "number"], [Number(event.data.spuTraceRange[0]) >>> 0, Number(event.data.spuTraceRange[1]) >>> 0]);
     }
@@ -968,52 +1223,68 @@ scope.addEventListener("message", async (event) => {
     // loop yields to this worker, so accepting a trace update here can race
     // PPU initialization and leave a thread branching through address zero.
     inputScheduleReady = false;
-    autoRecomp = event.data.autoRecomp !== false && event.data.ppuAot !== true;
-    const ppuBackend = event.data.ppuBackend === "aot" || event.data.ppuAot === true ? "aot" : "jit";
+    autoRecomp = !strictAot && event.data.autoRecomp !== false && event.data.ppuAot !== true;
+    const linkPrebuiltPrx = strictAot && typeof event.data.prxAotIndex === "string";
+    const ppuBackend = strictAot || event.data.ppuBackend === "aot" || event.data.ppuAot === true ? "aot" : "jit";
+    if (strictAot && (!suspendingCore || typeof event.data.ppuAotBundle !== "string" || typeof event.data.spuAotBundle !== "string")) {
+      throw new Error("Strict AOT requires JSPI and prebuilt PPU and SPU bundles");
+    }
     const ppuSemanticsVersion = module._rpcs3_web_ppu_codegen_semantics_version
       ? module.ccall("rpcs3_web_ppu_codegen_semantics_version", "number", [], []) >>> 0
       : 0;
     const expectedPpuPolicy = {
       semanticsVersion: ppuSemanticsVersion,
-      returnDispatch: event.data.ppuReturnDispatch === true,
-      inlineReads: autoRecomp ? event.data.ppuInlineReads !== false : event.data.ppuInlineReads === true,
+      returnDispatch: strictAot || event.data.ppuReturnDispatch === true,
+      inlineReads: strictAot || (autoRecomp ? event.data.ppuInlineReads !== false : event.data.ppuInlineReads === true),
       inlineWrites: event.data.ppuInlineWrites === true,
-      wasmRegions: autoRecomp ? event.data.wasmRegions !== false : event.data.wasmRegions === true,
+      ...(event.data.ppuInlineWrites === true ? { inlineStoreAbi: 1 } : {}),
+      wasmRegions: (strictAot || autoRecomp) ? event.data.wasmRegions !== false : event.data.wasmRegions === true,
     };
-    if (typeof event.data.spuAotBundle === "string" && !reuse) {
+    if (spuBundle) {
       const { loadSpuAotBundle } = await import("./rpcs3-spu-aot-table.mjs");
       spuAotTable = await loadSpuAotBundle({
         module,
         mainInstance,
         mainMemory,
-        manifestUrl: new URL(event.data.spuAotBundle, scope.location.href).href,
+        ...spuBundle,
+        regions: event.data.spuAotRegions !== false,
+        wgsl: suspendingCore && event.data.spuWgsl === true,
+        hleBoundaries: spuMlaaMode !== "off",
+        wgslMinPrefix: event.data.spuWgslMinPrefix,
         log: (line) => { recordLog(line); console.log(line); },
       });
       // Reserve a dedicated 16384-slot SPU hot/LLVM region immediately above SPU AOT before PPU AOT
       // claims 575k slots, so SPU workers never grow their WebAssembly.Table across the PPU AOT span.
       const table = mainInstance?.exports?.__indirect_function_table;
-      if (table && module._rpcs3_web_spu_set_hot_table_base) {
+      if (!strictAot && table && module._rpcs3_web_spu_set_hot_table_base) {
         const spuHotBase = Math.max(table.length, (spuAotTable.tableBase >>> 0) + (spuAotTable.tableSize >>> 0));
         const spuHotEnd = spuHotBase + 16384;
         if (table.length < spuHotEnd) table.grow(spuHotEnd - table.length);
         module.ccall("rpcs3_web_spu_set_hot_table_base", null, ["number"], [spuHotBase]);
       }
     }
-    if (typeof event.data.ppuAotBundle === "string" && !reuse) {
+    if (ppuBundle) {
       // Title bundle: compiled blocks placed in every worker's function table before boot, run by the PPU pthreads.
       const { loadPpuAotBundle } = await import("./rpcs3-ppu-aot-table.mjs");
       ppuAotTable = await loadPpuAotBundle({
         module,
         mainInstance,
         mainMemory,
-        manifestUrl: new URL(event.data.ppuAotBundle, scope.location.href).href,
+        ...ppuBundle,
         expectedPolicy: expectedPpuPolicy,
         log: (line) => { recordLog(line); console.log(line); },
       });
     }
     if (!reuse) {
-      // Everything either runtime tier compiles goes into the function table above the bundles
-      module.rpcs3InstallHotTable(ppuAotTable, spuAotTable);
+      if (strictAot && (!ppuAotTable || !spuAotTable)) {
+        throw new Error("Strict AOT could not register compatible PPU and SPU bundles");
+      }
+      if (module._rpcs3_web_set_strict_aot || strictAot) {
+        module.ccall("rpcs3_web_set_strict_aot", null, ["number"], [strictAot ? 1 : 0]);
+      }
+      persistentStrictAot = strictAot;
+      strictAotFailure = false;
+      if (!strictAot || linkPrebuiltPrx) module.rpcs3InstallHotTable(ppuAotTable, spuAotTable);
       // The binding map (one entry per patchpoint import) is not report material
       if (spuAotTable) spuAotTable = { ...spuAotTable, bindings: undefined };
       const ppuFailClosed = event.data.ppuFailClosed === true || ppuBackend === "aot";
@@ -1026,7 +1297,7 @@ scope.addEventListener("message", async (event) => {
       if (effectiveSpuHotThreshold > 0) {
         module.ccall("rpcs3_web_spu_set_hot_threshold", null, ["number"], [effectiveSpuHotThreshold]);
       }
-      ppuJit = event.data.ppuJit === true || (autoRecomp && event.data.ppuJit !== false);
+      ppuJit = !strictAot && (event.data.ppuJit === true || (autoRecomp && event.data.ppuJit !== false));
       if (ppuJit) {
         const effectivePpuThreshold = Number(event.data.ppuJitThreshold) > 0 ? Number(event.data.ppuJitThreshold) : 1;
         module.ccall("rpcs3_web_ppu_llvm_set_threshold", null, ["number"], [effectivePpuThreshold]);
@@ -1035,10 +1306,10 @@ scope.addEventListener("message", async (event) => {
         }
         module.ccall("rpcs3_web_ppu_llvm_set_enabled", null, ["number"], [1]);
       }
-      if (autoRecomp && module._rpcs3_web_recomp_set_enabled) {
+      if ((autoRecomp || linkPrebuiltPrx) && module._rpcs3_web_recomp_set_enabled) {
         module.ccall("rpcs3_web_recomp_set_enabled", null, ["number"], [1]);
       }
-      if (spuDecoder === "llvm" || ppuJit || autoRecomp) {
+      if (spuDecoder === "llvm" || ppuJit || autoRecomp || linkPrebuiltPrx) {
         const defaultWorkers = autoRecomp
           ? Math.max(2, Math.min(16, Math.floor((Number(scope.navigator?.hardwareConcurrency) || 8) / 2)))
           : 2;
@@ -1055,10 +1326,14 @@ scope.addEventListener("message", async (event) => {
           ppu: ppuJit || (autoRecomp && ppuBackend === "aot"),
           autoRecomp,
           recompMaxBlocksPerShard: Number(event.data.recompMaxBlocksPerShard) > 0 ? Number(event.data.recompMaxBlocksPerShard) : 2048,
-          ppuReturnDispatch: event.data.ppuReturnDispatch === true,
-          ppuInlineReads: autoRecomp ? event.data.ppuInlineReads !== false : event.data.ppuInlineReads === true,
+          prebuiltOnly: linkPrebuiltPrx,
+          onPrebuiltError: (detail) => scope.postMessage({ type: "runtime-fatal", detail, logs: logs.slice(-30) }),
+          firmwareWasmIndexUrl: linkPrebuiltPrx ? new URL(event.data.prxAotIndex, scope.location.href).href : undefined,
+          ppuReturnDispatch: expectedPpuPolicy.returnDispatch,
+          ppuInlineReads: expectedPpuPolicy.inlineReads,
+          ppuInlineWrites: expectedPpuPolicy.inlineWrites,
           spuPortableCalls: event.data.spuPortableCalls === true,
-          wasmRegions: autoRecomp ? event.data.wasmRegions !== false : event.data.wasmRegions === true,
+          wasmRegions: expectedPpuPolicy.wasmRegions,
         });
         if (spuDecoder === "llvm") module.ccall("rpcs3_web_spu_llvm_set_enabled", null, ["number"], [1]);
       }
@@ -1070,16 +1345,36 @@ scope.addEventListener("message", async (event) => {
     }
     applyPadState(event.data.pad);
     benchmark = event.data.benchmark === true;
+    spuProfileStartFlip = Number.isSafeInteger(event.data.spuProfileStartFlip) && event.data.spuProfileStartFlip >= 0
+      ? event.data.spuProfileStartFlip : undefined;
+    spuProfileActualFlip = undefined;
     if (module._rpcs3_web_ppu_batched_diagnostics_enable) module.ccall("rpcs3_web_ppu_batched_diagnostics_enable", null, ["number"], [event.data.ppuBatchedDiagnostics === false ? 0 : 1]);
+    module._rpcs3_web_ppu_boundary_history_enable?.(diagnostics ? 1 : 0);
     module.ccall("rpcs3_web_spu_dispatch_cache_enable", null, ["number"], [event.data.spuDispatchCache === false ? 0 : 1]);
-    if (module._rpcs3_web_spu_execution_slices_enable) module.ccall("rpcs3_web_spu_execution_slices_enable", null, ["number"], [event.data.spuExecutionSlices === false ? 0 : 1]);
-    if (benchmark) {
+    if (module._rpcs3_web_spu_execution_slices_enable) {
+      const enableSlices = event.data.spuExecutionSlices !== false;
+      module.ccall("rpcs3_web_spu_execution_slices_enable", null, ["number"], [enableSlices ? 1 : 0]);
+      if (!enableSlices) startup.spuExecutionSlices = false;
+    }
+    const waitsOnly = event.data.frameTiming === "waits";
+    collectFrameTiming = benchmark || event.data.frameTiming === true || waitsOnly;
+    if (collectFrameTiming) {
+      if (waitsOnly && !module._rpcs3_web_frame_timing_set_waits_only) {
+        throw new Error("Waits-only frame timing requires a JSPI core with wait timing support");
+      }
+      module._rpcs3_web_frame_timing_set_waits_only?.(waitsOnly ? 1 : 0);
       module.ccall("rpcs3_web_frame_timing_start", null, [], []);
+    }
+    if (benchmark || spuProfileStartFlip === 0) {
       module.ccall("rpcs3_web_spu_dispatch_profile_enable", null, [], []);
+      if (spuProfileStartFlip === 0) spuProfileActualFlip = 0;
     }
     if (suspendingCore || autoRecomp) {
       // Booting on its own thread keeps this worker's JS event loop free to service both
       // suspending filesystem tasks and whole-module static recompilation of EBOOT + .sprx modules!
+      finishPhase("configureAndLinkMs");
+      if (spuAotTable) startup.spuCompileMs = Math.round(spuAotTable.compileMs);
+      if (ppuAotTable) startup.ppuCompileMs = Math.round(ppuAotTable.compileMs);
       console.log(`RPCS3 Web: starting async boot of ${path} (suspending=${suspendingCore}, autoRecomp=${autoRecomp})`);
       bootResult = module.ccall("rpcs3_web_boot_begin", "number", ["string"], [path]);
       while (bootResult === 0 && !module.ccall("rpcs3_web_boot_finished", "number", [], [])) {
@@ -1088,6 +1383,8 @@ scope.addEventListener("message", async (event) => {
         await new Promise((resolve) => setTimeout(resolve, 4));
       }
       if (bootResult === 0) bootResult = module.ccall("rpcs3_web_boot_result", "number", [], []);
+      finishPhase("bootGuestMs");
+      console.info("[rpcs3-startup] " + JSON.stringify(startup));
       console.log(`RPCS3 Web: async boot finished with result ${bootResult}`);
     } else {
       bootResult = module.ccall("rpcs3_web_boot", "number", ["string"], [path]);
@@ -1110,7 +1407,7 @@ scope.addEventListener("message", async (event) => {
       });
     }
     progress();
-    progressTimer = setInterval(() => progress(Boolean(initialized)), progressIntervalMs);
+    progressTimer = setInterval(() => progress(diagnostics && Boolean(initialized)), progressIntervalMs);
     if (event.data.completion === "dispatch") {
       await captureDispatch(String(event.data.expectedVerdict ?? ""), Number(event.data.dispatchTimeoutMs) || 30_000);
     } else {

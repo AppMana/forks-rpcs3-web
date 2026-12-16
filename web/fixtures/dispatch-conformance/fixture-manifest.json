@@ -10,7 +10,7 @@
     "spu": "spu-gcc (GCC) 7.2.0"
   },
   "source": {
-    "sha256": "b004a8066b9ce8808acbb80a22ddb8dab4289b9a3d1982b1ccfdc75b8139f1e3",
+    "sha256": "1f4d9a04cba979f3ebc02cf1e0f61da6cdf3f0aaaf7c23da7c1a31cd39b7c23e",
     "files": [
       "Makefile",
       "raw_spu/Makefile",
@@ -23,13 +23,13 @@
   "outputs": {
     "elf": {
       "file": "bin/test/web_dispatch_conformance.elf",
-      "bytes": 1002767,
-      "sha256": "477f9e8e2d6dce7fabe2662c71f87c8ce58e3edeceb5f5fd87c6e698284b8a18"
+      "bytes": 1002775,
+      "sha256": "c4a62b5e37862fdaacc9f14b385030d85e9051c65ddb9f297ae752a6e9341089"
     },
     "self": {
       "file": "bin/test/web_dispatch_conformance.self",
       "bytes": 270736,
-      "sha256": "b768009030c44e1a9cd41462d1504b1cc3d147acbdc8d5dd9f81d578aa73bfdc"
+      "sha256": "0a592cb11ffcf758a7fc51077e84f9c4184f179b8879ba4c46c6756faa501c47"
     }
   }
 }

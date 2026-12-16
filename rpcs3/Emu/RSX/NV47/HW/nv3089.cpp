@@ -296,6 +296,11 @@ namespace rsx
 			}
 
 			src_info.format = src_color_format;
+#ifdef RPCS3_WEB
+			RSX(ctx)->trace_memory_transfer("NV3089", src_address + in_offset, in_pitch * (in_h - 1) + src_line_length,
+				dst_address + out_offset, out_pitch * (clip_h - 1) + out_bpp * clip_w, in_pitch, out_pitch);
+#endif
+
 			src_info.origin = in_origin;
 			src_info.width = in_w;
 			src_info.height = in_h;
@@ -342,8 +347,6 @@ namespace rsx
 			bool interpolate)
 		{
 			// Page write versions of the destination rows (the range the texture cache's dst_range covers)
-			struct note_write_t { u32 addr; u32 size; ~note_write_t() { vm::note_write(addr, size); } }
-			note_write_{ dst.rsx_address, dst.pitch * (dst.clip_height - 1) + (dst.bpp * dst.clip_width) };
 			std::vector<u8> temp2;
 
 			if (!need_convert) [[ likely ]]
@@ -367,8 +370,10 @@ namespace rsx
 					if (dst.pitch != src.pitch || dst.pitch != dst.bpp * out_w)
 					{
 						const u32 buffer_pitch = dst.bpp * out_w;
-						temp2.resize(buffer_pitch * out_h);
-						std::add_pointer_t<u8> buf = temp2.data(), pixels = src.pixels;
+						// Every byte of the packed staging buffer is copied from source.
+						const auto packed = std::make_unique_for_overwrite<u8[]>(usz{buffer_pitch} * out_h);
+						u8* buf = packed.get();
+						u8* pixels = src.pixels;
 
 						// Read the whole buffer from source
 						for (u32 y = 0; y < out_h; ++y)
@@ -378,7 +383,8 @@ namespace rsx
 							buf += buffer_pitch;
 						}
 
-						buf = temp2.data(), pixels = dst.pixels;
+						buf = packed.get();
+						pixels = dst.pixels;
 
 						// Write to destination
 						for (u32 y = 0; y < out_h; ++y)
@@ -483,7 +489,7 @@ namespace rsx
 			return {};
 		}
 
-		void swizzled_copy_2(
+		u32 swizzled_copy_2(
 			const u8* linear_pixels,
 			u8* swizzled_pixels,
 			u32 linear_pitch,
@@ -543,7 +549,10 @@ namespace rsx
 			case 4:
 				convert_linear_swizzle<u32, false>(linear_pixels, swizzled_pixels, sw_width, sw_height, linear_pitch);
 				break;
+			default:
+				return 0;
 			}
+			return sw_width * sw_height * out_bpp;
 		}
 
 		std::vector<u8> _mirror_transform(const blit_src_info& src, bool flip_x, bool flip_y)
@@ -654,9 +663,11 @@ namespace rsx
 				dst.pixels = tmp.data();
 			}
 
+			u32 written_size;
 			if (REGS(ctx)->blit_engine_context_surface() != blit_engine::context_surface::swizzle2d)
 			{
 				linear_copy(dst, src, out_w, out_h, slice_h, in_format, out_format, need_convert, need_clip, src_is_temp, interpolate);
+				written_size = dst.pitch * (dst.clip_height - 1) + dst.bpp * dst.clip_width;
 			}
 			else
 			{
@@ -673,7 +684,7 @@ namespace rsx
 				}
 
 				// Swizzle_copy_2 only pads the data and encodes it as a swizzled output. Transformation (scaling, rotation, etc) is done in swizzle_copy_1
-				swizzled_copy_2(pixels_src, dst.pixels, src_pitch, out_w, out_h, dst.bpp);
+				written_size = swizzled_copy_2(pixels_src, dst.pixels, src_pitch, out_w, out_h, dst.bpp);
 			}
 
 			if (tiled_region)
@@ -693,6 +704,11 @@ namespace rsx
 					dst.clip_width,
 					dst.clip_height
 				);
+				vm::note_write(tiled_region.base_address, tiled_region.tile->size);
+			}
+			else
+			{
+				vm::note_write(dst.rsx_address, written_size);
 			}
 		}
 	}

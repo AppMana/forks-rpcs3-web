@@ -95,7 +95,7 @@ public:
 		WGPUBuffer buffer = nullptr;
 		u64 size = 0;
 		u64 offset = 0;
-		u64 flushed = 0;                 // staged bytes below this offset already reached the buffer
+		u64 uploaded = 0;
 		std::vector<std::byte> staging;  // this frame's contents, written to the buffer at submit
 	};
 
@@ -197,10 +197,15 @@ public:
 private:
 	void on_init_thread() override;
 	void on_exit() override;
+	void on_semaphore_acquire_wait() override;
 	void begin() override;
 	void end() override;
 	void clear_surface(u32 mask) override;
 	void flip(const rsx::display_flip_info_t& info) override;
+#ifdef RPCS3_WEB_JSPI
+	bool scaled_image_from_memory(const rsx::blit_src_info& src, const rsx::blit_dst_info& dst, bool interpolate) override;
+	void release_surface_readback();
+#endif
 
 	bool configure_surface();
 	void prepare_rtts(rsx::framebuffer_creation_context context);
@@ -218,7 +223,9 @@ private:
 	WGPUCommandEncoder encoder();
 	void begin_pass(const targets& targets);
 	void end_pass();
-	void submit();
+	void submit_commands();
+	void submit(bool recycle_rings = true);
+	u64 m_draws_at_submit = 0;
 	u64 ring_allocate(ring_buffer& ring, u64 bytes, WGPUBufferUsage usage, const char* label, u64 guard_slack = 0);
 	void ring_write(ring_buffer& ring, u64 offset, const void* data, usz size);
 	void flush_ring(ring_buffer& ring);
@@ -244,6 +251,7 @@ private:
 	WGPUDevice m_device = nullptr;
 	WGPUQueue m_queue = nullptr;
 	WGPUSurface m_surface = nullptr;
+	WGPUTexture m_headless_target = nullptr;
 	u32 m_surface_width = 0;
 	u32 m_surface_height = 0;
 	u64 m_presented = 0;
@@ -252,10 +260,12 @@ private:
 	using draw_bind_key = rsx::webgpu::draw_binding_key;
 	using draw_bind_hash = rsx::webgpu::draw_binding_hash;
 	std::unordered_map<draw_bind_key, WGPUBindGroup, draw_bind_hash> m_draw_bind_groups;
-	std::unordered_map<draw_bind_key, WGPUBindGroup, draw_bind_hash> m_buffer_bind_groups;
+	std::unordered_map<rsx::webgpu::draw_buffer_binding_key, WGPUBindGroup, draw_bind_hash> m_buffer_bind_groups;
 	void clear_draw_bind_groups();
 	void clear_buffer_bind_groups();
-	WGPUBindGroup cached_draw_bind_group(const draw_bind_key& key, const WGPUBindGroupDescriptor& descriptor, bool texture);
+	template <typename Cache>
+	WGPUBindGroup cached_draw_bind_group(Cache& cache, const typename Cache::key_type& key,
+		const WGPUBindGroupDescriptor& descriptor, u64& hits, u64& creates);
 	WGPUBindGroupLayout m_draw_buffer_layout = nullptr;
 	u64 m_surface_write_seq = 1;
 	u64 m_rtt_config_seq = 1;
@@ -308,10 +318,25 @@ private:
 	u64 m_last_vconst_frame = ~0ull;
 	u32 m_last_vconst_count = 0;
 	WGPUBuffer m_last_vconst_buffer = nullptr;
+	WGPUBuffer m_last_fragment_buffer = nullptr;
+	WGPUBuffer m_last_vertex_env_buffer = nullptr;
+	u64 m_last_vertex_env_offset = 0;
+	u64 m_last_fragment_offset = 0;
+	u64 m_last_fragment_bytes = 0;
 
 	ring_buffer m_uniform_ring;
 	ring_buffer m_stream_ring;
 	ring_buffer m_index_ring;
+	struct stream_cache_entry
+	{
+		u64 offset = 0;
+		usz size = 0;
+		u32 address = 0;
+		u32 generation = 0;
+	};
+	std::array<stream_cache_entry, 16384> m_stream_cache;
+	u32 m_stream_cache_generation = 1;
+	void invalidate_stream_cache();
 	u64 m_frame_serial = 0;
 
 	std::unordered_map<program_key, gpu_program, byte_hash<program_key>> m_programs;
@@ -324,6 +349,18 @@ private:
 	std::unordered_map<u64, gpu_texture> m_textures;
 	std::vector<std::byte> m_guest_staging;   // contiguous copy of a texture's guest bytes (16-byte aligned inside)
 	std::vector<std::byte> m_decode_staging;  // decoded subresource rows for wgpuQueueWriteTexture
+#ifdef RPCS3_WEB_JSPI
+	struct surface_readback
+	{
+		WGPUBuffer buffer = nullptr;
+		WGPUTexture texture = nullptr;
+		u64 write_seq = 0;
+		u32 first_row = 0;
+		u32 row_count = 0;
+		u32 pitch = 0;
+	} m_surface_readback;
+	WGPUBuffer m_surface_readback_storage = nullptr;
+#endif
 	u64 m_texture_bytes = 0;
 	std::array<WGPUTextureView, 4> m_null_views{};
 	WGPUSampler m_null_sampler = nullptr;
@@ -342,8 +379,16 @@ public:
 		u64 texture_bind_group_creates = 0;
 		u64 bind_group_hits = 0;
 		u64 bind_group_creates = 0;
+		u64 ring_upload_bytes = 0;
+		u64 stream_upload_bytes = 0;
+		u64 stream_reuse_hits = 0;
+		u64 index_upload_bytes = 0;
+		u64 uniform_ring_grows = 0;
 		u64 draws = 0;
+		u64 draw_attempts = 0;
 		u64 draws_skipped = 0;
+		u64 draws_incomplete_target = 0;
+		u64 draws_conditionally_disabled = 0;
 		u64 clears = 0;
 		u64 programs = 0;
 		u64 remapped_color_programs = 0;
@@ -372,13 +417,15 @@ public:
 		u32 len = 0;
 		u64 hash = 0;
 	};
-	ucode_hash_cache_t m_vp_hash_cache, m_fp_hash_cache;
-	struct fp_frame_hash_entry_t
+	ucode_hash_cache_t m_vp_hash_cache;
+	u64 m_fp_hash = 0;
+	struct fp_hash_entry_t
 	{
 		const void* data = nullptr;
+		u32 address = 0;
 		u32 len = 0;
-		u64 frame = umax;
+		u64 version = 0;
 		u64 hash = 0;
 	};
-	std::array<fp_frame_hash_entry_t, 256> m_fp_frame_hashes{};
+	std::array<fp_hash_entry_t, 256> m_fp_hashes{};
 };

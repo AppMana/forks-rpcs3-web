@@ -101,6 +101,10 @@ namespace rsx
 			const auto read_length = in_pitch * (line_count - 1) + in_width_in_bytes;
 			const auto write_length = out_pitch * (line_count - 1) + out_width_in_bytes;
 
+#ifdef RPCS3_WEB
+			RSX(ctx)->trace_memory_transfer("NV0039", read_address, read_length, write_address, write_length, in_pitch, out_pitch);
+#endif
+
 			RSX(ctx)->invalidate_fragment_program(dst_dma, dst_offset, write_length);
 
 			if (const auto result = RSX(ctx)->read_barrier(read_address, read_length, !is_block_transfer);

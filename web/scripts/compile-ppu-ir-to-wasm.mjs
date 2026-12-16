@@ -15,8 +15,15 @@ const args = process.argv.slice(2);
 const inputArgs = args.filter((argument) => argument.endsWith(".ll"));
 const outputArg = args.find((argument) => argument.endsWith(".wasm"));
 const options = args.filter((argument) => argument.startsWith("--"));
+if (options.includes("--inputs-from-stdin")) {
+  const listed = JSON.parse(readFileSync(0, "utf8"));
+  if (!Array.isArray(listed) || !listed.every((input) => typeof input === "string" && input.endsWith(".ll"))) {
+    throw new Error("stdin must contain a JSON array of LLVM IR paths");
+  }
+  for (const input of listed) inputArgs.push(input);
+}
 if (!inputArgs.length || !outputArg) {
-  throw new Error("usage: compile-ppu-ir-to-wasm.mjs INPUT.ll [MORE.ll ...] OUTPUT.wasm [--pic] [--export=NAME | --export-all] [--jobs=N]");
+  throw new Error("usage: compile-ppu-ir-to-wasm.mjs [INPUT.ll ... | --inputs-from-stdin] OUTPUT.wasm [--pic] [--export=NAME | --export-all] [--jobs=N]");
 }
 const execFileAsync = promisify(execFile);
 
@@ -129,7 +136,10 @@ try {
     "-o",
     output,
   ].filter(Boolean);
-  execFileSync(wasmLd, linkOptions, { stdio: "inherit" });
+  const responseFile = join(scratch, "link.rsp");
+  const quote = (argument) => '"' + argument.replaceAll("\\", "\\\\").replaceAll('"', '\\"') + '"';
+  await writeFile(responseFile, linkOptions.map(quote).join("\n"));
+  execFileSync(wasmLd, [`@${responseFile}`], { stdio: "inherit" });
 
   const bytes = readFileSync(output);
   const module = new WebAssembly.Module(bytes);

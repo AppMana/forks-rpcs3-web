@@ -2,6 +2,7 @@
 #include "Emu/Cell/PPUModule.h"
 
 #include "Utilities/bin_patch.h"
+#include "Utilities/FiberFirmwareAbi.h"
 #include "Utilities/StrUtil.h"
 #include "Utilities/address_range.h"
 #include "util/serialization.hpp"
@@ -32,8 +33,13 @@
 
 LOG_CHANNEL(ppu_loader);
 
+extern atomic_t<u32> g_ppu_far_jump_generation;
+
 #ifdef RPCS3_WEB
 extern u32 ppu_get_exported_func_addr(u32 fnid, const std::string& module_name);
+#ifdef RPCS3_WEB
+extern atomic_t<bool> g_web_strict_aot;
+#endif
 
 namespace
 {
@@ -52,12 +58,15 @@ namespace
 	{
 		if (!stub)
 		{
-			return;
+			// The offline lifter can recover a trampoline from its import-slot
+			// load even when the original slot contains no stub address.
+			stub = descriptor;
 		}
 
 		std::lock_guard lock(g_ppu_web_import_stub_mutex);
 		g_ppu_web_import_stubs.insert_or_assign(stub, ppu_web_import_stub_info{std::move(module), std::move(name), fnid});
 		g_ppu_web_import_descriptors.insert_or_assign(descriptor, stub);
+		g_ppu_far_jump_generation.fetch_add(1);
 	}
 
 	void ppu_web_record_import_descriptor(u32 descriptor, u32 stub)
@@ -69,7 +78,127 @@ namespace
 
 		std::lock_guard lock(g_ppu_web_import_stub_mutex);
 		g_ppu_web_import_descriptors.insert_or_assign(descriptor, stub);
+		g_ppu_far_jump_generation.fetch_add(1);
 	}
+}
+
+std::shared_ptr<const ppu_spurs_firmware_resources> ppu_web_find_spurs_firmware_resources(u32 export_opd)
+{
+	auto [prx, resources] = idm::select<lv2_obj, lv2_prx>([export_opd](u32, lv2_prx& prx) -> std::shared_ptr<const ppu_spurs_firmware_resources>
+	{
+		auto resources = std::atomic_load(&prx.spurs_firmware_resources);
+		if (resources && export_opd)
+		{
+			const bool owns_export = std::any_of(prx.segs.begin(), prx.segs.end(), [export_opd](const ppu_segment& segment)
+			{
+				return export_opd >= segment.addr && u64{export_opd - segment.addr} + 8 <= segment.filesz;
+			});
+			if (!owns_export)
+				return {};
+		}
+		return resources;
+	});
+	return resources;
+}
+
+fiber_firmware_abi::scheduler_view ppu_web_find_fiber_scheduler(u32 export_opd)
+{
+	if (!export_opd)
+		return {};
+	using namespace fiber_firmware_abi;
+	struct scheduler_image
+	{
+		u32 export_opd{};
+		u32 generation{};
+		u32 tls_word{};
+		u32 code{};
+	};
+	thread_local std::array<scheduler_image, 32> images{};
+	auto& cached = images[(export_opd >> 3) & (images.size() - 1)];
+	const u32 generation = g_ppu_far_jump_generation.load();
+	if (cached.export_opd != export_opd || cached.generation != generation)
+	{
+		auto [prx, word] = idm::select<lv2_obj, lv2_prx>([export_opd](u32, lv2_prx& module) -> u32
+		{
+			if (std::memcmp(module.sha1, sha1_bytes, sizeof(module.sha1)) != 0 || module.segs.size() <= tls_word_segment)
+				return 0;
+			const auto& data = module.segs[tls_word_segment];
+			const auto& code = module.segs[0];
+			if (!(data.flags & 2) || data.size < tls_word_offset + sizeof(u32) ||
+				!(code.flags & 1) || code.filesz < wait_flag_return + sizeof(u32))
+				return 0;
+			const bool owns_export = std::any_of(module.segs.begin(), module.segs.end(), [export_opd](const ppu_segment& segment)
+			{
+				return export_opd >= segment.addr && u64{export_opd - segment.addr} + 8 <= segment.filesz;
+			});
+			return owns_export ? data.addr + tls_word_offset : 0;
+		});
+		if (!word)
+			return {};
+		// Cache the verified module layout only. Read relocated OPD and TOC
+		// words live and never hold a module reference across guest calls.
+		cached = {export_opd, generation, word, prx->segs[0].addr};
+	}
+	be_t<u32> toc{};
+	if (!vm::try_access(export_opd + 4, &toc, sizeof(toc), false))
+		return {};
+	be_t<u32> argument{};
+	if (toc < scheduler_argument_toc_displacement ||
+		!vm::try_access(toc - scheduler_argument_toc_displacement, &argument, sizeof(argument), false) || !argument)
+		return {};
+	be_t<u32> bootstrap{};
+	if (!vm::try_access(toc - fiber_bootstrap_toc_displacement, &bootstrap, sizeof(bootstrap), false))
+		return {};
+	const u32 code = cached.code;
+	return {cached.tls_word, code + wait_signal_continuation, toc, code + scheduler_call, argument, code + yield_return, code + wait_flag_return,
+		code + exit_return, code + join_lock, code + join_unlock, bootstrap, code + run_call, code + run_return};
+}
+
+extern std::optional<u32> ppu_web_find_forced_import_hle(u32 faddr, u32 fnid, u32 export_opd, bool& fixed, bool& allow_transfer)
+{
+	u32 index = 0;
+	bool needs_exit_code = false;
+	bool needs_job_policy = false;
+	bool needs_kernel = false;
+	bool needs_system_teardown = false;
+	bool needs_fiber_scheduler = false;
+	{
+		reader_lock lock(g_ppu_web_import_stub_mutex);
+		const auto descriptor = g_ppu_web_import_descriptors.find(faddr);
+		if (descriptor == g_ppu_web_import_descriptors.end()) return {};
+		const auto stub = g_ppu_web_import_stubs.find(descriptor->second);
+		if (stub == g_ppu_web_import_stubs.end() || stub->second.fnid != fnid) return {};
+		const auto* module = ppu_module_manager::get_module(stub->second.module);
+		if (!module) return {};
+		const auto function = module->functions.find(fnid);
+		if (function == module->functions.end()) return {};
+		index = function->second.index;
+		allow_transfer = (function->second.flags & MFF_WEB_HLE_TRANSFER) != 0;
+		if (function->second.flags & ppu_web_aot_hle_flags)
+		{
+			fixed = true;
+			return index;
+		}
+		needs_fiber_scheduler = (function->second.flags & MFF_FIBER_SCHEDULER) != 0;
+		if (!needs_fiber_scheduler && !(function->second.flags & (MFF_SPURS_TASKSET | MFF_SPURS_TASKSET_EXIT_CODE | MFF_SPURS_JOB_CHAIN | MFF_SPURS_INITIALIZE | MFF_SPURS_FINALIZE)))
+			return {};
+		needs_exit_code = (function->second.flags & MFF_SPURS_TASKSET_EXIT_CODE) != 0;
+		needs_job_policy = (function->second.flags & MFF_SPURS_JOB_CHAIN) != 0;
+		needs_kernel = (function->second.flags & MFF_SPURS_INITIALIZE) != 0;
+		needs_system_teardown = (function->second.flags & MFF_SPURS_FINALIZE) != 0;
+	}
+
+	if (needs_fiber_scheduler)
+		return ppu_web_find_fiber_scheduler(export_opd).tls_word ? std::optional{index} : std::nullopt;
+
+	if (export_opd)
+	{
+		const auto resources = ppu_web_find_spurs_firmware_resources(export_opd);
+		if (resources && (!needs_exit_code || resources->exit_code_program) && (!needs_job_policy || resources->job_policy_module)
+			&& (!needs_kernel || resources->kernel2) && (!needs_system_teardown || resources->stop_default_system_workload_pc))
+			return index;
+	}
+	return {};
 }
 
 extern std::string ppu_web_describe_import(u32 stub, u32 descriptor)
@@ -232,6 +361,29 @@ void ppu_module_manager::initialize_modules()
 	{
 		_module.second->initialize();
 	}
+}
+
+std::string ppu_module_manager::aot_hle_catalog()
+{
+	std::vector<std::string> entries;
+	for (const auto& [name, module] : get())
+	{
+		if (!module) continue;
+		for (const auto& [nid, function] : module->functions)
+		{
+			const u32 eligibility = (function.flags & ppu_web_aot_hle_flags) ? 1 :
+				(function.flags & MFF_FIBER_SCHEDULER) ? 7 :
+				(function.flags & MFF_SPURS_FINALIZE) ? 6 :
+				(function.flags & MFF_SPURS_INITIALIZE) ? 5 :
+				(function.flags & MFF_SPURS_JOB_CHAIN) ? 4 :
+				(function.flags & MFF_SPURS_TASKSET_EXIT_CODE) ? 3 : (function.flags & MFF_SPURS_TASKSET) ? 2 : 0;
+			entries.emplace_back(fmt::format("%s\t%u\t%u\n", name, nid, eligibility));
+		}
+	}
+	std::sort(entries.begin(), entries.end());
+	std::string catalog;
+	for (const auto& entry : entries) catalog += entry;
+	return catalog;
 }
 
 // Global linkage information
@@ -775,7 +927,6 @@ struct ppu_prx_module_info
 };
 
 bool ppu_form_branch_to_code(u32 entry, u32 target);
-extern atomic_t<u32> g_ppu_far_jump_generation;
 
 extern u32 ppu_get_exported_func_addr(u32 fnid, const std::string& module_name)
 {
@@ -986,16 +1137,17 @@ static auto ppu_load_exports(const ppu_module<lv2_obj>& _module, ppu_linkage_inf
 				// Static function
 				const auto _sf = _sm && _sm->functions.count(fnid) ? &::at32(_sm->functions, fnid) : nullptr;
 #ifdef RPCS3_WEB
-				// Browser execution is HLE-first. A registered host implementation is
-				// authoritative even when the firmware module was selected for LLE:
-				// resolving through a firmware export that was not loaded leaves the
-				// imported descriptor pointing at an uninitialised OPD.
-				const bool web_hle_first = _sf != nullptr;
+				// A firmware export is concrete here: its module was loaded. The
+				// strict offline linker replaces it only for an audited HLE entry.
+				// HLE-only modules bind through the loader's default HLE descriptor.
+				const bool web_hle_first = _sf != nullptr && !g_web_strict_aot && !(_sf->flags & MFF_WEB_HLE_TRANSFER);
+				constexpr u32 export_hle_flags = ppu_web_aot_hle_flags;
 #else
 				constexpr bool web_hle_first = false;
+				constexpr u32 export_hle_flags = MFF_FORCED_HLE | MFF_PERFECT;
 #endif
 
-				if (_sf && (web_hle_first || (_sf->flags & (MFF_FORCED_HLE | MFF_PERFECT))))
+				if (_sf && (web_hle_first || (_sf->flags & export_hle_flags)))
 				{
 					// Inject a branch to the HLE implementation
 					const u32 target = g_fxo->get<ppu_function_manager>().func_addr(_sf->index, true);
@@ -1149,18 +1301,19 @@ static import_result_t ppu_load_imports(const ppu_module<lv2_obj>& _module, std:
 
 			// Check address
 			// TODO: The address of use should be extracted from analyser instead
-			if (fstub && fstub >= _module.segs[0].addr && fstub < _module.segs[0].addr + _module.segs[0].size)
+			const bool has_stub = fstub && fstub >= _module.segs[0].addr && fstub < _module.segs[0].addr + _module.segs[0].size;
+			if (has_stub)
 			{
 				nid_to_use_addr.emplace(fnid, fstub);
-#ifdef RPCS3_WEB
-				ppu_web_record_import_stub(fstub, faddr, module_name, ppu_get_function_name(module_name, fnid), fnid);
-#endif
 			}
+#ifdef RPCS3_WEB
+			ppu_web_record_import_stub(has_stub ? fstub : 0, faddr, module_name, ppu_get_function_name(module_name, fnid), fnid);
+#endif
 
 			// Link address (special HLE function by default)
 			const u32 link_addr = flink.export_addr ? flink.export_addr : g_fxo->get<ppu_function_manager>().addr;
 #ifdef RPCS3_WEB
-			ppu_web_record_import_descriptor(link_addr, fstub);
+			ppu_web_record_import_descriptor(link_addr, has_stub ? fstub : 0);
 #endif
 
 			// Write import table
@@ -2188,6 +2341,7 @@ void ppu_unload_prx(const lv2_prx& prx)
 	}
 
 #ifdef RPCS3_WEB
+	g_ppu_far_jump_generation.fetch_add(1);
 	extern void ppu_web_clear_prx_range(u32 addr, u32 size);
 	extern void ppu_web_recomp_forget_range(u32 addr, u32 size);
 	for (const auto& seg : prx.segs)

@@ -278,6 +278,9 @@ public:
 	}
 
 	static void make_scheduler_ready();
+#ifdef RPCS3_WEB
+	static void append_web_scheduler_snapshot(std::string& snapshot);
+#endif
 
 	static std::pair<ppu_thread_status, u32> ppu_state(ppu_thread* ppu, bool lock_idm = true, bool lock_lv2 = true);
 

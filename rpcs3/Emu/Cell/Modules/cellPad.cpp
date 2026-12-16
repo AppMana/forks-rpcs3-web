@@ -1339,18 +1339,18 @@ s32 sys_io_3733EA3C(u32 port_no, vm::ptr<u32> device_type, vm::ptr<CellPadData> 
 
 void cellPad_init()
 {
-	REG_FUNC(sys_io, cellPadInit);
-	REG_FUNC(sys_io, cellPadEnd);
+	REG_FUNC(sys_io, cellPadInit).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(sys_io, cellPadEnd).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellPadClearBuf);
-	REG_FUNC(sys_io, cellPadGetData);
+	REG_FUNC(sys_io, cellPadGetData).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellPadGetRawData); //
 	REG_FUNC(sys_io, cellPadGetDataExtra);
-	REG_FUNC(sys_io, cellPadSetActDirect);
+	REG_FUNC(sys_io, cellPadSetActDirect).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellPadGetInfo); //
 	REG_FUNC(sys_io, cellPadGetInfo2);
-	REG_FUNC(sys_io, cellPadPeriphGetInfo);
+	REG_FUNC(sys_io, cellPadPeriphGetInfo).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellPadPeriphGetData);
-	REG_FUNC(sys_io, cellPadSetPortSetting);
+	REG_FUNC(sys_io, cellPadSetPortSetting).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellPadInfoPressMode); //
 	REG_FUNC(sys_io, cellPadInfoSensorMode); //
 	REG_FUNC(sys_io, cellPadSetPressMode); //

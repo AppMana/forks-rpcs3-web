@@ -8,10 +8,13 @@
 #include "Emu/Cell/lv2/sys_prx.h"
 #include "Emu/Cell/lv2/sys_sync.h"
 #include "Utilities/File.h"
+#include "Utilities/FiberFirmwareAbi.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <span>
 #include <sstream>
 #include <unordered_map>
 
@@ -262,8 +265,11 @@ namespace ps3recomp
 				const uint16_t attributes = read_be16(hdr + 4);
 				const uint16_t num_func = read_be16(hdr + 6);
 				const uint16_t num_var = read_be16(hdr + 8);
+				const uint32_t name_ptr = read_be32(hdr + 16);
+				const uint32_t nids_ptr = read_be32(hdr + 20);
 				const uint32_t addrs_ptr = read_be32(hdr + 24);
 				const bool is_special_mgmt = ((attributes & 0x8000u) != 0) && ((attributes & 0x0001u) == 0);
+				const std::string module_name = !is_special_mgmt && name_ptr ? read_cstring(desc, name_ptr) : std::string{};
 				const uint32_t export_count = is_special_mgmt
 					? (static_cast<uint32_t>(num_func) + static_cast<uint32_t>(num_var))
 					: static_cast<uint32_t>(num_func);
@@ -280,6 +286,11 @@ namespace ps3recomp
 							(fpc & 3u) == 0 && desc.is_exec_addr(fpc))
 						{
 							desc.opds.push_back({faddr, fpc, ftoc});
+							uint32_t fnid = 0;
+							if (!module_name.empty() && nids_ptr && desc.read_u32_be(nids_ptr + i * 4u, fnid))
+							{
+								desc.function_exports.push_back({module_name, fnid, fpc});
+							}
 						}
 					}
 				}
@@ -308,7 +319,7 @@ namespace ps3recomp
 					const uint16_t e_phentsize = read_be16(p + 42);
 					const uint16_t e_phnum = read_be16(p + 44);
 					if (e_entry >= 0x40000u || (e_entry & 3u) != 0 || e_phentsize < 32 || e_phnum == 0 || e_phnum > 32) continue;
-					if (off + e_phoff + static_cast<size_t>(e_phnum) * e_phentsize > len) continue;
+					if (e_phoff > len - off || static_cast<size_t>(e_phnum) * e_phentsize > len - off - e_phoff) continue;
 
 					SpuImageDesc spu;
 					spu.guest_addr = seg.vaddr + static_cast<uint32_t>(off);
@@ -327,7 +338,8 @@ namespace ps3recomp
 						const uint32_t p_filesz = read_be32(ph + 16);
 						const uint32_t p_memsz = read_be32(ph + 20);
 						if (p_type != 1 || p_memsz == 0) continue; // PT_LOAD
-						if (p_vaddr >= 0x40000u || p_vaddr + p_memsz > 0x40000u || off + p_offset + p_filesz > len)
+						if (p_vaddr >= 0x40000u || p_memsz > 0x40000u - p_vaddr || p_filesz > p_memsz
+							|| p_offset > len - off || p_filesz > len - off - p_offset)
 						{
 							valid = false;
 							break;
@@ -396,6 +408,22 @@ namespace ps3recomp
 			elf = decrypted_buf;
 		}
 
+		if (elf[0] == 0x7f && elf[1] == 'E' && elf[2] == 'L' && elf[3] == 'F'
+			&& elf[4] == 1 && elf[5] == 2 && read_be16(elf.data() + 18) == 0x17)
+		{
+			SegmentDesc image;
+			image.data.assign(elf.begin(), elf.end());
+			out.segments.push_back(std::move(image));
+			out.segments[0].filesz = static_cast<u32>(elf.size());
+			scan_embedded_spu_elfs(out);
+			out.segments.clear();
+			if (out.spu_images.size() == 1)
+			{
+				return true;
+			}
+			err = "Expected a valid standalone SPU ELF for " + out.name;
+			return false;
+		}
 		if (elf[0] != 0x7f || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F' || elf[4] != 2 || elf[5] != 2)
 		{
 			err = "Expected 64-bit Big-Endian Cell PPU ELF for " + out.name;
@@ -444,6 +472,12 @@ namespace ps3recomp
 			phdrs.push_back(ph);
 
 			if (ph.p_type != 1) continue; // PT_LOAD
+			if (ph.p_filesz > ph.p_memsz || ph.p_memsz > std::numeric_limits<u32>::max()
+				|| (ph.p_filesz && (ph.p_offset > elf.size() || ph.p_filesz > elf.size() - ph.p_offset)))
+			{
+				err = "Corrupt PT_LOAD segment bounds in " + out.name;
+				return false;
+			}
 			SegmentDesc seg;
 			seg.filesz = static_cast<uint32_t>(ph.p_filesz);
 			seg.memsz = static_cast<uint32_t>(ph.p_memsz);
@@ -462,11 +496,6 @@ namespace ps3recomp
 			}
 			if (seg.memsz > 0)
 			{
-				if (ph.p_offset + ph.p_filesz > elf.size())
-				{
-					err = "Corrupt PT_LOAD segment bounds in " + out.name;
-					return false;
-				}
 				// +64 KiB zeroed tail so ppu_module::get_ptr never reads past segment allocation
 				seg.data.assign(static_cast<size_t>(seg.memsz) + 0x10000u, 0);
 				if (seg.filesz)
@@ -573,6 +602,21 @@ namespace ps3recomp
 
 		if (e_shoff && e_shnum && e_shentsize >= 64)
 		{
+			std::span<const uint8_t> section_names;
+			const uint16_t name_index = read_be16(elf.data() + 62);
+			if (name_index < e_shnum && e_shoff <= elf.size())
+			{
+				const uint64_t name_header = u64{name_index} * e_shentsize;
+				if (name_header + 64 <= elf.size() - e_shoff)
+				{
+					const auto* header = elf.data() + e_shoff + name_header;
+					const uint64_t offset = read_be64(header + 24);
+					const uint64_t size = read_be64(header + 32);
+					if (offset <= elf.size() && size <= elf.size() - offset)
+						section_names = {elf.data() + offset, static_cast<size_t>(size)};
+				}
+			}
+
 			uint32_t max_exec_end = 0;
 			for (uint16_t i = 0; i < e_shnum; ++i)
 			{
@@ -615,6 +659,26 @@ namespace ps3recomp
 							{
 								out.opds.push_back({p, fpc, ftoc});
 							}
+						}
+					}
+					else
+					{
+						const uint32_t name_offset = read_be32(elf.data() + off);
+						constexpr char opd_name[] = ".opd";
+						if (name_offset >= section_names.size() || section_names.size() - name_offset < sizeof(opd_name)
+							|| std::memcmp(section_names.data() + name_offset, opd_name, sizeof(opd_name)) != 0)
+							continue;
+
+						// PSL1GHT emits a compact boot descriptor separately from
+						// GCC's ELFv1 descriptors used for callbacks and thread entries.
+						for (u64 p = sh_addr; p + 24 <= u64{sh_addr} + sh_size && p + 24 <= 0x100000000ull; p += 24)
+						{
+							uint32_t pc_high = 0, pc = 0, toc_high = 0, toc = 0;
+							if (out.read_u32_be(static_cast<u32>(p), pc_high) && !pc_high
+								&& out.read_u32_be(static_cast<u32>(p + 4), pc) && pc && !(pc & 3u) && out.is_exec_addr(pc)
+								&& out.read_u32_be(static_cast<u32>(p + 8), toc_high) && !toc_high
+								&& out.read_u32_be(static_cast<u32>(p + 12), toc))
+								out.opds.push_back({static_cast<u32>(p), pc, toc});
 						}
 					}
 				}
@@ -691,7 +755,32 @@ namespace ps3recomp
 		}
 
 		scan_embedded_spu_elfs(out);
-		out.sha1_hex = compute_sha1_hex(out);
+		if (out.is_prx)
+		{
+			// Match ppu_load_prx using the original big-endian headers and
+			// file bytes before relocations or HLE import patches.
+			sha1_context hash;
+			sha1_starts(&hash);
+			for (size_t i = 0; i < phdrs.size(); ++i)
+			{
+				const auto& ph = phdrs[i];
+				const auto* header = elf.data() + e_phoff + i * e_phentsize;
+				sha1_update(&hash, header, 8);
+				if (ph.p_type == 1 && ph.p_memsz)
+				{
+					sha1_update(&hash, header + 16, 8);
+					sha1_update(&hash, header + 40, 8);
+					sha1_update(&hash, elf.data() + ph.p_offset, ph.p_filesz);
+				}
+			}
+			u8 digest[20]{};
+			sha1_finish(&hash, digest);
+			for (u8 byte : digest) out.sha1_hex += fmt::format("%02x", byte);
+		}
+		else
+		{
+			out.sha1_hex = compute_sha1_hex(out);
+		}
 		return true;
 	}
 
@@ -848,6 +937,7 @@ namespace ps3recomp
 				out.stubs = std::move(file_desc.stubs);
 				out.opds = std::move(file_desc.opds);
 				out.exported_funcs = std::move(file_desc.exported_funcs);
+				out.function_exports = std::move(file_desc.function_exports);
 				out.entry_toc = file_desc.entry_toc;
 			}
 		}
@@ -940,7 +1030,7 @@ namespace ps3recomp
 	{
 		BinWriter w;
 		w.u32_val(0x50533352u); // "PS3R"
-		w.u32_val(2u);          // version 2
+		w.u32_val(4u);          // version 4
 		w.str(desc.name);
 		w.str(desc.sha1_hex);
 		w.u8_val((desc.is_prx ? 1u : 0u) | (desc.is_relocatable_wasm ? 2u : 0u));
@@ -1007,6 +1097,13 @@ namespace ps3recomp
 			w.u32_val(rel.type);
 			w.u64_val(rel.data);
 		}
+		w.u32_val(static_cast<uint32_t>(desc.function_exports.size()));
+		for (const auto& symbol : desc.function_exports)
+		{
+			w.str(symbol.module_name);
+			w.u32_val(symbol.fnid);
+			w.u32_val(symbol.entry_pc);
+		}
 		return std::move(w.buf);
 	}
 
@@ -1016,7 +1113,7 @@ namespace ps3recomp
 		BinReader r{bytes};
 		const uint32_t magic = r.u32_val();
 		const uint32_t version = r.u32_val();
-		if (magic != 0x50533352u || (version != 1u && version != 2u))
+		if (magic != 0x50533352u || version < 1u || version > 4u)
 		{
 			err = "Invalid PS3R ModuleDescriptor magic or version";
 			return false;
@@ -1109,12 +1206,189 @@ namespace ps3recomp
 			}
 		}
 
+		if (version >= 3u)
+		{
+			const uint32_t count = r.u32_val();
+			for (uint32_t i = 0; i < count && r.ok; ++i)
+			{
+				out.function_exports.push_back({r.str(), r.u32_val(), version >= 4u ? r.u32_val() : 0});
+			}
+		}
+
 		if (!r.ok)
 		{
 			err = "Truncated PS3R ModuleDescriptor binary";
 			return false;
 		}
 		return true;
+	}
+
+	std::string format_firmware_resources_json(const ModuleDescriptor& desc)
+	{
+		if (!desc.is_prx)
+			return "{}";
+
+		const auto reference = [&](u32 address, u32 size, bool executable = false, bool writable = false) -> std::string
+		{
+			for (usz index = 0; index < desc.segments.size(); ++index)
+			{
+				const auto& segment = desc.segments[index];
+				if (address < segment.vaddr || (executable && !(segment.flags & 1)) || (writable && !(segment.flags & 2)))
+					continue;
+				const u32 offset = address - segment.vaddr;
+				// The descriptor's analyzer padding can overlap the next PT_LOAD.
+				if (u64{offset} + size > std::min<usz>(writable ? segment.memsz : segment.filesz, segment.data.size()))
+					continue;
+				return "{\"segment\":" + std::to_string(index) + ",\"offset\":" + std::to_string(offset) + "}";
+			}
+			return {};
+		};
+
+		if (desc.sha1_hex == fiber_firmware_abi::sha1)
+		{
+			using namespace fiber_firmware_abi;
+			u32 word = 0;
+			if (desc.segments.size() <= tls_word_segment || desc.entry_toc < tls_word_toc_displacement
+				|| !desc.read_u32_be(desc.entry_toc - tls_word_toc_displacement, word)
+				|| word != desc.segments[tls_word_segment].vaddr + tls_word_offset)
+				return "{}";
+			const auto location = reference(word, sizeof(u32), false, true);
+			u32 wait_word = 0;
+			const auto wait_signal = reference(desc.segments[0].vaddr + wait_signal_continuation, sizeof(u32), true);
+			const auto call = reference(desc.segments[0].vaddr + scheduler_call, sizeof(u32), true);
+			const auto yield_resume = reference(desc.segments[0].vaddr + yield_return, sizeof(u32), true);
+			const auto flag_resume = reference(desc.segments[0].vaddr + wait_flag_return, sizeof(u32), true);
+			const auto exit_resume = reference(desc.segments[0].vaddr + exit_return, sizeof(u32), true);
+			const auto run_entry = reference(desc.segments[0].vaddr + run_call, sizeof(u32), true);
+			const auto run_resume = reference(desc.segments[0].vaddr + run_return, sizeof(u32), true);
+			const auto lock = reference(desc.segments[0].vaddr + join_lock, sizeof(u32), true);
+			const auto unlock = reference(desc.segments[0].vaddr + join_unlock, sizeof(u32), true);
+			if (location.empty() || wait_signal.empty() || desc.entry_toc < wait_signal_toc_displacement ||
+				!desc.read_u32_be(desc.entry_toc - wait_signal_toc_displacement, wait_word) || wait_word != word)
+				return "{}";
+			u32 argument = 0;
+			if (call.empty() || yield_resume.empty() || flag_resume.empty() || exit_resume.empty() || run_entry.empty() || run_resume.empty() || lock.empty() || unlock.empty() ||
+				desc.entry_toc < scheduler_argument_toc_displacement ||
+				!desc.read_u32_be(desc.entry_toc - scheduler_argument_toc_displacement, argument) || reference(argument, sizeof(u32)).empty())
+				return "{}";
+			u32 bootstrap = 0, bootstrap_entry = 0;
+			if (!desc.read_u32_be(desc.entry_toc - fiber_bootstrap_toc_displacement, bootstrap) ||
+				!desc.read_u32_be(bootstrap, bootstrap_entry) || reference(bootstrap_entry, sizeof(u32), true).empty())
+				return "{}";
+			const auto fiber_boot = reference(bootstrap, 2 * sizeof(u32));
+			if (fiber_boot.empty())
+				return "{}";
+			return "{\"fiberScheduler\":{\"tlsOffsetWord\":" + location + ",\"waitSignalContinuation\":" + wait_signal +
+				",\"schedulerCall\":" + call + ",\"yieldReturn\":" + yield_resume + ",\"waitFlagReturn\":" + flag_resume +
+				",\"exitReturn\":" + exit_resume + ",\"joinLock\":" + lock + ",\"joinUnlock\":" + unlock +
+				",\"fiberBootstrap\":" + fiber_boot + ",\"runCall\":" + run_entry + ",\"runReturn\":" + run_resume + "}}";
+		}
+
+		// This libsre image has been audited at the taskset factory's TOC loads.
+		if (desc.sha1_hex != "7d504628172950811174f61d663aa69c4193813e")
+			return "{}";
+
+		const auto callback = [&](u32 opd) -> std::string
+		{
+			auto location = reference(opd, 8);
+			u32 pc = 0, toc = 0;
+			if (location.empty() || (opd & 3) || !desc.read_u32_be(opd, pc) || !desc.read_u32_be(opd + 4, toc)
+				|| (pc & 3) || reference(pc, 4, true).empty() || toc != desc.entry_toc)
+				return {};
+			return location;
+		};
+
+		if (desc.entry_toc < 31820 || reference(desc.entry_toc - 31820, 28).empty())
+			return "{}";
+		const u32 table = desc.entry_toc - 31820;
+		u32 policy = 0, size = 0, class_slot = 0, class_name = 0, shutdown_opd = 0, exception_opd = 0;
+		if (!desc.read_u32_be(table, policy) || !desc.read_u32_be(table + 4, size)
+			|| !desc.read_u32_be(table + 8, class_slot) || reference(class_slot, 4).empty()
+			|| !desc.read_u32_be(class_slot, class_name)
+			|| !desc.read_u32_be(table + 20, shutdown_opd) || !desc.read_u32_be(table + 24, exception_opd)
+			|| size != 0x1e40 || (policy & 15))
+			return "{}";
+
+		const auto image = reference(policy, size);
+		const auto name = reference(class_name, sizeof("taskset"));
+		const auto shutdown = callback(shutdown_opd);
+		const auto exception = callback(exception_opd);
+		if (image.empty() || name.empty() || shutdown.empty() || exception.empty())
+			return "{}";
+
+		// The extended taskset initializer packs the address of the default
+		// SPU exit-code program with its length rounded up to 128-byte blocks.
+		std::string exit_code;
+		u32 exit_code_addr = 0, exit_code_size = 0;
+		if (desc.entry_toc >= 31888 && !reference(desc.entry_toc - 31888, 8).empty()
+			&& desc.read_u32_be(desc.entry_toc - 31888, exit_code_addr)
+			&& desc.read_u32_be(desc.entry_toc - 31884, exit_code_size)
+			&& !(exit_code_addr & 127) && exit_code_size == 0x710)
+		{
+			const auto program = reference(exit_code_addr, (exit_code_size + 127) & ~127u);
+			if (!program.empty())
+				exit_code = ",\"exitCodeProgram\":" + program + ",\"exitCodeSize\":" + std::to_string(exit_code_size);
+		}
+
+		std::string job_chain;
+		u32 job_size = 0, job_policy = 0, job_class = 0, job_exception = 0;
+		if (!reference(desc.entry_toc - 31664, 16).empty()
+			&& desc.read_u32_be(desc.entry_toc - 31664, job_class)
+			&& desc.read_u32_be(desc.entry_toc - 31660, job_exception)
+			&& desc.read_u32_be(desc.entry_toc - 31656, job_size)
+			&& desc.read_u32_be(desc.entry_toc - 31652, job_policy)
+			&& job_size == 0x3e30 && !(job_policy & 127))
+		{
+			// The job-chain factory passes the rounded size to SPURS.
+			const auto job_image = reference(job_policy, (job_size + 127) & ~127u);
+			const auto job_name = reference(job_class, sizeof("JobChain"));
+			const auto job_handler = callback(job_exception);
+			if (!job_image.empty() && !job_name.empty() && !job_handler.empty())
+				job_chain = ",\"spursJobChain\":{\"policyModule\":" + job_image + ",\"policySize\":"
+					+ std::to_string((job_size + 127) & ~127u) + ",\"workloadClass\":" + job_name
+					+ ",\"exceptionCallback\":" + job_handler + "}";
+		}
+
+		std::string initialization;
+		u32 system_addr = 0, system_size = 0, kernel1 = 0, kernel2 = 0, handler = 0, event_helper = 0;
+		const auto has_spu_image = [&](u32 addr)
+		{
+			return std::any_of(desc.spu_images.begin(), desc.spu_images.end(),
+				[addr](const SpuImageDesc& spu) { return spu.guest_addr == addr; });
+		};
+		if (desc.entry_toc >= 32420 && !reference(desc.entry_toc - 32420, 20).empty()
+			&& desc.read_u32_be(desc.entry_toc - 32420, system_addr)
+			&& desc.read_u32_be(desc.entry_toc - 32416, system_size)
+			&& desc.read_u32_be(desc.entry_toc - 32408, kernel1)
+			&& desc.read_u32_be(desc.entry_toc - 32404, kernel2)
+			&& desc.read_u32_be(desc.entry_toc - 32352, handler)
+			&& desc.read_u32_be(desc.entry_toc - 32292, event_helper)
+			&& system_size == 0x2200 && !(system_addr & 127) && has_spu_image(kernel1) && has_spu_image(kernel2))
+		{
+			const auto system = reference(system_addr, system_size);
+			const auto first_kernel = reference(kernel1, 52);
+			const auto second_kernel = reference(kernel2, 52);
+			const auto handler_opd = callback(handler);
+			const auto event_opd = callback(event_helper);
+			// Internal call from the initializer's default-system-workload branch.
+			const auto default_system = reference(desc.prx_base_addr + 0x10530, 4, true);
+			const auto stop_default_system = reference(desc.prx_base_addr + 0x10344, 4, true);
+			// Both default-workload helpers use the same firmware-local state.
+			u32 system_state = 0;
+			const auto default_system_id = !reference(desc.entry_toc - 32032, 4).empty()
+				&& desc.read_u32_be(desc.entry_toc - 32032, system_state) && system_state <= u32{umax} - 16
+				? reference(system_state + 16, 4, false, true) : std::string{};
+			if (!system.empty() && !first_kernel.empty() && !second_kernel.empty() && !handler_opd.empty()
+				&& !event_opd.empty() && !default_system.empty() && !stop_default_system.empty() && !default_system_id.empty())
+				initialization = ",\"spursInitialization\":{\"systemWorkload\":" + system + ",\"policySize\":" + std::to_string(system_size)
+					+ ",\"kernel1\":" + first_kernel + ",\"kernel2\":" + second_kernel + ",\"handler\":" + handler_opd
+					+ ",\"eventHelper\":" + event_opd + ",\"defaultSystemWorkload\":" + default_system
+					+ ",\"defaultSystemWorkloadId\":" + default_system_id + ",\"stopDefaultSystemWorkload\":" + stop_default_system + "}";
+		}
+
+		return "{\"spursTaskset\":{\"policyModule\":" + image + ",\"policySize\":" + std::to_string(size)
+			+ ",\"workloadClass\":" + name + ",\"shutdownCallback\":" + shutdown
+			+ ",\"exceptionCallback\":" + exception + exit_code + "}" + job_chain + initialization + "}";
 	}
 
 	std::string format_descriptor_json_summary(const ModuleDescriptor& desc)
@@ -1135,8 +1409,14 @@ namespace ps3recomp
 		    << "  \"entryOpd\": " << desc.entry_opd << ",\n"
 		    << "  \"entryPc\": " << desc.entry_pc << ",\n"
 		    << "  \"entryToc\": " << desc.entry_toc << ",\n"
+		    << "  \"firmwareResources\": " << format_firmware_resources_json(desc) << ",\n"
 		    << "  \"seg0CodeEnd\": " << desc.seg0_code_end << ",\n"
 		    << "  \"segmentCount\": " << desc.segments.size() << ",\n"
+		    << "  \"hasPpuCode\": "
+		    << (std::any_of(desc.segments.begin(), desc.segments.end(), [](const SegmentDesc& segment)
+		    {
+			    return (segment.flags & 1) && segment.filesz;
+		    }) ? "true" : "false") << ",\n"
 		    << "  \"stubCount\": " << desc.stubs.size() << ",\n"
 		    << "  \"stubs\": [";
 		for (size_t i = 0; i < desc.stubs.size(); ++i)
@@ -1154,6 +1434,14 @@ namespace ps3recomp
 			    << "\", \"name\": \"" << json_escape(stub.func_name) << "\" }";
 		}
 		if (!desc.stubs.empty()) oss << '\n';
+		oss << "  ],\n  \"functionExports\": [";
+		for (size_t i = 0; i < desc.function_exports.size(); ++i)
+		{
+			const auto& symbol = desc.function_exports[i];
+			oss << (i ? ",\n" : "\n") << "    { \"module\": \"" << json_escape(symbol.module_name)
+			    << "\", \"fnid\": " << symbol.fnid << ", \"entryPc\": " << symbol.entry_pc << " }";
+		}
+		if (!desc.function_exports.empty()) oss << '\n';
 		oss << "  ],\n"
 		    << "  \"opdCount\": " << desc.opds.size() << ",\n"
 		    << "  \"exportedFuncCount\": " << desc.exported_funcs.size() << ",\n"

@@ -1,7 +1,9 @@
 // Usage: run-native-performance.mjs <ISO-or-ELF> <output-directory> <config.yml>
 // Close the native window normally to finish early and flush the flip report.
 import { spawn, execFileSync } from "node:child_process";
+import { createReadStream } from "node:fs";
 import { mkdir, readFile, writeFile, open } from "node:fs/promises";
+import { createInterface } from "node:readline";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { homedir } from "node:os";
@@ -30,12 +32,17 @@ const captureFrame = Number(process.env.RPCS3_CAPTURE_RSX_FRAME || 0);
 if (!Number.isSafeInteger(captureFrame) || captureFrame < 0 || captureFrame > 0xffffffff)
   throw new Error("RPCS3_CAPTURE_RSX_FRAME must be an unsigned 32-bit frame number");
 const nativeConfigDirectory = path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), ".config"), "rpcs3");
+const nativeLogDirectory = path.join(process.env.XDG_CACHE_HOME || path.join(homedir(), ".cache"), "rpcs3");
 if (captureFrame) {
   await mkdir(path.join(nativeConfigDirectory, "captures"), { recursive: true });
   args.push("--benchmark-capture-frame", String(captureFrame));
 }
-if (/\.rrc(?:\.gz|\.zst)?$/.test(target)) args.push("--rsx-capture");
-args.push(path.resolve(target));
+if (/\.SAVESTAT(?:\.gz|\.zst)?$/i.test(target)) {
+  args.push("--savestate", path.resolve(target));
+} else {
+  if (/\.rrc(?:\.gz|\.zst)?$/.test(target)) args.push("--rsx-capture");
+  args.push(path.resolve(target));
+}
 const report = { schemaVersion: 2, runId: randomUUID(), target: path.resolve(target), executable, args,
   revision: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
   config: await readFile(config, "utf8"),
@@ -45,7 +52,7 @@ const report = { schemaVersion: 2, runId: randomUUID(), target: path.resolve(tar
   executableHash: createHash("sha256").update(await readFile(executable)).digest("hex"),
   processSamples: [], hostSamples: [], failures: [] };
 const ticks = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }));
-const log = await open(path.join(output, "native.log"), "w");
+const log = await open(path.join(output, "native.log"), "w+");
 const child = spawn(executable, args, { detached: true, env: { ...process.env, QT_QPA_PLATFORM: process.env.QT_QPA_PLATFORM || "xcb" }, stdio: ["ignore", log.fd, log.fd] });
 const exited = new Promise((resolve) => {
   child.once("error", (error) => { report.failures.push(error.message); resolve({ error: error.message }); });
@@ -70,8 +77,14 @@ let captured = false;
 let done = false;
 exited.then(() => { done = true; });
 const deadline = Date.now() + durationMs + 30_000;
+const logTail = Buffer.alloc(8192);
 try {
   while (!done && Date.now() < deadline) {
+    // A fatal RPCS3 dialog leaves the process alive until the window is closed.
+    const { size } = await log.stat();
+    const { bytesRead } = await log.read(logTail, 0, logTail.length, Math.max(0, size - logTail.length));
+    const fatal = /^RPCS3(?: thread)? fatal error: ([^\r\n]+)/m.exec(logTail.toString("utf8", 0, bytesRead));
+    if (fatal) throw new Error(`Native RPCS3 fatal error: ${fatal[1]}`);
     try {
       const stat = await readFile(`/proc/${child.pid}/stat`, "utf8");
       // comm may contain spaces and parentheses; fields after the final ')' start at field 3.
@@ -134,8 +147,11 @@ try {
   report.exit = await exited;
   report.flips = JSON.parse(await readFile(frameFile, "utf8"));
   if (captureFrame) {
-    const nativeLog = await readFile(path.join(nativeConfigDirectory, "RPCS3.log"), "utf8");
-    const capturePath = nativeLog.match(/Capture successful: ([^\r\n]+\.rrc\.gz)/)?.[1];
+    let capturePath;
+    const lines = createInterface({ input: createReadStream(path.join(nativeLogDirectory, "RPCS3.log")), crlfDelay: Infinity });
+    for await (const line of lines) {
+      capturePath = line.match(/Capture successful: ([^\r\n]+\.rrc\.gz)/)?.[1] ?? capturePath;
+    }
     if (!capturePath) throw new Error(`no successful RSX capture after requested guest flip ${captureFrame}`);
     const capture = await readFile(capturePath);
     report.rsxCapture = { path: capturePath, bytes: capture.length,
@@ -147,6 +163,7 @@ try {
   process.exitCode = 1;
 } finally {
   if (!done) { child.kill("SIGTERM"); await exited; }
+  report.exit ??= await exited;
   // RPCS3 can spawn an error dialog that inherits game sockets. Retire this run’s
   // process group so a failed run cannot contaminate the next fixture.
   if (child.pid) { try { process.kill(-child.pid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") report.failures.push(error.message); } }

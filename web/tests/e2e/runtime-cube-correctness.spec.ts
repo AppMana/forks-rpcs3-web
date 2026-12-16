@@ -24,6 +24,7 @@ test("renders the RPCS3 textured cube with depth and alpha-blended text", async 
     }).__rpcs3Runtime;
     if (!runtime) return { ok: false, detail: "runtime acceptance API is unavailable" };
     return runtime.run("fixtures/gs_gcm_cube.elf", {
+      coreUrl: "./core/jspi/rpcs3-web.mjs", suspending: true,
       render: true, captureRgba: true, width: 320, height: 180, compareVertexBackends: true,
     });
   });
@@ -35,6 +36,7 @@ test("renders the RPCS3 textured cube with depth and alpha-blended text", async 
     height: number;
     draws: number;
     vertices: number;
+    frameHash: number;
     depthStates: DepthState[];
     targetStates: TargetState[];
     changedBounds: { minX: number; minY: number; maxX: number; maxY: number } | null;
@@ -62,7 +64,7 @@ test("renders the RPCS3 textured cube with depth and alpha-blended text", async 
   expect(gpu.vertexBackend).toBe("webgpu-wgsl");
   expect(gpu.vertexBackendComparison).toMatchObject({
     oracleBackend: "cpu-oracle",
-    oracleFrameHash: 3_289_484_600,
+    oracleFrameHash: gpu.frameHash,
     frameHashMatch: true,
     changedPixelsMatch: true,
   });

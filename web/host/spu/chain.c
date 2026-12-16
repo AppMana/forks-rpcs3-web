@@ -28,30 +28,6 @@ _Static_assert(__builtin_offsetof(struct spu_chain_tables, entry_sigs) == 0xc000
 _Static_assert(__builtin_offsetof(struct spu_chain_tables, ls_cache) == 0x140000, "ls_cache offset");
 _Static_assert(__builtin_offsetof(struct spu_chain_tables, fallback_candidates) == 0x160000, "fallback_candidates offset");
 
-#define SPU_HASH_PAIR(off) \
-	do { \
-		uint64_t a = 0, b = 0; \
-		__builtin_memcpy(&a, ls_ptr + ((base + (off)) & 0x3fffc), sizeof(a)); \
-		__builtin_memcpy(&b, ls_ptr + ((base + (off) + 8) & 0x3fffc), sizeof(b)); \
-		h0 = (h0 ^ a) * 0xbf58476d1ce4e5b9ull; \
-		h1 = (h1 ^ b) * 0x94d049bb133111ebull; \
-	} while (0)
-
-static __attribute__((always_inline)) inline uint64_t spu_hash_ls(const uint8_t* ls_ptr, uint32_t pc)
-{
-	const uint32_t base = pc & 0x3fffc;
-	uint64_t h0 = 0x9e3779b97f4a7c15ull ^ base;
-	uint64_t h1 = 0xc2b2ae3d27d4eb4full;
-	SPU_HASH_PAIR(0);
-	SPU_HASH_PAIR(16);
-	SPU_HASH_PAIR(64);
-	SPU_HASH_PAIR(160);
-	const uint64_t h = h0 ^ (h1 >> 31) ^ (h1 << 33);
-	return h ? h : 1ull;
-}
-
-#undef SPU_HASH_PAIR
-
 static __attribute__((always_inline)) inline uint32_t spu_lookup_ls(const struct spu_ls_entry* ls_cache, uint32_t word, uint32_t generation, uint64_t sig, uint32_t count)
 {
 	const uint32_t set_idx = ((uint32_t)(sig ^ (sig >> 32)) ^ word) & 2047u;
@@ -95,7 +71,8 @@ static __attribute__((always_inline)) inline void spu_record_ls(struct spu_ls_en
 // No imported helpers, TLS, allocation, stack recursion, or host calls. The
 // indirect calls below must target program aliases owned by THIS instance.
 // Local tail calls inside each program remain an independent compiler policy.
-static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uint32_t ls, uint64_t context, uint32_t edges)
+static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uint32_t ls, uint64_t context, uint32_t edges,
+	const uint32_t* wgsl_entries)
 {
 	struct spu_chain_context* const c = (void*)(uintptr_t)context;
 	uint32_t target = c->target;
@@ -107,6 +84,9 @@ static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uin
 	const volatile uint32_t* const state_ptr = (const volatile uint32_t*)(uintptr_t)c->state;
 	const uint32_t* const lists_ptr = (const uint32_t*)(uintptr_t)c->lists;
 	struct spu_chain_tables* const tables = (struct spu_chain_tables*)(uintptr_t)c->cache;
+#ifdef RPCS3_SPU_CHAIN_REGION_HANDOFF
+	const uint32_t* const region_runners = (const void*)(uintptr_t)c->region_runners;
+#endif
 	uint64_t failures = *failure_ptr;
 	uint32_t pc = *pc_ptr;
 	uint32_t previous = 0;
@@ -119,11 +99,34 @@ static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uin
 			reason = SPU_CHAIN_STATE;
 			break;
 		}
+		// The dispatcher already offered the initial entry to WGSL. Only
+		// return to it for candidates discovered inside this invocation.
+		const uint32_t pc_word = (pc & 0x3fffc) >> 2;
+		if (wgsl_entries && n && (wgsl_entries[pc_word >> 5] & (1u << (pc_word & 31))))
+		{
+			reason = SPU_CHAIN_WGSL;
+			break;
+		}
 		if ((target - table_begin) >= table_span)
 		{
 			reason = SPU_CHAIN_OTHER_MODULE;
 			break;
 		}
+#ifdef RPCS3_SPU_CHAIN_REGION_HANDOFF
+		if (n && region_runners && region_runners[target - table_begin])
+		{
+			// Direct cache entries may outlive a local-store publication. Keep
+			// speculative entries in the generic runner, where rejection can
+			// recover another candidate without leaving the slice.
+			uint32_t published_target;
+			if (spu_chain_cached_target_pairs(lists_ptr, tables->direct_targets, pc, &published_target) && published_target == target)
+			{
+				c->target = target;
+				reason = SPU_CHAIN_RESUME;
+				break;
+			}
+		}
+#endif
 		((void (*)(uint32_t, uint32_t, uint64_t))(uintptr_t)target)(thread, ls, 0);
 		if (*failure_ptr != failures)
 		{
@@ -131,7 +134,7 @@ static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uin
 			if (n > 0 && !*state_ptr)
 			{
 				const uint32_t word = (pc & 0x3fffc) >> 2;
-				const uint32_t list_addr = lists_ptr[word];
+				const uint32_t list_addr = __atomic_load_n(lists_ptr + word, __ATOMIC_ACQUIRE);
 				const uint32_t* const list = (const uint32_t*)(uintptr_t)list_addr;
 				if (list && list[0] > 1)
 				{
@@ -160,7 +163,7 @@ static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uin
 						const uint32_t same_gen = (tables->entries[slot].generation == list_addr);
 						const uint32_t prev_cand = (same_gen && tables->entries[slot].candidate < count)
 							? tables->entries[slot].candidate : count;
-						const uint64_t sig = spu_hash_ls((const uint8_t*)(uintptr_t)ls, pc);
+						const uint64_t sig = spu_chain_hash_ls((const uint8_t*)(uintptr_t)ls, pc);
 						const uint32_t ls_cand = spu_lookup_ls(tables->ls_cache, word, list_addr, sig, count);
 						if (ls_cand < count)
 						{
@@ -273,52 +276,27 @@ static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uin
 		if (!spu_chain_cached_target_fast(lists_ptr, tables->direct_targets, next_pc, &target))
 		{
 			const uint32_t next_word = (next_pc & 0x3fffc) >> 2;
-			const uint32_t list_addr = lists_ptr[next_word];
+			const uint32_t list_addr = __atomic_load_n(lists_ptr + next_word, __ATOMIC_ACQUIRE);
 			const uint32_t* const list = (const uint32_t*)(uintptr_t)list_addr;
-			uint32_t resolved = 0;
-			uint32_t foreign_target = 0;
-			if (list && list[0] == 1)
+			if (!list || !list[0])
 			{
-				const uint32_t alt = list[1];
-				if ((alt - table_begin) < table_span)
-				{
-					const uint32_t slot = spu_chain_cache_slot(next_pc);
-					tables->direct_targets[next_word] = alt;
-					tables->entries[slot].generation = list_addr;
-					tables->entries[slot].candidate = 0;
-					target = alt;
-					resolved = 1;
-				}
-				else
-				{
-					foreign_target = 1;
-				}
-			}
-			else if (list && list[0] > 1)
-			{
-				const uint32_t count = list[0];
-				const uint32_t slot = spu_chain_cache_slot(next_pc);
-				const uint32_t cand = (tables->entries[slot].generation == list_addr && tables->entries[slot].candidate < count)
-					? tables->entries[slot].candidate : 0u;
-				const uint32_t alt = list[1 + cand];
-				if ((alt - table_begin) < table_span)
-				{
-					tables->direct_targets[next_word] = alt;
-					tables->entries[slot].generation = list_addr;
-					tables->entries[slot].candidate = cand;
-					target = alt;
-					resolved = 1;
-				}
-				else
-				{
-					foreign_target = 1;
-				}
-			}
-			if (!resolved)
-			{
-				reason = foreign_target ? SPU_CHAIN_OTHER_MODULE : SPU_CHAIN_MISS;
+				reason = SPU_CHAIN_MISS;
 				break;
 			}
+			const uint32_t count = list[0];
+			const uint32_t slot = spu_chain_cache_slot(next_pc);
+			const uint32_t cand = (count > 1 && tables->entries[slot].generation == list_addr && tables->entries[slot].candidate < count)
+				? tables->entries[slot].candidate : 0u;
+			const uint32_t alt = list[1 + cand];
+			if ((alt - table_begin) >= table_span)
+			{
+				reason = SPU_CHAIN_OTHER_MODULE;
+				break;
+			}
+			tables->direct_targets[next_word] = alt;
+			tables->entries[slot].generation = list_addr;
+			tables->entries[slot].candidate = cand;
+			target = alt;
 		}
 		pc = next_pc;
 	}
@@ -328,13 +306,21 @@ static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uin
 
 void rpcs3_spu_run_chain(uint32_t thread, uint32_t ls, uint64_t context)
 {
-	run_chain(thread, ls, context, 0);
+	run_chain(thread, ls, context, 0, 0);
 }
+
+#ifdef RPCS3_SPU_CHAIN_WGSL_HANDOFF
+void rpcs3_spu_run_chain_wgsl(uint32_t thread, uint32_t ls, uint64_t context)
+{
+	const struct spu_chain_context* c = (void*)(uintptr_t)context;
+	run_chain(thread, ls, context, 0, (const uint32_t*)(uintptr_t)c->wgsl_entries);
+}
+#endif
 
 #ifdef RPCS3_SPU_CHAIN_PROFILE
 void rpcs3_spu_run_chain_profile(uint32_t thread, uint32_t ls, uint64_t context)
 {
 	const struct spu_chain_context* c = (void*)(uintptr_t)context;
-	run_chain(thread, ls, context, c->edge_slots);
+	run_chain(thread, ls, context, c->edge_slots, 0);
 }
 #endif

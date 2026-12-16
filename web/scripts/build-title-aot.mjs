@@ -1,0 +1,572 @@
+#!/usr/bin/env node
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { compileSpuBlockToWgsl, compileSpuRegionToWgsl, packSpuWgslRegisters, spuWgslDirectTargets, spuWgslEntryPrefixLength } from "../public/rpcs3-spu-wgsl.mjs";
+
+const args = process.argv.slice(2);
+const option = (name) => args.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
+const firmwareArg = option("firmware");
+const discArg = option("disc");
+const outputArg = option("out");
+const relinkHle = args.includes("--relink-hle");
+const linkReportOnly = relinkHle || args.includes("--link-report-only");
+const spuCatalogOnly = args.includes("--spu-catalog-only");
+const spuCatalogSource = option("spu-catalog-source");
+const spuOnly = spuCatalogOnly || args.includes("--spu-only");
+const ppuOnly = args.includes("--ppu-only");
+const spuChain = args.includes("--spu-chain");
+const profileSpuEdges = args.includes("--spu-profile-edges");
+const spuEdgeProfile = option("spu-edge-profile");
+const spuRegionSymbol = option("spu-region-symbol");
+const keepSpuLinkInputs = args.includes("--keep-spu-link-inputs");
+const collectSpuPrograms = Boolean(spuEdgeProfile || spuCatalogOnly || keepSpuLinkInputs);
+const packWgslRegisters = args.includes("--pack-spu-wgsl-registers");
+if (!firmwareArg || !discArg || !outputArg) {
+  throw new Error("usage: build-title-aot.mjs --firmware=DEV_FLASH --disc=ISO --out=DIR [--game-data=DIR] [--link-report-only | --relink-hle | --spu-only | --spu-catalog-only [--spu-catalog-source=firmware|disc|game-data] | --ppu-only] [--spu-overlays=JSON] [--compiler=PATH] [--jobs=N] [--no-ppu-regions] [--inline-ppu-writes] [--pack-spu-wgsl-registers] [--spu-chain] [--spu-profile-edges | --spu-edge-profile=JSON [--spu-region-symbol=REGEX]] [--keep-spu-link-inputs]");
+}
+if (profileSpuEdges && spuEdgeProfile) throw new Error("choose either SPU edge sampling or a recorded SPU edge profile");
+if (spuCatalogSource !== undefined && (!spuCatalogOnly || !["firmware", "disc", "game-data"].includes(spuCatalogSource))) {
+  throw new Error("--spu-catalog-source requires --spu-catalog-only and firmware, disc, or game-data");
+}
+if (spuCatalogSource === "game-data" && !option("game-data")) throw new Error("game-data catalog requires --game-data");
+if (spuRegionSymbol !== undefined && (!spuRegionSymbol || !spuEdgeProfile)) {
+  throw new Error("--spu-region-symbol requires a nonempty pattern and --spu-edge-profile");
+}
+if (spuOnly && linkReportOnly) throw new Error("--spu-only cannot be combined with PPU link reporting");
+if (ppuOnly && (spuOnly || linkReportOnly || profileSpuEdges || spuEdgeProfile)) throw new Error("--ppu-only requires a PPU build without SPU profiling");
+if (keepSpuLinkInputs && (linkReportOnly || ppuOnly)) {
+  throw new Error("--keep-spu-link-inputs requires an SPU build");
+}
+const jobs = Number(option("jobs") ?? 8);
+if (!Number.isSafeInteger(jobs) || jobs < 1) throw new Error("--jobs must be a positive integer");
+const compiler = resolve(option("compiler") ?? fileURLToPath(new URL("../../build-rpcs3-native/bin/ps3recomp", import.meta.url)));
+const spuBundler = fileURLToPath(new URL("./build-spu-aot-bundle.mjs", import.meta.url));
+const output = resolve(outputArg);
+const ppuRegions = args.includes("--no-ppu-regions") ? ["--no-regions"] : [];
+const ppuStores = args.includes("--inline-ppu-writes") ? ["--inline-writes"] : [];
+const executable = /(?:\.(?:elf|self|spu|s?prx)|^eboot\.bin)$/i;
+const prxExecutable = /\.s?prx$/i;
+const libsreSha256 = "71bd866d0bb6fec74800cfb16bd6c7da55661c49a2aabdfd40b05f0e61d46bb0";
+const lbp2DiscEbootSha256 = "69b1b38d8b1445cfb7427a55b0fc2b8f2724f3aabdea3b6d436bc474b5dbb538";
+const lbp2EbootHashes = [
+  lbp2DiscEbootSha256,
+  "3cee0fa3e0867405c31df2d9e9f9f3921ec6712b864c47070f19f9aad922cc99",
+];
+// The SPURS ABI exposes the taskset policy module's main and syscall entries.
+const spursTasksetEntries = [0xa00, 0xa70];
+const lbp2JobArchive = {
+  sha256: "9845ba2d4c96f1fe643ba9d3be9387422baa33be8c67868f39e1c4d06e9eb4f9",
+  archiveFile: "PS3_GAME/USRDIR/DATA.SDAT",
+  kernelSha256: libsreSha256,
+  offset: 0,
+};
+// SPURS DMA-loads these raw workloads over the resident kernel's local store.
+// Match exact executables before using their source addresses.
+const spuOverlays = [
+  { sha256: libsreSha256, kernelSha256: libsreSha256, spursResource: "spursInitialization", resourceImage: "systemWorkload", loadAddress: 0xa00, entries: [0xa00, 0xcc8], required: true },
+  { sha256: libsreSha256, kernelSha256: libsreSha256, spursResource: "spursTaskset", resourceImage: "policyModule", loadAddress: spursTasksetEntries[0], entries: spursTasksetEntries, required: true },
+  { sha256: libsreSha256, kernelSha256: libsreSha256, spursResource: "spursTaskset", resourceImage: "exitCodeProgram", loadAddress: 0x10000, entries: [0x10000], required: true },
+  { sha256: libsreSha256, kernelSha256: libsreSha256, spursResource: "spursJobChain", resourceImage: "policyModule", loadAddress: 0xa00, entries: [0xa00], required: true },
+  ...lbp2EbootHashes.flatMap(sha256 => [
+    { sha256, kernelSha256: libsreSha256, offset: 0xc46200, size: 0x2f80, loadAddress: 0xa00, entries: [0xa00, 0x2310] },
+    ...(sha256 === lbp2DiscEbootSha256 ? [
+      { sha256, kernelSha256: libsreSha256, offset: 0xbfc780, size: 0x14000, loadAddress: 0x3000, entries: [0xbf18, 0xcdf8] },
+      { sha256, kernelSha256: libsreSha256, offset: 0xc43e80, size: 0x1df0, loadAddress: 0x21ea0, entries: [] },
+      { sha256, kernelSha256: libsreSha256, offset: 0xc3fc80, size: 0x3bc0, loadAddress: 0x32d40, entries: [] },
+      { sha256, kernelSha256: libsreSha256, offset: 0xc23880, size: 0x860, loadAddress: 0x22070, entries: [] },
+      { sha256, kernelSha256: libsreSha256, offset: 0xc3a480, size: 0x3190, loadAddress: 0x29f20, entries: [] },
+      { sha256, kernelSha256: libsreSha256, offset: 0xc32780, size: 0x1100, loadAddress: 0x220a0, entries: [] },
+    ] : [
+      { sha256, kernelSha256: libsreSha256, offset: 0xc04780, size: 0x4000, loadAddress: 0xb000, entries: [0xbf18, 0xcdf8] },
+    ]),
+  ]),
+  { ...lbp2JobArchive, zlibOffset: 0x12ab4a, size: 0x2a90, loadAddress: 0xc000, entries: [0xdd40] },
+  { ...lbp2JobArchive, discoverJobs: true },
+];
+const overlayPath = option("spu-overlays");
+if (overlayPath) {
+  const config = JSON.parse(readFileSync(overlayPath, "utf8"));
+  if (config?.version !== 1 || !Array.isArray(config.overlays)) throw new Error("Unsupported SPU overlay configuration");
+  const alignedAddress = (value, limit) => Number.isSafeInteger(value) && value >= 0 && value < limit && value % 4 === 0;
+  for (const overlay of config.overlays) {
+    const { sha256, kernelSha256, offset, size, loadAddress, entries, file } = overlay;
+    if (![sha256, kernelSha256].every(hash => typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash))
+      || !alignedAddress(offset, 0x1_0000_0000) || !alignedAddress(size, 0x40004) || size === 0
+      || !alignedAddress(loadAddress, 0x40000) || size + loadAddress > 0x40000
+      || (file !== undefined && (typeof file !== "string" || !file))
+      || !Array.isArray(entries) || !entries.length
+      || !entries.every(pc => alignedAddress(pc, 0x40000))) {
+      throw new Error(`Invalid SPU overlay in ${overlayPath}`);
+    }
+    const rawFile = file === undefined ? undefined : resolve(dirname(overlayPath), file);
+    if (rawFile) {
+      const bytes = readFileSync(rawFile);
+      if (offset + size > bytes.length || createHash("sha256").update(bytes).digest("hex") !== sha256) {
+        throw new Error(`SPU overlay hash or source range does not match ${rawFile}`);
+      }
+    }
+    spuOverlays.push({ sha256, kernelSha256, offset, size, loadAddress, entries, rawFile, required: true });
+  }
+}
+const overlayInputs = new Set(spuOverlays.flatMap(({ sha256, kernelSha256 }) => [sha256, kernelSha256]));
+const overlayArchives = new Set(spuOverlays.map(({ archiveFile }) => archiveFile).filter(Boolean));
+
+function run(command, parameters, label, stdout = "ignore") {
+  const result = spawnSync(command, parameters, { stdio: ["ignore", stdout, "inherit"] });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`${label} failed (${result.signal ?? result.status})`);
+}
+
+function extractDisc(iso, directory) {
+  const readListing = (options) => execFileSync("isoinfo", [...options, "-f", "-i", iso], {
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  }).split("\n").filter(Boolean);
+  let options = ["-J"];
+  let names = readListing(options);
+  if (!names.length) {
+    options = [];
+    names = readListing(options);
+  }
+  mkdirSync(directory);
+  const archives = new Map();
+  for (const name of names) {
+    const file = name.replace(/^\//, "").replace(/;\d+$/, "");
+    const archive = !linkReportOnly && !ppuOnly && overlayArchives.has(file.toUpperCase());
+    if (!archive && !executable.test(basename(file))) continue;
+    if (file.split("/").some((part) => !part || part === "." || part === "..")) {
+      throw new Error(`Invalid disc file name: ${name}`);
+    }
+    const path = join(directory, file);
+    mkdirSync(dirname(path), { recursive: true });
+    const fd = openSync(path, "wx");
+    try {
+      run("isoinfo", [...options, "-i", iso, "-x", name], `Extract disc file ${name}`, fd);
+    } finally {
+      closeSync(fd);
+    }
+    if (archive) archives.set(file.toUpperCase(), path);
+  }
+  return archives;
+}
+
+function discover(directory) {
+  const files = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) files.push(...discover(path));
+    else if (entry.isFile() && executable.test(entry.name)) files.push(path);
+  }
+  return files.sort();
+}
+
+function writeLinkReport(modules, registeredHle, guestProviders) {
+  const requiredHle = new Set();
+  const firmwareProviders = new Map(modules
+    .filter(({ firmwareResources }) => firmwareResources)
+    .map(({ kind, file, firmwareResources }) => [`${kind}/${file}`, firmwareResources]));
+  const supportsFirmwareHle = (eligibility, providers) => providers?.some(({ executable }) => {
+    const resources = firmwareProviders.get(executable);
+    if (eligibility === 2) return Boolean(resources?.spursTaskset);
+    if (eligibility === 3) return Boolean(resources?.spursTaskset?.exitCodeProgram);
+    if (eligibility === 4) return Boolean(resources?.spursJobChain);
+    if (eligibility === 5) return Boolean(resources?.spursInitialization);
+    if (eligibility === 6) return Boolean(resources?.spursInitialization?.stopDefaultSystemWorkload);
+    return eligibility === 7 && Boolean(resources?.fiberScheduler?.tlsOffsetWord);
+  });
+  for (const executable of modules) {
+    for (const entry of executable.imports) {
+      const symbol = `${entry.module}\t${entry.fnid}`;
+      const providers = guestProviders.get(symbol);
+      const eligibility = registeredHle.get(symbol);
+      if (eligibility === 1) {
+        requiredHle.add(symbol);
+        entry.policy = "hle";
+      } else if (supportsFirmwareHle(eligibility, providers)) {
+        entry.policy = "hle-with-firmware-resources";
+        entry.providers = providers;
+      } else if (providers) {
+        entry.policy = "guest-aot";
+        entry.providers = providers;
+      } else {
+        entry.policy = registeredHle.has(symbol) ? "runtime-binding" : "unresolved";
+      }
+    }
+  }
+  mkdirSync(output, { recursive: true });
+  writeLinkJson(join(output, "link-report.json"), { version: 1, modules });
+  return [...requiredHle].sort();
+}
+
+function existingBootManifest(executables) {
+  const inventory = JSON.parse(readFileSync(join(output, "inventory.json"), "utf8"));
+  if (inventory.version !== 1 || !Array.isArray(inventory.executables)
+      || typeof inventory.ppu !== "string" || !/^ppu\/module-\d+\/manifest\.json$/.test(inventory.ppu)
+      || !inventory.executables.some(({ manifest }) => manifest === inventory.ppu)) {
+    throw new Error("Invalid title AOT inventory");
+  }
+  const sourceKeys = (entries) => entries.map(({ kind, file, sha256 }) => JSON.stringify([kind, file, sha256])).sort();
+  const previous = sourceKeys(inventory.executables);
+  const current = sourceKeys(executables);
+  if (current.length !== previous.length || current.some((key, i) => key !== previous[i])) {
+    throw new Error("Title or firmware executables changed. Build the AOT package before relinking HLE.");
+  }
+  const path = join(output, inventory.ppu);
+  const manifest = JSON.parse(readFileSync(path, "utf8"));
+  if (manifest.schema !== "ppu-codegen-v2" || manifest.target !== "wasm32" || !Array.isArray(manifest.parts) || !manifest.parts.length) {
+    throw new Error("Invalid title PPU AOT manifest");
+  }
+  return { path, manifest };
+}
+
+function writeLinkJson(path, value) {
+  const directory = mkdtempSync(join(dirname(path), ".link-"));
+  try {
+    const next = join(directory, basename(path));
+    writeFileSync(next, `${JSON.stringify(value, null, 2)}\n`);
+    renameSync(next, path);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+function buildTitle(scratch) {
+  if (spuCatalogOnly) mkdirSync(output, { recursive: true });
+  const disc = join(scratch, "disc");
+  const spuLinkInputs = keepSpuLinkInputs ? mkdtempSync(join(tmpdir(), "rpcs3-spu-link-")) : scratch;
+  const spuIr = join(spuLinkInputs, "spu-ir");
+  const inventory = [];
+  const catalogPath = join(scratch, "hle-catalog.tsv");
+  run(compiler, ["hle-catalog", catalogPath], "Export HLE catalog");
+  const catalog = readFileSync(catalogPath, "utf8");
+  const registeredHle = new Map(catalog.trimEnd().split("\n").map(line => {
+    const [module, nid, eligible] = line.split("\t");
+    if (!module || !/^\d+$/.test(nid) || !["0", "1", "2", "3", "4", "5", "6", "7"].includes(eligible)) {
+      throw new Error("Invalid ps3recomp HLE catalog");
+    }
+    return [`${module}\t${nid}`, Number(eligible)];
+  }));
+  const linkReport = [];
+  const guestProviders = new Map();
+  const modules = new Map();
+  const images = new Set();
+  const shaderImages = new Set();
+  const shaderKernels = new Set();
+  const shaderFiles = new Set();
+  const relocatableSpuImages = [];
+  const shaders = [];
+  const spuPrograms = new Map();
+  const prxModules = {};
+  const overlayModules = new Map();
+  let ppuPolicy;
+
+  function buildSpuImage(path, entries, label, relocatable = false) {
+    const bytes = readFileSync(path);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const discoveryKey = `auto:${sha256}`;
+    const discoverEntries = entries.length === 0 && !images.has(discoveryKey);
+    const pending = entries.filter(pc => !images.has(`${pc}:${sha256}`));
+    if (!pending.length && !discoverEntries) return;
+    const catalogPath = join(scratch, "spu-overlay.json");
+    const entryCatalog = join(scratch, "spu-entries.json");
+    const programCatalog = join(scratch, "spu-image-programs.json");
+    run(compiler, ["spu-ir", path, "-o", spuIr, ...pending.flatMap(pc => ["--entry", String(pc)]), "--follow-direct",
+      "--entry-catalog", entryCatalog,
+      ...(collectSpuPrograms ? ["--program-catalog", programCatalog] : []),
+      ...(relocatable ? ["--overlay-catalog", catalogPath] : [])], `SPU AOT ${label}`);
+    if (collectSpuPrograms) {
+      for (const program of JSON.parse(readFileSync(programCatalog, "utf8"))) {
+        if (!spuPrograms.has(program.symbol)) spuPrograms.set(program.symbol, { ...program, source: label });
+      }
+    }
+    if (relocatable) {
+      const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
+      if (catalog) relocatableSpuImages.push(catalog);
+    }
+    if (discoverEntries) images.add(discoveryKey);
+    for (const entryPc of pending) images.add(`${entryPc}:${sha256}`);
+    if (spuCatalogOnly) return;
+    const words = new Uint32Array(bytes.length / 4);
+    for (let i = 0; i < words.length; i++) words[i] = bytes.readUInt32BE(i * 4);
+    const blocks = new Map(JSON.parse(readFileSync(entryCatalog, "utf8")).map((pc) => [pc, null]));
+    const lift = (pc) => {
+      if (!blocks.has(pc)) return undefined;
+      const previous = blocks.get(pc);
+      if (previous) return previous;
+      const block = compileSpuBlockToWgsl(pc, words);
+      blocks.set(pc, block);
+      return block;
+    };
+    const shaderExits = new Set();
+    for (const entryPc of blocks.keys()) {
+      const key = `${entryPc}:${sha256}`;
+      if (shaderImages.has(key)) continue;
+      shaderImages.add(key);
+      const block = lift(entryPc);
+      if (block.supportsGpuDispatch) {
+        const region = compileSpuRegionToWgsl(block, lift);
+        if ((region.minCycles ?? spuWgslEntryPrefixLength(region.inputWords)) < 8) continue;
+        for (const member of [region, ...(region.continuations ?? [])]) {
+          for (const target of spuWgslDirectTargets(member)) {
+            if (words[target >>> 2]) shaderExits.add(target);
+          }
+        }
+        const shader = packWgslRegisters ? packSpuWgslRegisters(region) : region;
+        const shaderDir = join(output, "spu", "wgsl");
+        const shaderHash = createHash("sha256").update(shader.wgsl).digest("hex");
+        const shaderFile = join(shaderDir, `${shaderHash}.wgsl`);
+        const kernel = {
+          entryPc,
+          inputWords: shader.inputWords,
+          registers: shader.registers,
+          packedCounters: shader.packedCounters,
+          localReads: shader.localReads,
+          localWrites: shader.localWrites,
+          entryLocalReads: shader.entryLocalReads,
+          entryLocalWrites: shader.entryLocalWrites,
+          continuations: shader.continuations,
+          minCycles: shader.minCycles,
+          maxCycles: shader.maxCycles,
+          initializesCounters: shader.initializesCounters,
+          entryPoint: shader.entryFnName,
+          file: relative(output, shaderFile),
+        };
+        // Different local-store images can contain the same guarded region.
+        // A runtime candidate is identified by its code and matching inputs.
+        const signature = JSON.stringify(kernel);
+        if (shaderKernels.has(signature)) continue;
+        shaderKernels.add(signature);
+        if (!shaderFiles.has(shaderFile)) {
+          mkdirSync(shaderDir, { recursive: true });
+          writeFileSync(shaderFile, shader.wgsl);
+          shaderFiles.add(shaderFile);
+        }
+        shaders.push({ ...kernel, sha256 });
+      }
+    }
+    if (shaderExits.size) {
+      // The SPU analyzer can inline a branch target into its caller. A shader
+      // may still return to that PC, so give its direct exits callable entries.
+      run(compiler, ["spu-ir", path, "-o", spuIr, ...[...shaderExits].flatMap(pc => ["--entry", String(pc)]),
+        ...(collectSpuPrograms ? ["--program-catalog", programCatalog] : []),
+        ...(relocatable ? ["--overlay-catalog", catalogPath] : [])], `SPU WGSL continuations ${label}`);
+      if (collectSpuPrograms) {
+        for (const program of JSON.parse(readFileSync(programCatalog, "utf8"))) {
+          if (!spuPrograms.has(program.symbol)) spuPrograms.set(program.symbol, { ...program, source: label });
+        }
+      }
+      if (relocatable) {
+        const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
+        if (catalog) relocatableSpuImages.push(catalog);
+      }
+    }
+  }
+
+  const gameData = option("game-data");
+  const discoverRequired = (kind, directory) => {
+    const files = discover(directory);
+    if (!files.length) throw new Error(`No executable files found in ${kind}: ${directory}`);
+    return files;
+  };
+  const firmware = resolve(firmwareArg);
+  const firmwareFiles = discoverRequired("firmware", firmware);
+  const gameDirectory = gameData && resolve(gameData);
+  const gameFiles = gameDirectory && discoverRequired("game-data", gameDirectory);
+  const archives = extractDisc(resolve(discArg), disc);
+  const roots = [["firmware", firmware, firmwareFiles], ["disc", disc, discoverRequired("disc", disc)]];
+  if (gameFiles) roots.push(["game-data", gameDirectory, gameFiles]);
+  for (const [kind, directory, files] of roots) {
+    const catalogSourceSelected = !spuCatalogSource || kind === spuCatalogSource;
+    for (const input of files) {
+      const file = relative(directory, input);
+      const source = readFileSync(input);
+      if (kind === "firmware") {
+        // The firmware ships empty placeholders and little-endian MIPS ELF
+        // PSP modules alongside the Cell executables.
+        const pspModule = source.length >= 20 && source.readUInt32BE(0) === 0x7f454c46 &&
+          source[4] === 1 && source[5] === 1 && source.readUInt16LE(18) === 8;
+        if (!source.length || pspModule) continue;
+      }
+      const hash = createHash("sha256").update(source).digest("hex");
+      // An overlay still needs its original kernel image when cataloging one source.
+      if (!catalogSourceSelected && !overlayInputs.has(hash)) continue;
+      const relocatable = prxExecutable.test(input);
+      const key = `${basename(input)}:${hash}:${relocatable}`;
+      const previous = modules.get(key);
+      if (previous) {
+        inventory.push({ ...previous, kind, file });
+        continue;
+      }
+      const moduleDir = join(output, "ppu", `module-${modules.size}`);
+      const inputDir = join(scratch, `module-${modules.size}`);
+      const imageDir = join(inputDir, "spu");
+      mkdirSync(linkReportOnly ? inputDir : imageDir, { recursive: true });
+      const label = `${kind}/${file}`;
+      const relocation = relocatable ? ["--relocatable"] : [];
+      const descriptor = join(inputDir, "module.ps3r");
+      const summary = join(inputDir, "input.json");
+      const spuImages = linkReportOnly || ppuOnly ? [] : ["--spu-ls-dir", imageDir];
+      run(compiler, ["extract", input, "-o", descriptor, "--json", summary, ...spuImages, ...relocation], `Extract ${label}`);
+      const { hasPpuCode, prxBaseAddr, stubs, functionExports, firmwareResources } = JSON.parse(readFileSync(summary, "utf8"));
+      const hasFirmwareResources = kind === "firmware" && (firmwareResources?.spursTaskset || firmwareResources?.fiberScheduler);
+      const taskset = kind === "firmware" && firmwareResources?.spursTaskset;
+      if (kind === "firmware" && hash === libsreSha256 && (!taskset || !firmwareResources?.spursJobChain)) {
+        throw new Error(`Could not resolve SPURS resources in ${label}`);
+      }
+      if (hasPpuCode && !spuOnly) {
+        linkReport.push({
+          kind, file, imports: stubs.map(({ module, fnid, name }) => ({ module, fnid, name })),
+          ...(hasFirmwareResources && { firmwareResources }),
+        });
+        for (const { module, fnid, entryPc } of functionExports) {
+          const symbol = `${module}\t${fnid}`;
+          const providers = guestProviders.get(symbol) ?? [];
+          providers.push({ executable: label, entryPc });
+          guestProviders.set(symbol, providers);
+        }
+      }
+      if (linkReportOnly) {
+        const entry = { kind, file, sha256: hash };
+        modules.set(key, entry);
+        inventory.push(entry);
+        continue;
+      }
+      const manifestPath = hasPpuCode && !spuOnly ? join(moduleDir, "manifest.json") : null;
+      if (manifestPath) {
+        const hleExports = kind === "firmware" && relocatable ? ["--link-hle-exports"] : [];
+        run(compiler, ["build", descriptor, "-o", moduleDir, "--return-dispatch", ...hleExports, ...ppuRegions, ...ppuStores, "-j", String(jobs)], `PPU AOT ${label}`);
+        const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+        ppuPolicy ??= manifest.codegen;
+        if (relocatable) {
+          prxModules[manifest.sha1] = {
+            parts: manifest.parts.map((part) => ({ file: relative(output, join(moduleDir, part.url)) })),
+            ...(hasFirmwareResources && { firmwareResources }),
+          };
+        }
+      }
+      const baseImages = ppuOnly ? [] : readdirSync(imageDir).sort();
+      if (overlayInputs.has(hash)) {
+        overlayModules.set(hash, { descriptor, prxBaseAddr, label, firmwareResources, baseImages: baseImages.map(name => join(imageDir, name)) });
+      }
+      for (const name of baseImages) {
+        const match = /_pc_([a-f0-9]{5})\.ls$/i.exec(name);
+        if (!match) throw new Error(`Invalid SPU image filename: ${name}`);
+        buildSpuImage(join(imageDir, name), [Number.parseInt(match[1], 16)], `${label}/${name}`, kind !== "firmware");
+      }
+      const entry = { kind, file, sha256: hash, manifest: manifestPath && relative(output, manifestPath) };
+      modules.set(key, entry);
+      inventory.push(entry);
+    }
+  }
+  if (linkReportOnly) {
+    const boot = relinkHle ? existingBootManifest(inventory) : null;
+    const requiredHle = writeLinkReport(linkReport, registeredHle, guestProviders);
+    if (boot) writeLinkJson(boot.path, { ...boot.manifest, hle: { version: 1, required: requiredHle } });
+    console.log(`${boot ? "Relinked" : "Audited"} ${linkReport.length} PPU executables with ${requiredHle.length} required HLE symbols`);
+    return;
+  }
+  for (const { sha256, kernelSha256, offset, size, spursResource, resourceImage, loadAddress, entries, rawFile, archiveFile, zlibOffset, required, discoverJobs } of ppuOnly ? [] : spuOverlays) {
+    const archive = archives.get(archiveFile);
+    const raw = rawFile ?? (archive && createHash("sha256").update(readFileSync(archive)).digest("hex") === sha256 ? archive : undefined);
+    const source = raw ? { descriptor: raw, prxBaseAddr: 0, label: basename(raw) } : overlayModules.get(sha256);
+    const kernel = overlayModules.get(kernelSha256);
+    if (!source || !kernel?.baseImages.length) {
+      if (required) throw new Error(`SPU overlay requires source ${sha256} and an embedded image in ${kernelSha256}`);
+      continue;
+    }
+    const resources = spursResource && source.firmwareResources?.[spursResource];
+    const resource = resources?.[resourceImage];
+    const exitCode = resourceImage === "exitCodeProgram";
+    const resourceSize = exitCode ? resources?.exitCodeSize : resources?.policySize;
+    if (spursResource && (resource?.segment !== 0 || !Number.isInteger(resource.offset) || resource.offset < 0
+        || !Number.isInteger(resourceSize) || resourceSize <= 0)) {
+      throw new Error(`Invalid SPURS resource ${spursResource}.${resourceImage} in ${source.label}`);
+    }
+    const rangeOffset = spursResource ? resource.offset : offset;
+    const rangeSize = exitCode ? Math.ceil(resourceSize / 128) * 128 : spursResource ? resourceSize : size;
+    const begin = source.prxBaseAddr + rangeOffset;
+    for (const path of kernel.baseImages) {
+      if (discoverJobs) {
+        const jobDir = mkdtempSync(join(scratch, "spu-jobs-"));
+        run(compiler, ["spu-jobs", source.descriptor, "-o", jobDir, "--base-image", path, "--sdata"], source.label);
+        const jobs = readdirSync(jobDir).sort();
+        if (!jobs.length) throw new Error(`No SPURS job images found in ${source.label}`);
+        for (const name of jobs) {
+          const match = /_pc_([a-f0-9]{5})\.ls$/i.exec(name);
+          if (!match) throw new Error(`Invalid SPU job image filename: ${name}`);
+          buildSpuImage(join(jobDir, name), [Number.parseInt(match[1], 16)], `${source.label}/${name}`, true);
+        }
+        continue;
+      }
+      const overlay = join(scratch, "overlay.ls");
+      const label = `${source.label} overlay 0x${rangeOffset.toString(16)}/${basename(path)}`;
+      const decoding = zlibOffset === undefined ? [] : ["--sdata", "--zlib-offset", String(zlibOffset)];
+      run(compiler, ["spu-overlay", source.descriptor, "-o", overlay, raw ? "--file-range" : "--range", `${begin}:${begin + rangeSize}`,
+        "--load-at", String(loadAddress), "--base-image", path, ...decoding], label);
+      buildSpuImage(overlay, entries, label);
+    }
+  }
+  const spu = images.size ? "spu/manifest.json" : null;
+  const isBoot = ({ file, manifest }) => manifest && /(?:^|\/)USRDIR\/EBOOT\.BIN$/i.test(file);
+  const boot = inventory.find((entry) => entry.kind === "game-data" && isBoot(entry))
+    ?? inventory.find((entry) => entry.kind === "disc" && isBoot(entry));
+  let requiredHle;
+  if (spuOnly) {
+    if (!spu) throw new Error("No SPU image entries found");
+  } else {
+    if (!ppuPolicy) throw new Error("No executable PPU code found");
+    if (!boot) throw new Error("No compiled game EBOOT found");
+    requiredHle = writeLinkReport(linkReport, registeredHle, guestProviders);
+    const bootPath = join(output, boot.manifest);
+    const bootManifest = JSON.parse(readFileSync(bootPath, "utf8"));
+    writeLinkJson(bootPath, { ...bootManifest, hle: { version: 1, required: requiredHle } });
+  }
+  if (spuCatalogOnly && !spuPrograms.size) throw new Error("No SPU programs found for catalog");
+  if (spu) {
+    const overlayCatalog = join(spuLinkInputs, "spu-overlays.json");
+    const programCatalog = join(spuLinkInputs, "spu-program-catalog.json");
+    writeFileSync(overlayCatalog, JSON.stringify(relocatableSpuImages));
+    if (collectSpuPrograms) writeFileSync(programCatalog, JSON.stringify([...spuPrograms.values()]));
+    if (keepSpuLinkInputs) console.log(`Retained SPU link inputs under ${spuLinkInputs}`);
+    if (spuCatalogOnly) {
+      const catalog = join(output, "spu-program-catalog.json");
+      writeFileSync(catalog, JSON.stringify([...spuPrograms.values()]));
+      console.log(`Wrote SPU program provenance for ${spuPrograms.size} programs to ${catalog}`);
+      return;
+    }
+    run(process.execPath, [
+      spuBundler, spuIr, join(output, "spu"), "--regions", `--jobs=${jobs}`, `--overlay-catalog=${overlayCatalog}`,
+      ...(spuChain ? ["--chain"] : []),
+      ...(profileSpuEdges ? ["--profile-edges"] : []),
+      ...(spuEdgeProfile ? [`--edge-profile=${resolve(spuEdgeProfile)}`, `--program-catalog=${programCatalog}`] : []),
+      ...(spuRegionSymbol ? [`--region-symbol=${spuRegionSymbol}`] : []),
+    ], "SPU Wasm linking", "inherit");
+    if (shaders.length) {
+      const manifestPath = join(output, spu);
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      manifest.wgsl = shaders.map(({ sha256, file, ...kernel }) => ({
+        ...kernel, url: relative(join(output, "spu"), join(output, file)),
+      }));
+      writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    }
+  }
+  if (spuOnly) {
+    console.log(`Prebuilt ${images.size} SPU image entries and ${shaders.length} WGSL shaders`);
+    return;
+  }
+  const prx = "prx.json";
+  writeFileSync(join(output, prx), `${JSON.stringify({ version: 1, codegen: ppuPolicy, modules: prxModules }, null, 2)}\n`);
+  writeFileSync(join(output, "inventory.json"), `${JSON.stringify({ version: 1, executables: inventory, ppu: boot.manifest, spu, prx, shaders, links: "link-report.json" }, null, 2)}\n`);
+  console.log(`Prebuilt ${modules.size} PPU modules and ${images.size} SPU image entries with ${requiredHle.length} required HLE symbols`);
+}
+
+const scratch = mkdtempSync(join(tmpdir(), "rpcs3-title-aot-"));
+try {
+  buildTitle(scratch);
+} finally {
+  rmSync(scratch, { recursive: true, force: true });
+}

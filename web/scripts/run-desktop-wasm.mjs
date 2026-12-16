@@ -13,6 +13,7 @@ import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as NodeWorker } from "node:worker_threads";
+import { runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
 
 if (typeof WebAssembly.Suspending !== "function") {
   const node26 = path.join(os.homedir(), ".nvm", "versions", "node", "v26.12.1", "bin", "node");
@@ -93,7 +94,8 @@ function parseArgs(argv) {
     pthreadPoolSize: 72,
     spuDecoder: "asmjit",
     spuBlockSize: "mega",
-    clockScale: 0,
+    clockScale: undefined,
+    accurateSpuDma: undefined,
     timeoutMs: 180_000,
     inputTracePath: null,
     gameplayTrace: false,
@@ -109,44 +111,117 @@ function parseArgs(argv) {
     else if (a === "--completion" && argv[i + 1]) opts.completion = argv[++i];
     else if (a === "--expected-verdict" && argv[i + 1]) opts.expectedVerdict = argv[++i];
     else if (a === "--frames" && argv[i + 1]) opts.frames = Math.max(1, Number(argv[++i]));
+    else if (a === "--presentation-hash-frame" && argv[i + 1]) opts.presentationHashFrame = Number(argv[++i]);
     else if (a === "--render-every" && argv[i + 1]) opts.renderEvery = Math.max(1, Number(argv[++i]));
     else if (a === "--until-draw") opts.untilDraw = true;
     else if (a === "--jspi") opts.jspi = true;
     else if (a === "--no-jspi") opts.jspi = false;
     else if (a === "--null-renderer") opts.renderer = "null";
+    else if (a === "--direct-webgpu") opts.directRenderer = true;
+    else if (a === "--frame-timing" && argv[i + 1] !== undefined) {
+      const mode = argv[++i];
+      if (mode !== "waits" && mode !== "detailed") throw new Error("--frame-timing requires waits or detailed");
+      opts.frameTiming = mode;
+    }
+    else if (a === "--direct-submit-draws" && argv[i + 1] !== undefined) {
+      opts.directSubmitDraws = Number(argv[++i]);
+      if (!Number.isInteger(opts.directSubmitDraws) || opts.directSubmitDraws < 0 || opts.directSubmitDraws > 0xffffffff) {
+        throw new Error("--direct-submit-draws requires an unsigned draw count");
+      }
+    }
+    else if (a === "--packet-webgpu") opts.directRenderer = false;
     else if (a === "--png" && argv[i + 1]) opts.pngPath = path.resolve(argv[++i]);
     else if (a === "--json" && argv[i + 1]) opts.jsonPath = path.resolve(argv[++i]);
     else if (a === "--opfs" && argv[i + 1]) opts.opfsDir = path.resolve(argv[++i]);
     else if (a === "--recomp-cache" && argv[i + 1]) opts.recompCacheDir = path.resolve(argv[++i]);
     else if (a === "--cold-recomp") opts.coldRecomp = true;
     else if (a === "--no-auto-recomp") opts.autoRecomp = false;
+    else if (a === "--strict-aot") opts.strictAot = true;
+    else if (a === "--ppu-inline-writes") opts.ppuInlineWrites = true;
+    else if (a === "--spu-wgsl") opts.spuWgsl = true;
+    else if (a === "--no-spu-execution-slices") opts.spuExecutionSlices = false;
+    else if (a === "--spu-mlaa-mode" && argv[i + 1]) opts.spuMlaaMode = argv[++i];
+    else if (a === "--spu-wgsl-min-prefix" && argv[i + 1] !== undefined) opts.spuWgslMinPrefix = Number(argv[++i]);
+    else if (a === "--spu-profile-start-flip" && argv[i + 1] !== undefined) {
+      const flip = Number(argv[++i]);
+      if (!Number.isSafeInteger(flip) || flip < 0) throw new Error("--spu-profile-start-flip requires a nonnegative integer");
+      opts.spuProfileStartFlip = flip;
+    }
+    else if (a === "--no-ppu-regions") opts.wasmRegions = false;
+    else if (a === "--ppu-aot-bundle" && argv[i + 1]) opts.ppuAotBundle = argv[++i];
+    else if (a === "--spu-aot-bundle" && argv[i + 1]) opts.spuAotBundle = argv[++i];
+    else if (a === "--prx-aot-index" && argv[i + 1]) opts.prxAotIndex = argv[++i];
     else if (a === "--workers" && argv[i + 1]) opts.workers = Number(argv[++i]);
     else if (a === "--pthreads" && argv[i + 1]) opts.pthreadPoolSize = Number(argv[++i]);
     else if (a === "--spu-decoder" && argv[i + 1]) opts.spuDecoder = argv[++i];
     else if (a === "--spu-block-size" && argv[i + 1]) opts.spuBlockSize = argv[++i];
     else if (a === "--clock-scale" && argv[i + 1]) opts.clockScale = Number(argv[++i]);
+    else if (a === "--accurate-spu-dma") opts.accurateSpuDma = true;
     else if (a === "--timeout-ms" && argv[i + 1]) opts.timeoutMs = Number(argv[++i]);
     else if (a === "--input-trace" && argv[i + 1]) opts.inputTracePath = path.resolve(argv[++i]);
     else if (a === "--gameplay-trace") opts.gameplayTrace = true;
-    else if (a === "--trace-pc" && argv[i + 1]) opts.tracePc = Number(argv[++i]) >>> 0;
+    else if (a === "--gameplay-window" && argv[i + 1]) {
+      const match = /^(\d+):(\d+)$/.exec(argv[++i]);
+      const start = Number(match?.[1]);
+      const end = Number(match?.[2]);
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 2 || end < start) {
+        throw new Error("--gameplay-window requires START:END with 2 <= START <= END");
+      }
+      opts.gameplayWindow = { start, end };
+    }
+    else if (a === "--trace-pc" && argv[i + 1]) opts.tracePc = argv[++i];
     else if (a === "--watch-address" && argv[i + 1]) opts.watchAddress = Number(argv[++i]) >>> 0;
+    else if (a === "--watch-toc-thread" && argv[i + 1]) opts.watchTocThread = Number(argv[++i]) >>> 0;
+    else if (a === "--watch-spu-ls" && argv[i + 1]) opts.watchSpuLs = Number(argv[++i]) >>> 0;
+    else if (a === "--watch-spu-dma-size" && argv[i + 1]) opts.watchSpuDmaSize = Number(argv[++i]) >>> 0;
+    else if (a === "--capture-spu-dma" && argv[i + 1]) opts.captureSpuDmaPath = path.resolve(argv[++i]);
+    else if (a === "--capture-spu-dma-opcode" && argv[i + 1]) opts.captureSpuDmaOpcode = Number(argv[++i]) >>> 0;
+    else if (a === "--capture-spu-live") opts.captureSpuLive = true;
+    else if (a === "--capture-spu-entry") opts.captureSpuEntry = true;
+    else if (a === "--capture-spu-call") opts.captureSpuCall = true;
+    else if (a === "--capture-spu-call-skip" && argv[i + 1]) {
+      opts.captureSpuCallSkip = Number(argv[++i]);
+      if (!Number.isInteger(opts.captureSpuCallSkip) || opts.captureSpuCallSkip < 0 || opts.captureSpuCallSkip > 0xffffff) {
+        throw new Error("--capture-spu-call-skip must be an integer from 0 through 16777215");
+      }
+    }
+    else if (a === "--capture-spu-fault") opts.captureSpuFault = true;
     else if (a === "--mount" && argv[i + 1]) opts.mounts.push(argv[++i]);
     else throw new Error(`Unknown argument: ${a}`);
   }
   if (!opts.fixture && !opts.elfPath && !opts.bootPath) {
     throw new Error("Specify one of --fixture <rel>, --elf <file>, or --path </opfs/...>");
   }
+  opts.directRenderer ??= opts.jspi && opts.strictAot && opts.completion === "frame" && opts.renderer === "webgpu" && !opts.pngPath;
+  if (opts.presentationHashFrame !== undefined && (!opts.directRenderer || !Number.isInteger(opts.presentationHashFrame) ||
+    opts.presentationHashFrame < 1 || opts.presentationHashFrame > opts.frames)) {
+    throw new Error("--presentation-hash-frame requires a direct WebGPU frame within the replay window");
+  }
+  if (opts.directRenderer && (!opts.jspi || opts.renderer === "null" || opts.pngPath)) {
+    throw new Error("--direct-webgpu requires JSPI and a WebGPU renderer without PNG capture");
+  }
+  if (opts.gameplayWindow && opts.completion !== "frame") throw new Error("--gameplay-window requires frame completion");
+  if ((opts.captureSpuEntry || opts.captureSpuCall) && (!opts.captureSpuDmaPath || opts.watchSpuLs === undefined || opts.captureSpuDmaOpcode === undefined)) {
+    throw new Error("SPU entry and call capture require --capture-spu-dma, --watch-spu-ls and --capture-spu-dma-opcode");
+  }
+  if (opts.captureSpuDmaPath && !opts.captureSpuLive && !opts.captureSpuFault &&
+      (opts.watchSpuLs === undefined || opts.captureSpuDmaOpcode === undefined)) {
+    throw new Error("--capture-spu-dma requires --capture-spu-live, --capture-spu-fault, or both --watch-spu-ls and --capture-spu-dma-opcode");
+  }
   return opts;
 }
 
-function prepareDesktopOpfs(opfsDir, mounts) {
-  fs.rmSync(path.join(opfsDir, "rpcs3", "dev_hdd1", "caches"), { recursive: true, force: true });
-  fs.rmSync(path.join(opfsDir, "rpcs3", "dev_hdd0", "home", "00000001", "trophy"), { recursive: true, force: true });
-  const gameDir = path.join(opfsDir, "rpcs3", "dev_hdd0", "game");
-  if (fs.existsSync(gameDir)) {
-    for (const entry of fs.readdirSync(gameDir)) {
-      if (entry.startsWith("_GDATA_") || entry.includes("temp") || entry === "BCUS98245_USER1") {
-        fs.rmSync(path.join(gameDir, entry), { recursive: true, force: true });
+function prepareDesktopOpfs(opfsDir, mounts, restoreSavestate) {
+  // Restored objects can refer to these virtual HDD files.
+  if (!restoreSavestate) {
+    fs.rmSync(path.join(opfsDir, "rpcs3", "dev_hdd1", "caches"), { recursive: true, force: true });
+    fs.rmSync(path.join(opfsDir, "rpcs3", "dev_hdd0", "home", "00000001", "trophy"), { recursive: true, force: true });
+    const gameDir = path.join(opfsDir, "rpcs3", "dev_hdd0", "game");
+    if (fs.existsSync(gameDir)) {
+      for (const entry of fs.readdirSync(gameDir)) {
+        if (entry.startsWith("_GDATA_") || entry.includes("temp") || entry === "BCUS98245_USER1") {
+          fs.rmSync(path.join(gameDir, entry), { recursive: true, force: true });
+        }
       }
     }
   }
@@ -239,7 +314,7 @@ async function initDesktopWebGpu(width, height) {
 
 async function main() {
   const opts = parseArgs(process.argv);
-  prepareDesktopOpfs(opts.opfsDir, opts.mounts);
+  prepareDesktopOpfs(opts.opfsDir, opts.mounts, /\.SAVESTAT(?:\.zst)?$/i.test(opts.bootPath ?? ""));
 
   const recompCacheDir = opts.coldRecomp
     ? fs.mkdtempSync(path.join(os.tmpdir(), "rpcs3-cold-recomp-"))
@@ -256,7 +331,7 @@ async function main() {
 
   const { server, originUrl } = await startStaticServer(extraFiles);
   let gpuHost = null;
-  if (opts.completion === "frame" && opts.renderer === "webgpu") {
+  if (opts.completion === "frame" && opts.renderer === "webgpu" && !opts.directRenderer) {
     gpuHost = await initDesktopWebGpu(opts.width, opts.height);
     console.error(`[desktop-wasm] Dawn Vulkan WebGPU initialized (${opts.width}x${opts.height})`);
   }
@@ -266,10 +341,16 @@ async function main() {
     const rawTrace = JSON.parse(fs.readFileSync(opts.inputTracePath, "utf8"));
     inputTrace = Array.isArray(rawTrace) ? rawTrace : (rawTrace.entries ?? []);
   } else if (opts.gameplayTrace) {
-    for (let f = 60; f <= opts.frames; f += 30) {
-      inputTrace.push({ frame: f, duration: 8, buttons1: (1 << 3) | (1 << 2), buttons2: 1 << 6 });
+    const movementFrame = Math.max(100, opts.frames - 80);
+    for (let f = 60; f <= opts.frames && f < movementFrame; f += 30) {
+      inputTrace.push({ frame: f, digital1: (1 << 3) | (1 << 2), digital2: 1 << 6 });
+      if (f + 8 <= opts.frames && f + 8 < movementFrame) {
+        inputTrace.push({ frame: f + 8, digital1: 0, digital2: 0 });
+      }
     }
-    inputTrace.push({ frame: Math.max(100, opts.frames - 80), duration: 80, buttons1: 0, buttons2: 0, lx: 255, ly: 128 });
+    if (movementFrame <= opts.frames) {
+      inputTrace.push({ frame: movementFrame, digital1: 0, digital2: 0, leftX: 255, leftY: 128 });
+    }
   }
 
   const runtimeWorkerPath = path.join(publicDir, "runtime-smoke-worker.mjs");
@@ -288,8 +369,10 @@ async function main() {
 
   const startedAt = performance.now();
   let lastProgress = null;
+  let gpuError;
   let pendingResolve = null;
   let pendingReject = null;
+  let shutdownRequested = false;
 
   const waitNextResult = (expectedType, timeoutMs) => new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -314,14 +397,40 @@ async function main() {
   });
 
   let lastLogAt = 0;
+  let presentationHash;
+  const frameTiming = { mode: opts.frameTiming, frames: 0, dropped: 0, phasesUs: {} };
   worker.on("message", (msg) => {
     if (!msg) return;
+    if (msg.frameTimings) {
+      frameTiming.dropped = msg.frameTimings.dropped;
+      for (const frame of msg.frameTimings.frames) {
+        if (opts.gameplayWindow && (frame.emuFlipId < opts.gameplayWindow.start || frame.emuFlipId > opts.gameplayWindow.end)) continue;
+        frameTiming.frames++;
+        for (const [phase, elapsedUs] of Object.entries(frame.phasesUs ?? {})) {
+          frameTiming.phasesUs[phase] = (frameTiming.phasesUs[phase] ?? 0) + elapsedUs;
+        }
+        const stall = frame.longestSemaphore;
+        if (stall && stall.durationUs > (frameTiming.longestSemaphore?.durationUs ?? 0)) {
+          frameTiming.longestSemaphore = { flip: frame.emuFlipId, ...stall };
+        }
+      }
+    }
+    if (msg.type === "runtime-frame-hash") {
+      presentationHash = msg.hash;
+      return;
+    }
     if (msg.type === "runtime-progress") {
       lastProgress = {
         ppuInstructions: msg.ppuInstructions,
         ppuAotDispatches: msg.ppuAotDispatches,
+        ppuLastPc: msg.ppuLastPc,
+        ppuLastFunction: msg.ppuLastFunction,
         ppuHleHooks: msg.ppuHleHooks,
+        ppuDirectHleCalls: msg.ppuDirectHleCalls,
+        ppuFirmwareHleCalls: msg.ppuFirmwareHleCalls,
         spuInstructions: msg.spuInstructions,
+        spuWgslDispatches: msg.spuAotTable?.wgslDispatches,
+        spuLastPcs: msg.spuLastPcs,
         flipCounter: msg.workingSet?.flipCounter,
         recomp: msg.spuLlvm?.recomp,
       };
@@ -329,11 +438,21 @@ async function main() {
       if (now - lastLogAt >= 5000) {
         lastLogAt = now;
         const r = lastProgress.recomp;
-        console.error(`[desktop-wasm +${Math.round((now - startedAt) / 1000)}s] flip=${lastProgress.flipCounter ?? 0} ppuInsn=${lastProgress.ppuInstructions} spuInsn=${lastProgress.spuInstructions} recomp=${r ? `${r.modulesCompiled}/${r.modulesRequested} (fw=${r.firmwareLinked}, shards=${r.shardsCompiled}, blocks=${r.blocksRegistered})` : "-"}`);
+        console.error(`[desktop-wasm +${Math.round((now - startedAt) / 1000)}s] flip=${lastProgress.flipCounter ?? 0} ppuInsn=${lastProgress.ppuInstructions} spuInsn=${lastProgress.spuInstructions} wgsl=${lastProgress.spuWgslDispatches ?? 0} ppuAot=${lastProgress.ppuAotDispatches} ppuPc=0x${(lastProgress.ppuLastPc ?? 0).toString(16)} recomp=${r ? `${r.modulesCompiled}/${r.modulesRequested} (fw=${r.firmwareLinked}, shards=${r.shardsCompiled}, blocks=${r.blocksRegistered})` : "-"}`);
       }
       return;
     }
+    if (msg.type === "worker-error") {
+      gpuError ??= msg.error;
+      return;
+    }
     if (msg.type === "runtime-fatal") {
+      try {
+        writeSpuDmaCapture(msg.spuDmaCapture);
+      } catch (error) {
+        pendingReject?.(error);
+        return;
+      }
       pendingReject?.(new Error(`runtime-fatal: ${msg.detail}\n${(msg.logs || []).slice(-30).join("\n")}`));
       return;
     }
@@ -342,6 +461,19 @@ async function main() {
   worker.on("error", (err) => pendingReject?.(err));
 
   try {
+    const bundleOptions = await runtimeOptions(opts.bootPath, {
+      suspending: opts.jspi,
+      strictAot: opts.strictAot,
+      directRenderer: opts.directRenderer,
+      directSubmitDraws: opts.directSubmitDraws,
+      spuMlaaMode: opts.spuMlaaMode,
+      clockScale: opts.clockScale,
+      accurateSpuDma: opts.accurateSpuDma,
+      ppuAotBundle: opts.ppuAotBundle,
+      ppuInlineWrites: opts.ppuInlineWrites,
+      spuAotBundle: opts.spuAotBundle,
+      prxAotIndex: opts.prxAotIndex,
+    }, originUrl);
     const firstResultPromise = waitNextResult("runtime-result", opts.timeoutMs);
     worker.postMessage({
       type: "boot",
@@ -350,22 +482,49 @@ async function main() {
       fixture: opts.fixture ?? undefined,
       fixtureUrl: fixtureUrl ? new URL(fixtureUrl, originUrl).href : undefined,
       path: opts.bootPath ?? undefined,
+      strictAot: bundleOptions.strictAot,
+      ppuInlineWrites: bundleOptions.ppuInlineWrites === true,
+      spuWgsl: opts.spuWgsl,
+      spuExecutionSlices: opts.spuExecutionSlices,
+      spuMlaaMode: bundleOptions.spuMlaaMode,
+      spuWgslMinPrefix: opts.spuWgslMinPrefix,
+      spuProfileStartFlip: opts.spuProfileStartFlip,
+      wasmRegions: opts.wasmRegions,
+      ppuAotBundle: bundleOptions.strictAot ? bundleOptions.ppuAotBundle : undefined,
+      spuAotBundle: bundleOptions.strictAot ? bundleOptions.spuAotBundle : undefined,
+      prxAotIndex: bundleOptions.prxAotIndex,
       completion: opts.completion,
       expectedVerdict: opts.expectedVerdict,
       dispatchTimeoutMs: opts.timeoutMs,
       packetTimeoutMs: opts.timeoutMs,
       untilDraw: opts.untilDraw,
       renderer: opts.renderer === "null" ? "null" : "webgpu",
+      directRenderer: opts.directRenderer,
+      directSubmitDraws: bundleOptions.directSubmitDraws,
+      frameTiming: opts.frameTiming === "detailed" ? true : opts.frameTiming,
+      capture: opts.presentationHashFrame ? { hashFrame: opts.presentationHashFrame } : undefined,
+      gpuCanvas: opts.directRenderer ? { width: opts.width, height: opts.height, headless: true } : undefined,
       autoRecomp: opts.autoRecomp,
       spuLlvmWorkers: opts.workers,
       pthreadPoolSize: opts.pthreadPoolSize,
       spuDecoder: opts.spuDecoder,
       spuBlockSize: opts.spuBlockSize,
-      clockScale: opts.clockScale,
+      clockScale: bundleOptions.clockScale,
+      accurateSpuDma: bundleOptions.accurateSpuDma,
       inputTrace,
       tracePc: opts.tracePc,
       watchAddress: opts.watchAddress,
+      watchTocThread: opts.watchTocThread,
+      watchSpuLs: opts.watchSpuLs,
+      watchSpuDmaSize: opts.watchSpuDmaSize,
+      captureSpuDmaOpcode: opts.captureSpuDmaPath ? opts.captureSpuDmaOpcode : undefined,
+      captureSpuLive: opts.captureSpuLive,
+      captureSpuEntry: opts.captureSpuEntry,
+      captureSpuCall: opts.captureSpuCall,
+      captureSpuCallSkip: opts.captureSpuCallSkip,
+      captureSpuFault: opts.captureSpuFault,
       benchmark: true,
+      progressIntervalMs: 1_000,
     });
 
     let lastFrameResult = await firstResultPromise;
@@ -402,6 +561,7 @@ async function main() {
         emuFlipId: lastFrameResult.emuFlipId ?? 1,
         hostTimeMs: performance.now() - startedAt,
         draws: lastRenderSummary?.draws ?? lastFrameResult.drawPacketCount ?? 0,
+        wgslDispatches: lastFrameResult.spuAotTable?.wgslDispatches,
       });
 
       for (let f = 2; f <= opts.frames; f++) {
@@ -422,6 +582,7 @@ async function main() {
           emuFlipId: lastFrameResult.emuFlipId ?? f,
           hostTimeMs: now - startedAt,
           draws: r?.draws ?? lastFrameResult.drawPacketCount ?? 0,
+          wgslDispatches: lastFrameResult.spuAotTable?.wgslDispatches,
         });
         if (now - lastLogAt >= 5000) {
           lastLogAt = now;
@@ -459,6 +620,27 @@ async function main() {
     const heavyMeanMs = heavyIntervals.length
       ? heavyIntervals.reduce((acc, v) => acc + v, 0) / heavyIntervals.length
       : null;
+    let gameplayWindow;
+    if (opts.gameplayWindow) {
+      const { start, end } = opts.gameplayWindow;
+      const openingIndex = gameplaySamples.findLastIndex(frame => frame.emuFlipId === start - 1);
+      const closingIndex = gameplaySamples.findLastIndex(frame => frame.emuFlipId === end);
+      if (openingIndex < 0 || closingIndex <= openingIndex) throw new Error(`Missing desktop counter samples for flips ${start - 1} through ${end}`);
+      const opening = gameplaySamples[openingIndex];
+      const closing = gameplaySamples[closingIndex];
+      const elapsedMs = closing.hostTimeMs - opening.hostTimeMs;
+      if (!(elapsedMs > 0)) throw new Error("Desktop gameplay window has no elapsed time");
+      const flips = end - start + 1;
+      gameplayWindow = {
+        start, end, flips, elapsedMs, fps: flips * 1000 / elapsedMs,
+        draws: gameplaySamples.slice(openingIndex + 1, closingIndex + 1).reduce((total, frame) => total + frame.draws, 0),
+        spuWgslDispatches: Number.isFinite(opening.wgslDispatches) && Number.isFinite(closing.wgslDispatches)
+          ? closing.wgslDispatches - opening.wgslDispatches : undefined,
+      };
+    }
+    if (opts.presentationHashFrame && (presentationHash?.frame !== opts.presentationHashFrame || !/^[0-9a-f]{64}$/.test(presentationHash.sha256))) {
+      throw new Error(`No presentation hash for frame ${opts.presentationHashFrame}`);
+    }
     const report = {
       host: "desktop-node-wasm-dawn-webgpu",
       nodeVersion: process.version,
@@ -466,6 +648,24 @@ async function main() {
       completion: opts.completion,
       verdict: lastFrameResult.verdict,
       framesCaptured: opts.completion === "frame" ? opts.frames : 0,
+      gameplayWindow,
+      runtimeOptions: {
+        jspi: opts.jspi,
+        strictAot: bundleOptions.strictAot,
+        clockScale: bundleOptions.clockScale ?? null,
+        directRenderer: opts.directRenderer,
+        directSubmitDraws: bundleOptions.directSubmitDraws ?? 0,
+        accurateSpuDma: bundleOptions.accurateSpuDma ?? null,
+        spuMlaaMode: lastFrameResult.spuAotTable?.mlaaMode ?? null,
+        spuExecutionSlices: opts.spuExecutionSlices !== false,
+        ppuInlineWrites: bundleOptions.ppuInlineWrites === true,
+        ppuAotBundle: bundleOptions.ppuAotBundle,
+        prxAotIndex: bundleOptions.prxAotIndex,
+        spuAotBundle: bundleOptions.spuAotBundle,
+      },
+      presentationHash,
+      emuFlipId: lastFrameResult.emuFlipId,
+      padScheduleApplied: lastFrameResult.padScheduleApplied,
       steadyStateFps: steadyFrames > 0 ? Number((steadyFrames / steadyWallSec).toFixed(2)) : undefined,
       gameplay: heavyIntervals.length ? {
         stretchFrames: heavyIntervals.length,
@@ -476,8 +676,25 @@ async function main() {
       } : undefined,
       totalElapsedMs: Math.round(performance.now() - startedAt),
       ppuInstructionsTotal: lastFrameResult.ppuInstructions,
+      ppuUnregisteredHleCalls: lastFrameResult.ppuUnregisteredHleCalls,
       ppuInstructionsSteadyDelta: steadyStartInstructions !== null ? (lastFrameResult.ppuInstructions - steadyStartInstructions) : undefined,
       ppuAotDispatchesTotal: lastFrameResult.ppuAotDispatches,
+      ppuDirectHleCallsTotal: lastFrameResult.ppuDirectHleCalls,
+      ppuFirmwareHleCallsTotal: lastFrameResult.ppuFirmwareHleCalls,
+      spursTasksetHleCreations: lastFrameResult.spursTasksetHleCreations,
+      spursTasksetAttributeHleCreations: lastFrameResult.spursTasksetAttributeHleCreations,
+      spursJobChainHleCreations: lastFrameResult.spursJobChainHleCreations,
+      spursHleInitializations: lastFrameResult.spursHleInitializations,
+      spursHleFinalizations: lastFrameResult.spursHleFinalizations,
+      spuAotDispatchesTotal: lastFrameResult.spuAotTable?.dispatches,
+      spuAotOverlaysLinked: lastFrameResult.spuAotTable?.overlaysLinked,
+      spuWgslDispatches: lastFrameResult.spuAotTable?.wgslDispatches,
+      spuMlaaVerified: lastFrameResult.spuAotTable?.mlaaVerified,
+      spuMlaaMismatches: lastFrameResult.spuAotTable?.mlaaMismatches,
+      spuMlaaDispatches: lastFrameResult.spuAotTable?.mlaaDispatches,
+      spuWgslRegions: lastFrameResult.spuAotTable?.wgslRegions,
+      spuWgslInstructions: lastFrameResult.spuAotTable?.wgslInstructions,
+      droppedPackets: lastFrameResult.droppedPackets,
       ppuAotDispatchesSteadyDelta: steadyStartDispatches !== null ? (lastFrameResult.ppuAotDispatches - steadyStartDispatches) : undefined,
       ppuHleHooksTotal: lastFrameResult.ppuHleHooks ?? 0,
       spuInstructionsTotal: lastFrameResult.spuInstructions,
@@ -492,10 +709,16 @@ async function main() {
         dispatches: lastFrameResult.spuHotReport.dispatches,
         misses: lastFrameResult.spuHotReport.misses,
       } : undefined,
-      webgpu: lastRenderSummary ? {
+      webgpu: opts.directRenderer ? {
+        mode: "direct",
+        adapter: lastFrameResult.directGpu,
+        drawsTotal: lastFrameResult.directStats?.draws,
+        stats: lastFrameResult.directStats,
+      } : lastRenderSummary ? {
         width: lastRenderSummary.width,
         height: lastRenderSummary.height,
         draws: lastRenderSummary.draws,
+        drawsTotal: gameplaySamples.reduce((total, frame) => total + frame.draws, 0),
         vertices: lastRenderSummary.vertices,
         changedPixels: lastRenderSummary.changedPixels,
         frameHash: lastRenderSummary.frameHash,
@@ -504,17 +727,56 @@ async function main() {
       } : undefined,
     };
 
+    if (opts.spuProfileStartFlip !== undefined) {
+      const profile = waitNextResult("spu-dispatch-profile", opts.timeoutMs);
+      worker.postMessage({ type: "spu-dispatch-profile" });
+      report.spuDispatchProfile = (await profile).report;
+    }
+    const shutdownPromise = stopRuntime();
+    const shutdown = await shutdownPromise;
+    if (opts.frameTiming) {
+      report.rsxFrameTiming = {
+        ...frameTiming,
+        phasesMeanUs: Object.fromEntries(Object.entries(frameTiming.phasesUs).map(([phase, totalUs]) =>
+          [phase, totalUs / frameTiming.frames])),
+      };
+    }
+    writeSpuDmaCapture(shutdown?.spuDmaCapture);
+    report.shutdown = {
+      stoppedCleanly: shutdown?.stoppedCleanly === true,
+      stopMs: shutdown?.stopMs,
+    };
+    let strictAotError;
+    if (bundleOptions.strictAot) {
+      const failedChecks = [
+        ["interpreted PPU instructions", report.ppuInstructionsTotal],
+        ["interpreted SPU instructions", report.spuInstructionsTotal],
+        ["unregistered PPU HLE calls", report.ppuUnregisteredHleCalls],
+        ["dropped packets", report.droppedPackets ?? 0],
+      ].filter(([, count]) => count !== 0);
+      report.strictAotVerified = failedChecks.length === 0 && report.shutdown.stoppedCleanly;
+      if (!report.strictAotVerified) {
+        const errors = failedChecks.map(([label, count]) => `${label}=${count ?? "unavailable"}`);
+        if (!report.shutdown.stoppedCleanly) errors.push("shutdown did not complete cleanly");
+        strictAotError = `Strict AOT verification failed (${errors.join(", ")})`;
+        report.ok = false;
+      }
+    }
+    if (opts.directRenderer) {
+      report.webgpu.validationError = gpuError ?? null;
+      if (gpuError) report.ok = false;
+    }
+
     if (opts.jsonPath) {
       fs.mkdirSync(path.dirname(opts.jsonPath), { recursive: true });
       fs.writeFileSync(opts.jsonPath, JSON.stringify(report, null, 2));
     }
     console.log(JSON.stringify(report, null, 2));
 
-    // Clean shutdown
-    const shutdownPromise = waitNextResult("runtime-shutdown", 10_000).catch(() => null);
-    worker.postMessage({ type: "shutdown" });
-    await shutdownPromise;
+    if (gpuError) throw new Error(gpuError);
+    if (strictAotError) throw new Error(strictAotError);
   } finally {
+    if (!shutdownRequested && worker.threadId !== -1) await stopRuntime();
     await worker.terminate().catch(() => {});
     gpuHost?.releaseWebGPU(gpuHost.prepared);
     gpuHost?.prepared?.device?.destroy?.();
@@ -522,6 +784,23 @@ async function main() {
     if (opts.coldRecomp && recompCacheDir.startsWith(os.tmpdir())) {
       fs.rmSync(recompCacheDir, { recursive: true, force: true });
     }
+  }
+
+  function writeSpuDmaCapture(capture) {
+    if (!opts.captureSpuDmaPath || !capture) return;
+    const { lsa, ea, watchedPc, bytes, gprs } = capture;
+    fs.writeFileSync(opts.captureSpuDmaPath, bytes, { flag: "wx" });
+    if (gprs) fs.writeFileSync(`${opts.captureSpuDmaPath}.gpr`, gprs, { flag: "wx" });
+    const origin = opts.captureSpuFault ? `local store at DMA fault 0x${ea.toString(16)}` :
+      ea ? `DMA source 0x${ea.toString(16)}` : "live local store";
+    console.error(`[desktop-wasm] Captured ${bytes.length} SPU bytes from ${origin} at LS 0x${lsa.toString(16)} for PC 0x${watchedPc.toString(16)} in ${opts.captureSpuDmaPath}`);
+  }
+
+  function stopRuntime() {
+    shutdownRequested = true;
+    const result = waitNextResult("runtime-shutdown", 10_000).catch(() => null);
+    worker.postMessage({ type: "shutdown" });
+    return result;
   }
 }
 

@@ -1,4 +1,5 @@
 import { dylinkInfo } from "./wasm-dylink.mjs";
+import { broadcastAotLoad, openAotBundle } from "./rpcs3-aot-workers.mjs";
 // Loads a title's compiled PPU blocks into RPCS3's function tables so the PPU
 // pthreads call them directly (see web/host/rpcs3_web_pre.js for the per-worker
 // side). One layout is computed here: each part gets a contiguous range of table
@@ -19,7 +20,9 @@ const bindings = Object.freeze({
   __hle_call_fnid: "rpcs3_web_ppu_direct_hle_fnid",
   __get_tb: "rpcs3_web_ppu_direct_get_tb",
   __lwarx: "rpcs3_web_ppu_direct_lwarx",
+  __lwarx_at: "rpcs3_web_ppu_direct_lwarx_at",
   __ldarx: "rpcs3_web_ppu_direct_ldarx",
+  __ldarx_at: "rpcs3_web_ppu_direct_ldarx_at",
   __stwcx: "rpcs3_web_ppu_direct_stwcx",
   __stdcx: "rpcs3_web_ppu_direct_stdcx",
   fma: "rpcs3_web_libcall_fma",
@@ -32,24 +35,15 @@ const bindings = Object.freeze({
   memcmp: "rpcs3_web_libcall_memcmp",
 });
 
-async function mapConcurrent(items, limit, worker) {
-  const results = new Array(items.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
-      const index = next++;
-      results[index] = await worker(items[index], index);
-    }
-  }));
-  return results;
-}
-
-export async function loadPpuAotBundle({ module, mainInstance, mainMemory, manifestUrl, expectedPolicy, readyTimeoutMs = 60_000, log = () => {} }) {
+export async function loadPpuAotBundle({
+  module, mainInstance, mainMemory, manifestUrl, bundle, expectedPolicy,
+  readyTimeoutMs = 60_000, log = () => {},
+}) {
   if (!(mainMemory instanceof WebAssembly.Memory)) throw new TypeError("mainMemory must be RPCS3's WebAssembly.Memory");
-  const startedAt = performance.now();
-  const manifestResponse = await fetch(manifestUrl);
-  if (!manifestResponse.ok) throw new Error(`PPU AOT manifest fetch returned ${manifestResponse.status}`);
-  const manifest = await manifestResponse.json();
+  bundle ??= openAotBundle("PPU", manifestUrl);
+  if (bundle.kind !== "PPU" || bundle.manifestUrl !== manifestUrl) throw new Error("Mismatched PPU AOT bundle");
+  const { startedAt } = bundle;
+  const manifest = await bundle.manifest;
   if (expectedPolicy) {
     const mismatched = Object.entries(expectedPolicy)
       .filter(([key, value]) => manifest.codegen?.[key] !== value)
@@ -59,6 +53,17 @@ export async function loadPpuAotBundle({ module, mainInstance, mainMemory, manif
       return null;
     }
   }
+  if (manifest.hle !== undefined) {
+    if (manifest.hle?.version !== 1 || !Array.isArray(manifest.hle.required) ||
+        !manifest.hle.required.every(symbol => typeof symbol === "string") ||
+        typeof mainInstance.exports.rpcs3_web_ppu_hle_catalog !== "function") {
+      throw new Error("Unsupported PPU AOT HLE catalog");
+    }
+    const catalog = new Set(module.ccall("rpcs3_web_ppu_hle_catalog", "string", [], []).trimEnd().split("\n"));
+    const missing = manifest.hle.required.find(symbol => !catalog.has(`${symbol}\t1`));
+    if (missing !== undefined) throw new Error(`PPU AOT HLE binding unavailable: ${missing}`);
+    log(`PPU AOT bundle: validated ${manifest.hle.required.length} required HLE symbols`);
+  }
   const runtimeManifest = manifest.version === 1;
   const ps3recompManifest = manifest.version === 2
     && manifest.schema === "ppu-codegen-v2"
@@ -66,14 +71,7 @@ export async function loadPpuAotBundle({ module, mainInstance, mainMemory, manif
   if ((!runtimeManifest && !ps3recompManifest) || !Array.isArray(manifest.parts)) {
     throw new Error("unsupported PPU AOT manifest");
   }
-  // Relocatable (PRX) parts carry segment-relative block names; only absolute EBOOT parts are registered.
-  const descriptors = manifest.parts.filter((part) => !part.relocatable);
-  const compiled = await mapConcurrent(descriptors, 8, async (part) => {
-    const response = await fetch(new URL(part.url, manifestUrl));
-    if (!response.ok) throw new Error(`PPU AOT part ${part.url} fetch returned ${response.status}`);
-    return WebAssembly.compileStreaming(response);
-  });
-  const compileMs = performance.now() - startedAt;
+  const { descriptors, compiled, compileMs } = await bundle.compile();
   log(`PPU AOT bundle: compiled ${compiled.length} parts in ${Math.round(compileMs)} ms`);
 
   const table = mainInstance.exports.__indirect_function_table;
@@ -94,6 +92,12 @@ export async function loadPpuAotBundle({ module, mainInstance, mainMemory, manif
       if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_page_versions") {
         if (typeof module._rpcs3_web_versions_address !== "function") {
           throw new Error("PPU bundle requires the write-version array unsupported by this runtime");
+        }
+        continue;
+      }
+      if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_store_metadata") {
+        if (typeof module._rpcs3_web_vm_store_metadata_address !== "function") {
+          throw new Error("PPU bundle requires inline guest-store metadata unsupported by this runtime");
         }
         continue;
       }
@@ -192,7 +196,6 @@ export async function loadPpuAotBundle({ module, mainInstance, mainMemory, manif
     module.ccall("rpcs3_web_ppu_set_block_base", null, ["number"], [tableBase]);
     const registerMs = performance.now() - populateStartedAt;
     log(`PPU AOT bundle: registered ${blockCount} blocks from the manifest in ${Math.round(registerMs)} ms`);
-    const { broadcastAotLoad } = await import("./rpcs3-aot-workers.mjs");
     const ready = await broadcastAotLoad({ module, key: "rpcs3PpuAot", load, readyTimeoutMs });
     log(`PPU AOT bundle: ${ready.workersReady} workers acknowledged, ${ready.errors.length} errors`);
     if (ready.errors.length) throw new Error(`PPU AOT worker population failed: ${ready.errors[0]}`);
@@ -238,7 +241,6 @@ export async function loadPpuAotBundle({ module, mainInstance, mainMemory, manif
   const populateMs = performance.now() - populateStartedAt;
   log(`PPU AOT bundle: module worker populated and registered ${pairs.length / 2} blocks in ${Math.round(populateMs)} ms`);
 
-  const { broadcastAotLoad } = await import("./rpcs3-aot-workers.mjs");
   const ready = await broadcastAotLoad({ module, key: "rpcs3PpuAot", load, readyTimeoutMs });
   log(`PPU AOT bundle: ${ready.workersReady} workers acknowledged, ${ready.errors.length} errors`);
   if (ready.errors.length) throw new Error(`PPU AOT worker population failed: ${ready.errors[0]}`);

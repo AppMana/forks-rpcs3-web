@@ -38,23 +38,6 @@ namespace spu_web
 		std::array<std::uint16_t, Slots> rejected_candidates{};
 		std::uint32_t direct_epoch = 0;
 
-		static std::uint64_t hash_ls(const std::uint8_t* ls_ptr, std::uint32_t pc) noexcept
-		{
-			const std::uint32_t base = pc & 0x3fffc;
-			std::uint64_t h0 = 0x9e3779b97f4a7c15ull ^ base;
-			std::uint64_t h1 = 0xc2b2ae3d27d4eb4full;
-			constexpr std::uint32_t offsets[4] = {0, 16, 64, 160};
-			for (std::uint32_t offset : offsets)
-			{
-				std::uint64_t a = 0, b = 0;
-				__builtin_memcpy(&a, ls_ptr + ((base + offset) & 0x3fffc), sizeof(a));
-				__builtin_memcpy(&b, ls_ptr + ((base + offset + 8) & 0x3fffc), sizeof(b));
-				h0 = (h0 ^ a) * 0xbf58476d1ce4e5b9ull;
-				h1 = (h1 ^ b) * 0x94d049bb133111ebull;
-			}
-			const std::uint64_t h = h0 ^ (h1 >> 31) ^ (h1 << 33);
-			return h ? h : 1ull;
-		}
 
 		std::uint32_t lookup_ls(std::uint32_t word, const void* generation, std::uint64_t sig, std::uint32_t count) const noexcept
 		{
@@ -190,7 +173,7 @@ namespace spu_web
 				if (enabled && !cached.generation) ++observations.cold;
 				else if (enabled && !same_gen) ++observations.generation_misses;
 			}
-			const std::uint64_t sig = (enabled && ls_ptr && count > 1) ? hash_ls(ls_ptr, pc) : 0;
+			const std::uint64_t sig = (enabled && ls_ptr && count > 1) ? spu_chain_hash_ls(ls_ptr, pc) : 0;
 			const bool try_preferred_first = preferred < count && preferred != mid_rejected && (!sig || !entry_sigs[slot] || entry_sigs[slot] == sig);
 			if (try_preferred_first)
 			{

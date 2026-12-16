@@ -20,7 +20,16 @@ const scriptRoot = dirname(fileURLToPath(import.meta.url));
 const webRoot = resolve(scriptRoot, "..");
 const repoRoot = resolve(webRoot, "..");
 const fixtureRoot = join(webRoot, "fixtures/dispatch-conformance");
-const outputRoot = join(repoRoot, "bin/test");
+const gcmInvalidate = process.argv[2] === "--gcm-invalidate";
+const spursEventFlag = process.argv[2] === "--spurs-event-flag";
+const fiberScheduler = process.argv[2] === "--fiber-scheduler";
+const spuDmaFault = process.argv[2]?.startsWith("--spu-dma-fault=");
+const spuOnlyOutput = spuDmaFault ? process.argv[2].slice("--spu-dma-fault=".length)
+  : process.argv[2]?.startsWith("--spu-only=") ? process.argv[2].slice("--spu-only=".length) : undefined;
+if (process.argv.length > 2 && (process.argv.length !== 3 || (!spuOnlyOutput && !gcmInvalidate && !spursEventFlag && !fiberScheduler))) {
+  throw new Error("usage: build-dispatch-fixture.mjs [--gcm-invalidate | --spurs-event-flag | --fiber-scheduler | --spu-only=OUTPUT_DIRECTORY | --spu-dma-fault=OUTPUT_DIRECTORY]");
+}
+const outputRoot = spuOnlyOutput ? resolve(spuOnlyOutput) : join(repoRoot, "bin/test");
 const cacheBase = resolve(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"));
 const release = "nightly-2026-07-26";
 const archiveName = "ps3dev-linux-X64.tar.gz";
@@ -74,8 +83,31 @@ function sourceFiles(directory) {
 
 await provisionToolchain();
 const buildEnvironment = { ...process.env, PS3DEV: ps3dev, PSL1GHT: ps3dev };
+if (gcmInvalidate || spursEventFlag || fiberScheduler) {
+  const name = gcmInvalidate ? "gcm-invalidate-tile" : spursEventFlag ? "spurs-event-flag" : "fiber-scheduler";
+  const fixtures = join(webRoot, "public/fixtures");
+  const elf = join(fixtures, `${name}.elf`);
+  const bundle = join(webRoot, "public/local-aot", name, fiberScheduler ? "ppu-inline" : "ppu");
+  const compiler = resolve(process.env.RPCS3_PS3RECOMP ?? join(repoRoot, "build-rpcs3-native/bin/ps3recomp"));
+  mkdirSync(fixtures, { recursive: true });
+  execFileSync(join(ps3dev, "ppu/bin/powerpc64-ps3-elf-gcc"), [
+    "-O2", "-mcpu=cell", "-m64", "-nostartfiles", "-Wl,-e,fixture_entry",
+    "-I", join(ps3dev, "ppu/include"), "-L", join(ps3dev, "ppu/lib"),
+    join(webRoot, `tests/fixtures/${name}.c`), ...(gcmInvalidate ? ["-lgcm_sys"] : []), "-llv2", "-o", elf,
+  ], { env: buildEnvironment, stdio: "inherit" });
+  execFileSync(join(ps3dev, "bin/sprxlinker"), [elf], { stdio: "inherit" });
+  execFileSync(compiler, [
+    "build", elf, "-o", bundle, "--return-dispatch", ...(fiberScheduler ? ["--inline-writes"] : []),
+    "-j", process.env.RPCS3_FIXTURE_JOBS ?? "2",
+  ], {
+    stdio: "inherit",
+  });
+  process.exit(0);
+}
 execFileSync("make", ["-C", fixtureRoot, "clean"], { env: buildEnvironment, stdio: "inherit" });
-execFileSync("make", ["-C", fixtureRoot, `-j${process.env.RPCS3_FIXTURE_JOBS ?? "2"}`], {
+const buildFlags = spuOnlyOutput
+  ? [`RPCS3_FIXTURE_CPPFLAGS=-DRPCS3_FIXTURE_SPU_ONLY${spuDmaFault ? " -DRPCS3_FIXTURE_SPU_DMA_FAULT" : ""}`] : [];
+execFileSync("make", ["-C", fixtureRoot, `-j${process.env.RPCS3_FIXTURE_JOBS ?? "2"}`, ...buildFlags], {
   env: buildEnvironment,
   stdio: "inherit",
 });
@@ -107,5 +139,5 @@ const manifest = {
     self: { file: relative(repoRoot, selfOutput), bytes: statSync(selfOutput).size, sha256: sha256(selfOutput) },
   },
 };
-writeFileSync(join(fixtureRoot, "fixture-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+writeFileSync(join(spuOnlyOutput ? outputRoot : fixtureRoot, "fixture-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 process.stdout.write(`${JSON.stringify(manifest, null, 2)}\n`);

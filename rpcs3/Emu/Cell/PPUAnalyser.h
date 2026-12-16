@@ -110,6 +110,35 @@ struct ppu_segment
 	void* ptr{};
 };
 
+#ifdef RPCS3_WEB
+struct ppu_spurs_firmware_resources
+{
+	u32 policy_module = 0;
+	u32 policy_size = 0;
+	u32 workload_class = 0;
+	u32 shutdown_callback = 0;
+	u32 exception_callback = 0;
+	u32 exit_code_program = 0;
+	u32 exit_code_size = 0;
+	u32 job_policy_module = 0;
+	u32 job_policy_size = 0;
+	u32 job_workload_class = 0;
+	u32 job_exception_callback = 0;
+	u32 system_workload = 0;
+	u32 system_workload_size = 0;
+	u32 kernel1 = 0;
+	u32 kernel2 = 0;
+	u32 handler_entry = 0;
+	u32 event_helper_entry = 0;
+	u32 default_system_workload_pc = 0;
+	u32 default_system_workload_id = 0;
+	u32 stop_default_system_workload_pc = 0;
+	u32 toc = 0;
+};
+
+std::shared_ptr<const ppu_spurs_firmware_resources> ppu_web_find_spurs_firmware_resources(u32 export_opd = 0);
+#endif
+
 struct ppua_reg_mask_t
 {
 	u64 mask;
@@ -140,6 +169,9 @@ struct ppu_module : public Type
 	std::vector<ppu_reloc> relocs{}; // Relocations
 	std::vector<ppu_segment> segs{}; // Segments
 	std::vector<ppu_segment> secs{}; // Segment sections
+#ifdef RPCS3_WEB
+	mutable std::shared_ptr<const ppu_spurs_firmware_resources> spurs_firmware_resources;
+#endif
 	std::vector<ppu_function> funcs{}; // Function list
 	std::vector<ppu_function> functions{}; // Whole-function CFG snapshot (blocks retained) for AOT lifting
 	std::vector<u32> applied_patches; // Patch addresses

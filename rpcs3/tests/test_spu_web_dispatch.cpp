@@ -2,6 +2,18 @@
 #include "Emu/Cell/SPUWebDispatch.h"
 #include <vector>
 
+TEST(SpuWebDispatch, SignatureWrapsAtLocalStoreBoundary)
+{
+	std::vector<std::uint8_t> storage(0x40004);
+	storage[0] = 0x46;
+	storage[0x3fffc] = 0x35;
+	const auto before = spu_chain_hash_ls(storage.data(), 0x3fffc);
+	storage[0x40000] = 0x88;
+	EXPECT_EQ(spu_chain_hash_ls(storage.data(), 0x3fffc), before);
+	storage[0] = 0x12;
+	EXPECT_NE(spu_chain_hash_ls(storage.data(), 0x3fffc), before);
+}
+
 TEST(SpuWebDispatch, RevalidatesLocalStoreAndRecoversAfterMutation)
 {
 	spu_web::verified_dispatch_cache<2> cache;

@@ -1,3 +1,37 @@
+// Only immutable Wasm modules can be prepared concurrently. The runtime still
+// validates its policy and HLE catalog and places SPU, then PPU, in one table.
+export function openAotBundle(kind, manifestUrl, { eager = false } = {}) {
+  const startedAt = performance.now();
+  const manifest = fetch(manifestUrl).then(async response => {
+    if (!response.ok) throw new Error(`${kind} AOT manifest fetch returned ${response.status} for ${manifestUrl}`);
+    return response.json().catch(cause => {
+      throw new Error(`${kind} AOT manifest is not valid JSON at ${manifestUrl}`, { cause });
+    });
+  });
+  let preparation;
+  const compile = () => preparation ??= manifest.then(async data => {
+    if (!Array.isArray(data.parts)) throw new Error(`unsupported ${kind} AOT manifest`);
+    const ppu = kind === "PPU";
+    // PRX parts carry segment-relative block names and are linked separately.
+    const descriptors = ppu ? data.parts.filter(part => !part.relocatable) : data.parts;
+    const compiled = new Array(descriptors.length);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(ppu ? 8 : 4, descriptors.length) }, async () => {
+      while (next < descriptors.length) {
+        const index = next++;
+        const part = descriptors[index];
+        const response = await fetch(new URL(part.url, manifestUrl));
+        if (!response.ok) throw new Error(`${kind} AOT part ${part.url} fetch returned ${response.status}`);
+        compiled[index] = await WebAssembly.compileStreaming(response);
+      }
+    }));
+    return { descriptors, compiled, compileMs: performance.now() - startedAt };
+  });
+  // Core startup can fail before a loader awaits the original promise.
+  if (eager) compile().catch(() => {});
+  return { manifest, compile, startedAt, manifestUrl, kind };
+}
+
 // Delivers an AOT table layout to every Emscripten pthread worker, present and
 // future, and waits for the idle ones to acknowledge. WebAssembly tables are
 // per instance, so each worker instantiates the same modules at the same

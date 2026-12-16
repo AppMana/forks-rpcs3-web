@@ -30,6 +30,7 @@
 LLD_HAS_DRIVER(wasm)
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
@@ -169,6 +170,7 @@ namespace ps3recomp
 			uint32_t hle_calls = 0;
 			uint32_t jump_tables = 0;
 			uint32_t region_links = 0;
+			uint32_t inline_vm_stores = 0;
 		};
 
 		bool lower_llvm_module_to_object(
@@ -185,9 +187,11 @@ namespace ps3recomp
 
 			if (frontend == LiftFrontend::LlvmIr)
 			{
-				const auto sce_stubs = desc.materialize_sce_stubs();
+				const auto sce_stubs = desc.materialize_sce_stubs(true);
 				wasm_codegen::mark_nocapture_helpers(mod);
-				out_obj.hle_calls = wasm_codegen::lower_import_stub_calls(mod, sce_stubs, desc.is_relocatable_wasm);
+				if (const auto* hle_fn = mod.getFunction("__hle_call_fnid"))
+					out_obj.hle_calls = static_cast<uint32_t>(hle_fn->getNumUses());
+				out_obj.hle_calls += wasm_codegen::lower_import_stub_calls(mod, sce_stubs, desc.is_relocatable_wasm);
 				// Import lowering matches the translator's dispatch CFG. Run the
 				// shared O3 policy after the rewrite so canonicalization cannot
 				// erase the fallback shape before it is recognized.
@@ -204,14 +208,13 @@ namespace ps3recomp
 				{
 					out_obj.region_links = wasm_codegen::form_regions(mod).linked_calls;
 				}
-				wasm_codegen::restore_vm_helper_memory_effects(mod);
 				if (opts.inline_reads)
 				{
 					wasm_codegen::inline_vm_reads(mod);
 				}
 				if (opts.inline_writes)
 				{
-					wasm_codegen::inline_vm_writes(mod);
+					out_obj.inline_vm_stores = wasm_codegen::inline_vm_writes(mod);
 				}
 				if (opts.unary_swizzles)
 				{
@@ -225,14 +228,13 @@ namespace ps3recomp
 				{
 					out_obj.hle_calls = static_cast<uint32_t>(hle_fn->getNumUses());
 				}
-				wasm_codegen::restore_vm_helper_memory_effects(mod);
 				if (opts.inline_reads)
 				{
 					wasm_codegen::inline_vm_reads(mod);
 				}
 				if (opts.inline_writes)
 				{
-					wasm_codegen::inline_vm_writes(mod);
+					out_obj.inline_vm_stores = wasm_codegen::inline_vm_writes(mod);
 				}
 			}
 
@@ -494,6 +496,7 @@ namespace ps3recomp
 		if (!link_objects_to_shared_wasm(std::span<const ObjectShard>(&obj, 1), out_part.wasm_bytes, err)) return false;
 		out_part.block_count = obj.block_count;
 		out_part.hle_stub_calls_lowered = obj.hle_calls;
+		out_part.inline_vm_stores = obj.inline_vm_stores;
 		out_part.jump_tables_lowered = obj.jump_tables;
 		out_part.region_linked_calls = obj.region_links;
 		return true;
@@ -514,6 +517,7 @@ namespace ps3recomp
 		if (!link_objects_to_shared_wasm(std::span<const ObjectShard>(&obj, 1), out_part.wasm_bytes, err)) return false;
 		out_part.block_count = obj.block_count;
 		out_part.hle_stub_calls_lowered = obj.hle_calls;
+		out_part.inline_vm_stores = obj.inline_vm_stores;
 		out_part.jump_tables_lowered = obj.jump_tables;
 		out_part.region_linked_calls = obj.region_links;
 		return true;
@@ -611,6 +615,7 @@ namespace ps3recomp
 			{
 				part.block_count += o.block_count;
 				part.hle_stub_calls_lowered += o.hle_calls;
+				part.inline_vm_stores += o.inline_vm_stores;
 				part.jump_tables_lowered += o.jump_tables;
 				part.region_linked_calls += o.region_links;
 			}
@@ -625,17 +630,31 @@ namespace ps3recomp
 		      "  \"target\": \"" << ppu_codegen_policy::target_name(codegen_policy.target) << "\",\n"
 		      "  \"optimization\": \"" << codegen_policy.cache_tag() << "\",\n"
 		      "  \"module\": \"" << desc.name << "\",\n"
-		      "  \"sha1\": \"" << desc.sha1_hex << "\",\n"
-		      "  \"parts\": [\n";
+		      "  \"sha1\": \"" << desc.sha1_hex << "\",\n";
+		if (lifted.return_dispatch.has_value())
+		{
+			mf << std::boolalpha
+			   << "  \"codegen\": { \"semanticsVersion\": " << ppu_codegen_policy::semantics_version
+			   << ", \"returnDispatch\": " << *lifted.return_dispatch
+			   << ", \"inlineReads\": " << opts.inline_reads
+			   << ", \"inlineWrites\": " << opts.inline_writes
+			   << (opts.inline_writes && std::all_of(lifted.ppu_shards.begin(), lifted.ppu_shards.end(),
+					[](const auto& shard) { return shard.frontend == LiftFrontend::LlvmIr; }) ? ", \"inlineStoreAbi\": 1" : "")
+			   << ", \"wasmRegions\": " << opts.form_regions << " },\n";
+		}
+		mf << "  \"parts\": [\n";
 		for (size_t i = 0; i < out.parts.size(); ++i)
 		{
 			const auto& p = out.parts[i];
 			out.total_blocks += p.block_count;
 			out.total_hle_calls += p.hle_stub_calls_lowered;
+			out.total_inline_vm_stores += p.inline_vm_stores;
 			out.total_jump_tables += p.jump_tables_lowered;
 			out.total_region_links += p.region_linked_calls;
 			if (i > 0) mf << ",\n";
-			mf << "    { \"url\": \"" << p.filename << "\", \"relocatable\": false, \"localTableOnly\": false, \"blockCount\": " << p.block_count << " }";
+			mf << "    { \"url\": \"" << p.filename << "\", \"relocatable\": "
+			   << (desc.is_relocatable_wasm ? "true" : "false")
+			   << ", \"localTableOnly\": false, \"blockCount\": " << p.block_count << " }";
 		}
 		mf << "\n  ]\n}\n";
 		out.manifest_json = mf.str();

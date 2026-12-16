@@ -5,15 +5,21 @@ import { chromium } from "@playwright/test";
 import { mkdir, readFile, writeFile, open, unlink } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { homedir } from "node:os";
 import path from "node:path";
-import { createWorkerProfiler, writeCpuProfiles } from "./worker-profiler.mjs";
+import { setTimeout as delay } from "node:timers/promises";
+import { calibrateCpuProfileClock, createWorkerProfiler, writeCpuProfiles } from "./worker-profiler.mjs";
 
 const target = process.argv[2];
 if (!target) throw new Error("usage: run-performance.mjs <target> <output-directory>");
 const output = path.resolve(process.argv[3] || "performance-evidence");
 await mkdir(output, { recursive: true });
 const origin = process.env.RPCS3_WEB_URL || "https://rpcs3.appmana.com";
+const strictAot = process.env.RPCS3_STRICT_AOT === "1";
+const ppuAotBundle = process.env.RPCS3_PPU_AOT_BUNDLE ?? process.env.RPCS3_PPU_AOT;
+const spuAotBundle = process.env.RPCS3_SPU_AOT_BUNDLE ?? process.env.RPCS3_SPU_AOT;
+const bindGroupCache = process.env.RPCS3_DIRECT_BIND_CACHE ?? process.env.RPCS3_BIND_GROUP_CACHE;
 const profilePath = process.env.RPCS3_CHROME_PROFILE || path.join(homedir(), ".cache/rpcs3-web-chrome-profile");
 const lockPath = `${profilePath}.benchmark-lock`;
 let lock;
@@ -36,11 +42,19 @@ try {
 await lock.writeFile(`${process.pid}\n`);
 const runId = randomUUID();
 const streaming = process.env.RPCS3_TRACE === "1";
-let traceSession, traceFinished;
+const traceCpuSampling = process.env.RPCS3_TRACE_CPU !== "0";
+let traceSession, traceFinished, traceEnded = false;
+const patch = spawn("git", ["diff", "HEAD"], { stdio: ["ignore", "pipe", "inherit"] });
+const patchDone = once(patch, "close");
+const patchHash = createHash("sha256");
+for await (const chunk of patch.stdout) patchHash.update(chunk);
+const [patchStatus] = await patchDone;
+if (patchStatus !== 0) throw new Error(`git diff exited with status ${patchStatus}`);
+
 const report = {
   schemaVersion: 2, runId, target, origin,
   revision: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
-  patchHash: createHash("sha256").update(execFileSync("git", ["diff", "HEAD"])).digest("hex"),
+  patchHash: patchHash.digest("hex"),
   spuDispatchCache: process.env.RPCS3_SPU_DISPATCH_CACHE !== "0",
   spuExecutionSlices: process.env.RPCS3_SPU_EXECUTION_SLICES !== "0",
   ppuBatchedDiagnostics: process.env.RPCS3_PPU_BATCHED_DIAGNOSTICS !== "0",
@@ -70,6 +84,7 @@ const stopPerf = async () => {
 };
 const profileFrom = Number(process.env.RPCS3_PROFILE_FROM_FRAME || 0);
 const profileTo = Number(process.env.RPCS3_PROFILE_TO_FRAME || Infinity);
+const samplingIntervalUs = Number(process.env.RPCS3_CPU_INTERVAL_US || 5000);
 let profileStarted = false;
 const save = () => writeFile(path.join(output, "report.json"), JSON.stringify(report, null, 2));
 try {
@@ -140,20 +155,17 @@ try {
   await session.send("Network.enable");
   await session.send("Network.setCacheDisabled", { cacheDisabled: true });
   report.systemInfo = await browserSession.send("SystemInfo.getInfo");
-  if (streaming) {
-    traceSession = browserSession;
+  const startTrace = async (frame) => {
+    traceSession = await context.newCDPSession(page);
     const available = new Set((await traceSession.send("Tracing.getCategories")).categories);
-    const categories = ["toplevel", "cc", "viz", "gpu", "v8", "v8.execute", "v8.wasm", "blink.user_timing", "disabled-by-default-v8.cpu_profiler"].filter((name) => available.has(name));
+    const categories = ["toplevel", "cc", "viz", "gpu", "v8", "v8.execute", "v8.wasm", "blink.user_timing"];
+    if (traceCpuSampling) categories.push("disabled-by-default-v8.cpu_profiler");
     traceFinished = new Promise((resolve) => traceSession.once("Tracing.tracingComplete", resolve));
-    await traceSession.send("Tracing.start", { transferMode: "ReturnAsStream", categories: categories.join(",") });
-  }
-  await session.send("Performance.enable");
-  const timestamp = async () => (await session.send("Performance.getMetrics")).metrics.find((metric) => metric.name === "Timestamp").value * 1e6;
-  const before = await timestamp();
-  const epochUs = await page.evaluate(() => (performance.timeOrigin + performance.now()) * 1000);
-  const after = await timestamp();
-  report.clock = { offsetUs: (before + after) / 2 - epochUs, uncertaintyUs: (after - before) / 2 };
-  const samplingIntervalUs = Number(process.env.RPCS3_CPU_INTERVAL_US || 5000);
+    await traceSession.send("Tracing.start", { transferMode: "ReturnAsStream", categories: categories.filter((name) => available.has(name)).join(",") });
+    report.traceWindow = { startedAtFrame: frame, cpuSampling: traceCpuSampling };
+  };
+  if (streaming && profileFrom === 0) await startTrace(0);
+  report.clock = await calibrateCpuProfileClock(session, page);
   const corePath = `core/${report.core === "release" ? "" : report.core + "/"}rpcs3-web.wasm`;
   report.artifacts = {};
   for (const resource of [corePath, corePath.replace(/\.wasm$/, ".mjs"), "play-runtime.mjs", "runtime-smoke-worker.mjs", "rpcs3-runtime-session.mjs", "local-aot/index.json"]) {
@@ -165,14 +177,14 @@ try {
   const compilerUrl = new URL(process.env.RPCS3_LLVM_COMPILER || "core/rpcs3-spu-llvm.mjs", `${origin}/`);
   const compilerWasmUrl = new URL(compilerUrl);
   compilerWasmUrl.pathname = compilerWasmUrl.pathname.replace(/\.mjs$/, ".wasm");
-  for (const url of [compilerUrl, compilerWasmUrl]) {
+  for (const url of strictAot ? [] : [compilerUrl, compilerWasmUrl]) {
     const response = await context.request.get(url.href, { timeout: fetchTimeoutMs });
     if (!response.ok()) throw new Error(`compiler artifact ${url}: ${response.status()}`);
     report.artifacts[url.href] = createHash("sha256").update(await response.body()).digest("hex");
   }
   // Isolated experiments can rebuild a bundle at the same URL. Capture the
   // bytes actually served before boot, not just its name or claimed checksum.
-  for (const bundle of [process.env.RPCS3_PPU_AOT, process.env.RPCS3_SPU_AOT].filter(Boolean)) {
+  for (const bundle of [ppuAotBundle, spuAotBundle].filter(Boolean)) {
     const manifestUrl = new URL(bundle, `${origin}/`);
     manifestUrl.hash = "";
     const response = await context.request.get(manifestUrl.href, { timeout: fetchTimeoutMs });
@@ -191,9 +203,21 @@ try {
     }
   }
   const query = new URLSearchParams({ ...(target.startsWith("fixtures/") ? { fixture: target } : { boot: target }), core: report.core, benchmark: runId, spuDispatchCache: report.spuDispatchCache ? "1" : "0", spuExecutionSlices: report.spuExecutionSlices ? "1" : "0" });
-  for (const [key, value] of Object.entries({ diagnostics: process.env.RPCS3_DIAGNOSTICS, bindGroupCache: process.env.RPCS3_BIND_GROUP_CACHE, presentationYield: process.env.RPCS3_PRESENTATION_YIELD, ppuAot: process.env.RPCS3_PPU_AOT, ppuBackend: process.env.RPCS3_PPU_BACKEND, ppuFailClosed: process.env.RPCS3_PPU_FAIL_CLOSED, ppuInlineReads: process.env.RPCS3_PPU_INLINE_READS, ppuReturnDispatch: process.env.RPCS3_PPU_RETURN_DISPATCH, llvmCompiler: process.env.RPCS3_LLVM_COMPILER, ppuBatchedDiagnostics: process.env.RPCS3_PPU_BATCHED_DIAGNOSTICS, spuAot: process.env.RPCS3_SPU_AOT,
+  for (const [key, value] of Object.entries({ diagnostics: process.env.RPCS3_DIAGNOSTICS, bindGroupCache, presentationYield: process.env.RPCS3_PRESENTATION_YIELD, ppuAot: ppuAotBundle, ppuBackend: process.env.RPCS3_PPU_BACKEND, ppuFailClosed: process.env.RPCS3_PPU_FAIL_CLOSED, ppuInlineReads: process.env.RPCS3_PPU_INLINE_READS, ppuReturnDispatch: process.env.RPCS3_PPU_RETURN_DISPATCH, llvmCompiler: process.env.RPCS3_LLVM_COMPILER, ppuBatchedDiagnostics: process.env.RPCS3_PPU_BATCHED_DIAGNOSTICS, spuAot: spuAotBundle,
     spuDecoder: process.env.RPCS3_SPU_DECODER, spuLlvmWorkers: process.env.RPCS3_SPU_LLVM_WORKERS, clockScale: process.env.RPCS3_CLOCK_SCALE, introSkip: process.env.RPCS3_INTRO_SKIP, introSkipScale: process.env.RPCS3_INTRO_SKIP_SCALE, introDrawsThreshold: process.env.RPCS3_INTRO_DRAWS_THRESHOLD, introDrawsRun: process.env.RPCS3_INTRO_DRAWS_RUN, autoStartSec: process.env.RPCS3_AUTO_START_SEC, autoStartUntilFrame: process.env.RPCS3_AUTO_START_UNTIL_FRAME, autoStartIntervalFrames: process.env.RPCS3_AUTO_START_INTERVAL_FRAMES, spuBlockSize: process.env.RPCS3_SPU_BLOCK_SIZE, spuFallbackHistogram: process.env.RPCS3_SPU_FALLBACK_HIST, spuHotThreshold: process.env.RPCS3_SPU_HOT_THRESHOLD, ppuJit: process.env.RPCS3_PPU_JIT, ppuJitThreshold: process.env.RPCS3_PPU_JIT_THRESHOLD, autoRecomp: process.env.RPCS3_AUTO_RECOMP, localAot: process.env.RPCS3_LOCAL_AOT, debugAddresses: process.env.RPCS3_DEBUG_ADDRESSES, tracePc: process.env.RPCS3_TRACE_PC, traceDelayPc: process.env.RPCS3_TRACE_DELAY_PC, traceDelayMs: process.env.RPCS3_TRACE_DELAY_MS, watchAddress: process.env.RPCS3_WATCH_ADDRESS, captureEvery: process.env.RPCS3_CAPTURE_EVERY, saveState: process.env.RPCS3_SAVE_STATE, saveStatePath: process.env.RPCS3_SAVE_STATE_PATH })) {
     if (value) query.set(key, value);
+  }
+  if (process.env.RPCS3_STRICT_AOT !== undefined) query.set("strictAot", process.env.RPCS3_STRICT_AOT);
+  if (process.env.RPCS3_FRAME_TIMING !== undefined) query.set("frameTiming", process.env.RPCS3_FRAME_TIMING);
+  if (process.env.RPCS3_PRX_AOT_INDEX) query.set("prxAotIndex", process.env.RPCS3_PRX_AOT_INDEX);
+  for (const [key, value] of Object.entries({
+    ppuInlineWrites: process.env.RPCS3_PPU_INLINE_WRITES,
+    accurateSpuDma: process.env.RPCS3_ACCURATE_SPU_DMA,
+    spuAotRegions: process.env.RPCS3_SPU_AOT_REGIONS,
+    spuWgsl: process.env.RPCS3_SPU_WGSL,
+    spuWgslMinPrefix: process.env.RPCS3_SPU_WGSL_MIN_PREFIX,
+  })) {
+    if (value !== undefined) query.set(key, value);
   }
   const cliTraceIdx = process.argv.indexOf("--input-trace");
   const inputTracePath = process.env.RPCS3_INPUT_TRACE || (cliTraceIdx !== -1 ? process.argv[cliTraceIdx + 1] : "");
@@ -238,6 +262,14 @@ try {
       threads: await sampleThreads(processes.processInfo.map((process) => process.id), threadTicks) });
     if (state) {
       report.status = state;
+      if (streaming && !traceSession && state.frames >= profileFrom && state.frames < profileTo) {
+        await startTrace(state.frames);
+      }
+      if (report.traceWindow && !traceEnded && state.frames >= profileTo) {
+        await traceSession.send("Tracing.end");
+        traceEnded = true;
+        report.traceWindow.stoppedAtFrame = state.frames;
+      }
       if (process.env.RPCS3_PERF === "1" && !perfStarted && state.frames >= profileFrom) {
         perfStarted = true;
         const pids = processes.processInfo.map((process) => process.id);
@@ -266,7 +298,7 @@ try {
       }
       if (profiler && state.frames >= profileTo) {
         const stoppedAt = Date.now();
-        await writeCpuProfiles(await profiler.stop(), path.join(output, "run.cpuprofile"), samplingIntervalUs);
+        await writeCpuProfiles(await profiler.stop(), path.join(output, "run.cpuprofile"), samplingIntervalUs, report.clock);
         profiler = undefined;
         report.profileWindow = { ...report.profileWindow, stoppedAtFrame: state.frames, stoppedAt };
       }
@@ -286,14 +318,17 @@ try {
         const latest = await page.evaluate(() => window.__rpcs3Playable?.benchmarkLatest ? window.__rpcs3Playable.benchmarkLatest() : { lastFrame: window.__rpcs3Playable?.benchmark()?.frames?.at(-1) });
         const lastFrame = latest?.lastFrame;
         if (lastFrame) {
-          if (lastFrame.bindGroupCache !== (process.env.RPCS3_BIND_GROUP_CACHE !== "0")) throw new Error("Bind group cache policy mismatch");
-          if (process.env.RPCS3_BIND_GROUP_CACHE !== "0" && state.frames >= 4500 && lastFrame.directStats?.draws > 0 && !(lastFrame.directStats?.bindGroupHits > 0)) throw new Error("Requested bind cache recorded no reuse in gameplay");
+          if (lastFrame.bindGroupCache !== (bindGroupCache !== "0")) throw new Error("Bind group cache policy mismatch");
+          if (bindGroupCache !== "0" && state.frames >= 4500 && lastFrame.directStats?.draws > 0 && !(lastFrame.directStats?.bindGroupHits > 0)) throw new Error("Requested bind cache recorded no reuse in gameplay");
           const actualYield = lastFrame.presentationYield;
           if (actualYield !== (process.env.RPCS3_PRESENTATION_YIELD ?? "message")) throw new Error(`Presentation yield mismatch: ${actualYield}`);
           const compilation = lastFrame.compilation;
           if (compilation) {
-            if (compilation.ppuInlineReads !== (process.env.RPCS3_PPU_INLINE_READS === "1")) throw new Error("runtime PPU inline-read policy does not match requested setting");
-            if (compilation.compilerUrl !== compilerUrl.href) throw new Error("runtime compiler URL does not match recorded artifact");
+            if (compilation.ppuInlineReads !== (strictAot || process.env.RPCS3_PPU_INLINE_READS === "1")) throw new Error("runtime PPU inline-read policy does not match requested setting");
+            if (process.env.RPCS3_PPU_INLINE_WRITES !== undefined && compilation.ppuInlineWrites !== (process.env.RPCS3_PPU_INLINE_WRITES === "1")) {
+              throw new Error("runtime PPU inline-store policy does not match requested setting");
+            }
+            if (!strictAot && compilation.compilerUrl !== compilerUrl.href) throw new Error("runtime compiler URL does not match recorded artifact");
           }
         }
       }
@@ -306,7 +341,7 @@ try {
   report.completed = durationMs ? report.status?.frames > 0 : report.status?.frames >= frameBudget;
   if (profiler) {
     const stoppedAt = Date.now();
-    await writeCpuProfiles(await profiler.stop(), path.join(output, "run.cpuprofile"), samplingIntervalUs);
+    await writeCpuProfiles(await profiler.stop(), path.join(output, "run.cpuprofile"), samplingIntervalUs, report.clock);
     profiler = undefined;
     if (report.profileWindow) {
       report.profileWindow = { ...report.profileWindow, stoppedAtFrame: report.status?.frames, stoppedAt };
@@ -346,6 +381,10 @@ try {
   }
   report.shutdown = await page.evaluate(() => window.__rpcs3Playable?.stop());
   if (!report.completed) throw new Error("guest frame budget was not reached");
+  if (strictAot &&
+      (report.status?.ppuInstructions !== 0 || report.status?.spuInstructions !== 0 || !report.shutdown?.stoppedCleanly)) {
+    throw new Error("strict AOT benchmark requires zero interpreted instructions and a clean shutdown");
+  }
 } catch (error) {
   report.failures.push({ type: "runner", message: error.stack });
   try {
@@ -358,13 +397,23 @@ try {
 } finally {
   await stopPerf();
   if (profiler) {
-    try { await writeCpuProfiles(await profiler.stop(), path.join(output, "run.cpuprofile"), Number(process.env.RPCS3_CPU_INTERVAL_US || 5000)); }
+    try { await writeCpuProfiles(await profiler.stop(), path.join(output, "run.cpuprofile"), samplingIntervalUs, report.clock); }
     catch (error) { report.failures.push({ type: "profiler", message: error.message }); }
   }
-  if (traceSession && traceFinished) {
+  if (report.traceWindow) {
     try {
-      await traceSession.send("Tracing.end");
-      const { stream } = await traceFinished;
+      if (!traceEnded) {
+        await traceSession.send("Tracing.end");
+        report.traceWindow.stoppedAtFrame = report.status?.frames;
+      }
+      const abort = new AbortController();
+      const { stream } = await Promise.race([
+        traceFinished,
+        delay(30_000, undefined, { signal: abort.signal }).then(() => {
+          throw new Error("Chrome did not deliver the trace stream within 30 seconds");
+        }),
+      ]).finally(() => abort.abort());
+      if (!stream) throw new Error("Chrome completed tracing without a stream");
       const file = await open(path.join(output, "trace.json"), "w");
       try {
         for (;;) {
@@ -373,7 +422,10 @@ try {
           if (chunk.eof) break;
         }
       } finally { await file.close(); await traceSession.send("IO.close", { handle: stream }); }
-    } catch (error) { report.failures.push({ type: "trace", message: error.message }); }
+    } catch (error) {
+      report.failures.push({ type: "trace", message: error.message });
+      process.exitCode = 1;
+    }
   }
   await save();
   await context?.close();

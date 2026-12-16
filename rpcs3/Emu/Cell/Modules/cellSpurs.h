@@ -8,8 +8,11 @@
 #include "Emu/Cell/lv2/sys_lwcond.h"
 #include "Emu/Cell/lv2/sys_spu.h"
 
+#include <bit>
+
 struct CellSpurs;
 struct CellSpursTaskset;
+struct CellSpursTaskExitCode;
 
 // Core return codes.
 enum CellSpursCoreError : u32
@@ -545,8 +548,8 @@ struct alignas(8) CellSpursJobChainAttribute
 	u8 padding1[3];                   // 0x29
 	be_t<u32> maxSizeJobDescriptor;   // 0x2C
 	be_t<u32> initSpuCount;           // 0x30
-	be_t<u32> haltOnError;            // 0x34
-	vm::bcptr<char> name;             // 0x38
+	vm::bcptr<char> name;             // 0x34
+	be_t<u32> haltOnError;            // 0x38
 	b8 jobMemoryCheck;                // 0x3C
 };
 
@@ -606,7 +609,9 @@ struct alignas(128) CellSpurs
 {
 	struct _sub_str1
 	{
-		u8 unk0[0x20]; // 0x00 - SPU exception handler 0x08 - SPU exception handler args
+		atomic_be_t<u64> exceptionHandler; // 0x00
+		atomic_be_t<u64> exceptionHandlerArgs; // 0x08
+		u8 unk0[0x10];
 		be_t<u64> sem; // 0x20
 		atomic_be_t<u32> x28; // 0x28
 		be_t<u32> x2C; // 0x2C
@@ -917,6 +922,34 @@ struct alignas(128) CellSpursEventFlag
 
 CHECK_SIZE_ALIGN(CellSpursEventFlag, 128, 128);
 
+struct alignas(128) CellSpursQueue
+{
+	be_t<s32> control[2];                 // 0x00
+	be_t<u32> entry_size;                 // 0x08
+	be_t<u32> depth;                      // 0x0C
+	vm::bcptr<void, u64> buffer;          // 0x10
+	be_t<u32> spu_port;                   // 0x18
+	be_t<u32> direction;                  // 0x1C
+	u8 wait_states[4][16];                // 0x20
+	vm::bptr<CellSpursTaskset, u64> taskset; // 0x60
+	vm::bptr<CellSpurs, u64> spurs;        // 0x68
+	u8 reserved[16];                      // 0x70
+
+	bool try_clear()
+	{
+		if (control[0] < 0 || control[1] < 0 || wait_states[0][0] || wait_states[1][0])
+			return false;
+
+		control[0] = 0;
+		control[1] = 0;
+		return true;
+	}
+};
+
+CHECK_SIZE_ALIGN(CellSpursQueue, 128, 128);
+static_assert(offsetof(CellSpursQueue, wait_states) == 0x20);
+static_assert(offsetof(CellSpursQueue, reserved) == 0x70);
+
 struct alignas(128) CellSpursEventFlag_x00
 {
 	struct alignas(8) ControlSyncVar
@@ -942,6 +975,85 @@ struct alignas(128) CellSpursEventFlag_x00
 	be_t<u64> addr;                      // 0x70
 	be_t<u32> eventPortId;               // 0x78
 	be_t<u32> eventQueueId;              // 0x7C
+
+	struct PpuWait
+	{
+		u32 error = CELL_OK;
+		u16 received = 0;
+		u8 slot = CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS;
+	};
+
+	PpuWait prepare_ppu_wait(u16 requested, u32 mode, bool block)
+	{
+		if (block && spuPort == CELL_SPURS_EVENT_FLAG_INVALID_SPU_PORT)
+			return {CELL_SPURS_TASK_ERROR_STAT};
+		if (ctrl.ppuWaitMask || ctrl.ppuPendingRecv)
+			return {CELL_SPURS_TASK_ERROR_BUSY};
+
+		if (direction == CELL_SPURS_EVENT_FLAG_ANY2ANY)
+		{
+			u16 available_slots = spuTaskUsedWaitSlots & ~ctrl.spuTaskPendingRecv;
+			if (mode == CELL_SPURS_EVENT_FLAG_OR)
+				available_slots &= spuTaskWaitMode;
+
+			while (available_slots)
+			{
+				const u32 slot = std::countl_zero(available_slots);
+				available_slots &= ~(0x8000u >> slot);
+				const u16 other_mask = spuTaskWaitMask[slot];
+				if ((other_mask & requested) && other_mask != requested)
+					return {CELL_SPURS_TASK_ERROR_AGAIN};
+			}
+		}
+
+		const u16 received = ctrl.events & requested;
+		if (received == requested || (mode == CELL_SPURS_EVENT_FLAG_OR && received))
+		{
+			if (clearMode == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO)
+				ctrl.events &= ~received;
+			return {CELL_OK, received};
+		}
+
+		if (!block)
+			return {CELL_SPURS_TASK_ERROR_BUSY};
+
+		u8 slot = 0;
+		if (direction == CELL_SPURS_EVENT_FLAG_ANY2ANY)
+		{
+			const int occupied = std::countr_one(static_cast<u16>(spuTaskUsedWaitSlots));
+			if (occupied == CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS)
+				return {CELL_SPURS_TASK_ERROR_BUSY};
+			slot = CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS - 1 - occupied;
+		}
+
+		ctrl.ppuWaitSlotAndMode = (slot << 4) | mode;
+		ctrl.ppuWaitMask = requested;
+		return {CELL_OK, 0, slot};
+	}
+
+	// Slot zero is represented by the most significant bit of each wait-slot mask.
+	u16 collect_spu_waiters(u16 events, u16& clear_bits, u16 (&received_events)[CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS]) const
+	{
+		u16 matched = 0;
+		u16 available_slots = spuTaskUsedWaitSlots & ~ctrl.spuTaskPendingRecv;
+		while (available_slots)
+		{
+			const u32 slot = std::countl_zero(available_slots);
+			const u16 slot_bit = 0x8000u >> slot;
+			available_slots &= ~slot_bit;
+
+			const u16 mask = spuTaskWaitMask[slot];
+			const u16 received = events & mask;
+			const bool wait_for_all = (spuTaskWaitMode & slot_bit) != 0;
+			if (received == mask || (!wait_for_all && received))
+			{
+				clear_bits |= received;
+				matched |= slot_bit;
+				received_events[slot] = received;
+			}
+		}
+		return matched;
+	}
 };
 
 using CellSpursLFQueue = CellSyncLFQueue;
@@ -958,12 +1070,33 @@ union CellSpursTaskLsPattern
 	be_t<u64> _u64[2];
 };
 
-struct alignas(16) CellSpursTaskAttribute
+struct CellSpursTaskContextInfo
 {
-	u8 reserved[256];
+	vm::bcptr<void> context;
+	be_t<u32> size;
+	vm::bcptr<CellSpursTaskLsPattern> ls_pattern;
 };
 
-CHECK_SIZE_ALIGN(CellSpursTaskAttribute, 256, 16);
+CHECK_SIZE(CellSpursTaskContextInfo, 12);
+
+struct alignas(8) CellSpursTaskAttribute
+{
+	be_t<u32> revision;
+	be_t<u32> sdk_version;
+	vm::bcptr<void, u64> elf;
+	vm::bcptr<void, u64> context;
+	be_t<u32> context_size;
+	u8 padding[4];
+	CellSpursTaskLsPattern ls_pattern;
+	CellSpursTaskArgument argument;
+	vm::bptr<CellSpursTaskExitCode, u64> exit_code;
+	u8 reserved[184];
+};
+
+CHECK_SIZE_ALIGN(CellSpursTaskAttribute, 256, 8);
+static_assert(offsetof(CellSpursTaskAttribute, ls_pattern) == 0x20);
+static_assert(offsetof(CellSpursTaskAttribute, argument) == 0x30);
+static_assert(offsetof(CellSpursTaskAttribute, exit_code) == 0x40);
 
 struct alignas(16) CellSpursTaskAttribute2
 {
@@ -983,10 +1116,18 @@ using CellSpursTasksetExceptionEventHandler = void(vm::ptr<CellSpurs> spurs, vm:
 
 struct alignas(128) CellSpursTaskExitCode
 {
-	u8 skip[128];
+	u8 reserved0[0x20];
+	be_t<u32> initialized;
+	u8 reserved1[0x39 - 0x24];
+	u8 task_id;
+	u8 reserved2[0x50 - 0x3a];
+	vm::bptr<CellSpursTaskset, u64> taskset;
+	u8 reserved3[0x80 - 0x58];
 };
 
 CHECK_SIZE_ALIGN(CellSpursTaskExitCode, 128, 128);
+static_assert(offsetof(CellSpursTaskExitCode, task_id) == 0x39);
+static_assert(offsetof(CellSpursTaskExitCode, taskset) == 0x50);
 
 struct CellSpursTaskInfo
 {
@@ -1001,6 +1142,21 @@ struct CellSpursTaskInfo
 	vm::bcptr<CellSpursTaskExitCode> eaTaskExitCode;
 	u8 guid[8];
 	u8 reserved[12];
+
+	bool set_guid_from_code(const be_t<u32> (&code)[4])
+	{
+		for (u32 i = 0; i < 4; ++i)
+		{
+			if ((code[i] & 0xfe0001ffu) != (0x42000002u | (i << 7)))
+				return false;
+		}
+		for (u32 i = 0; i < 4; ++i)
+		{
+			guid[2 * i] = static_cast<u8>(static_cast<u32>(code[i]) >> 17);
+			guid[2 * i + 1] = static_cast<u8>(static_cast<u32>(code[i]) >> 9);
+		}
+		return true;
+	}
 };
 
 CHECK_SIZE(CellSpursTaskInfo, 72);
@@ -1034,6 +1190,12 @@ struct alignas(8) CellSpursTasksetAttribute
 };
 
 CHECK_SIZE_ALIGN(CellSpursTasksetAttribute, 512, 8);
+
+enum CellSpursTasksetFlags : u8
+{
+	CELL_SPURS_TASKSET_CLEAR_LS = 1,
+	CELL_SPURS_TASKSET_JOINING = 2,
+};
 
 struct alignas(128) CellSpursTaskset
 {
@@ -1076,9 +1238,10 @@ struct alignas(128) CellSpursTaskset
 	vm::bptr<u64, u64> exception_handler_arg;    // 0x1888
 	be_t<u32> size;                              // 0x1890
 	u32 unk2;                                    // 0x1894
-	u32 event_flag_id1;                          // 0x1898
-	u32 event_flag_id2;                          // 0x189C
-	u8 unk3[0x60];                               // 0x18A0
+	be_t<u32> event_flag_id1;                     // 0x1898
+	be_t<u32> event_flag_id2;                     // 0x189C
+	be_t<u32> join_event_flag;                    // 0x18A0
+	u8 unk3[0x5c];                               // 0x18A4
 };
 
 CHECK_SIZE_ALIGN(CellSpursTaskset, 128 * 50, 128);
@@ -1099,6 +1262,30 @@ struct alignas(128) spurs_taskset_signal_op
 	u8 last_scheduled_task;          // 0x73
 	be_t<u32> wid;                   // 0x74
 	be_t<u64> x78;                   // 0x78
+
+	u32 first_free_task() const
+	{
+		for (u32 word = 0; word < std::size(enabled); ++word)
+		{
+			const u32 first_free = std::countl_one(static_cast<u32>(enabled[word]));
+			if (first_free < 32)
+				return 32 * word + first_free;
+		}
+		return CELL_SPURS_MAX_TASK;
+	}
+
+	enum class JoinPreparation { started, needs_event, already_joining };
+
+	JoinPreparation prepare_join()
+	{
+		if (enable_clear_ls & CELL_SPURS_TASKSET_JOINING)
+			return JoinPreparation::already_joining;
+		if (x71)
+			return JoinPreparation::needs_event;
+
+		enable_clear_ls |= CELL_SPURS_TASKSET_JOINING;
+		return JoinPreparation::started;
+	}
 };
 
 struct alignas(128) spurs_wkl_state_op
@@ -1146,15 +1333,26 @@ struct alignas(128) CellSpursTaskset2
 	vm::bptr<u64, u64> exception_handler;        // 0x1880
 	vm::bptr<u64, u64> exception_handler_arg;    // 0x1888
 	be_t<u32> size;                              // 0x1890
-	u32 unk2;                                    // 0x1894
-	u32 event_flag_id1;                          // 0x1898
-	u32 event_flag_id2;                          // 0x189C
-	u8 unk3[0x1980 - 0x18A0];                    // 0x18A0
-	be_t<v128> task_exit_code[128];              // 0x1980
-	u8 unk4[0x2900 - 0x2180];                    // 0x2180
+	be_t<u32> exit_code_mode;                    // 0x1894
+	be_t<u32> event_flag_id1;                     // 0x1898
+	be_t<u32> event_flag_id2;                     // 0x189C
+	be_t<u32> join_event_flag;                    // 0x18A0
+	u8 unk3[4];                                  // 0x18A4
+	be_t<u32> exit_code_flags;                    // 0x18A8
+	u8 unk4[0x1900 - 0x18AC];
+	be_t<u64> exit_code_data;                     // 0x1900
+	u8 unk5[0x1980 - 0x1908];
+	struct
+	{
+		be_t<u64> data;
+		vm::bptr<CellSpursTaskExitCode, u64> container;
+	} task_exit_code[128];                        // 0x1980
+	u8 unk6[0x2900 - 0x2180];                     // 0x2180
 };
 
 CHECK_SIZE_ALIGN(CellSpursTaskset2, 128 * 82, 128);
+static_assert(offsetof(CellSpursTaskset2, exit_code_flags) == 0x18A8);
+static_assert(offsetof(CellSpursTaskset2, task_exit_code) == 0x1980);
 
 struct alignas(16) CellSpursTaskNameBuffer
 {

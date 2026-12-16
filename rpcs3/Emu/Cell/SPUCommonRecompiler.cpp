@@ -2981,7 +2981,8 @@ struct block_reg_info
 	}
 };
 
-spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, std::map<u32, std::vector<u32>>* out_target_list)
+spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, std::map<u32, std::vector<u32>>* out_target_list,
+	std::vector<u32>* out_dispatch_targets)
 {
 	// Result: addr + raw instruction data
 	spu_program result;
@@ -3121,6 +3122,12 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			if (g_cfg.core.spu_block_size == spu_block_size_type::safe)
 			{
 				// Stop on special instructions (TODO)
+				if (out_dispatch_targets)
+				{
+					// SYNC and returning STOP helpers commit the next PC
+					// before returning to the Wasm dispatcher.
+					out_dispatch_targets->push_back(spu_branch_target(pos, 1));
+				}
 				m_targets[pos].push_back(SPU_LS_SIZE);
 				next_block();
 				break;
@@ -3164,6 +3171,13 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			const auto av = values[op.ra];
 			const bool sl = type == spu_itype::BISL || type == spu_itype::BISLED;
 
+			if (out_dispatch_targets && op.e && !sl && (vflags[0] & vf::is_const))
+			{
+				// Interrupt transitions can cross a dispatch boundary before a
+				// hand-written continuation branches back through the live LR.
+				out_dispatch_targets->push_back(spu_branch_target(values[0]));
+			}
+
 			if (sl)
 			{
 				m_regmod[pos / 4] = op.rt;
@@ -3204,6 +3218,13 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 				}
 			}
 
+			// The register-use heuristic can guide local region formation. An
+			// offline bundle must also cover a return through the saved link.
+			if (out_dispatch_targets && sl)
+			{
+				out_dispatch_targets->push_back(spu_branch_target(pos, 1));
+			}
+
 			if (af & vf::is_const)
 			{
 				const u32 target = spu_branch_target(av);
@@ -3212,7 +3233,12 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 
 				if (type == spu_itype::BI && target == pos + 4 && op.d)
 				{
-					// Disable interrupts idiom
+					// This idiom falls through in the analysis CFG, but the
+					// Wasm backend can return to the dispatcher here.
+					if (out_dispatch_targets)
+					{
+						out_dispatch_targets->push_back(target);
+					}
 					break;
 				}
 
@@ -3248,7 +3274,8 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 					add_block(pos + 4);
 				}
 			}
-			else if (type == spu_itype::BI && g_cfg.core.spu_block_size != spu_block_size_type::safe && !op.d && !op.e && !sync)
+			else if (type == spu_itype::BI &&
+				(g_cfg.core.spu_block_size != spu_block_size_type::safe || out_dispatch_targets) && !op.d && !op.e && !sync)
 			{
 				// Analyse jump table (TODO)
 				std::vector<u32> jt_abs;
@@ -3256,6 +3283,15 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 				const u32 start = pos + 4;
 				u64 dabs = 0;
 				u64 drel = 0;
+				bool allow_backward_table_targets = false;
+				if (out_dispatch_targets && g_cfg.core.spu_block_size == spu_block_size_type::safe && pos >= 8)
+				{
+					const spu_opcode_t adjust{+ls[(pos - 8) / 4]};
+					// Bounded relative tables add a selected displacement to
+					// their base before the bounds branch and indirect jump.
+					allow_backward_table_targets = g_spu_itype.decode(adjust.opcode) == spu_itype::A &&
+						adjust.rt == op.ra && g_spu_itype.decode(ls[(pos - 4) / 4]) == spu_itype::BRNZ;
+				}
 
 				for (u32 i = start, abs_fail = 0, rel_fail = 0; i < limit; i += 4)
 				{
@@ -3289,12 +3325,15 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 						abs_fail++;
 					}
 
-					if (target + start >= lsa && target + start < SPU_LS_SIZE)
+					const u32 relative_target = target + start;
+					const bool backward = allow_backward_table_targets && relative_target < lsa &&
+						ls[relative_target / 4] && g_spu_itype.decode(ls[relative_target / 4]) != spu_itype::UNK;
+					if (relative_target < SPU_LS_SIZE && (relative_target >= lsa || backward))
 					{
 						// Possible jump table entry (relative)
 						if (!rel_fail)
 						{
-							jt_rel.push_back(target + start);
+							jt_rel.push_back(relative_target);
 						}
 					}
 					else
@@ -3352,7 +3391,17 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 				}
 
 				// Add detected jump table blocks
-				if (jt_abs.size() >= 3 || jt_rel.size() >= 3)
+				const bool has_table = jt_abs.size() >= 3 || jt_rel.size() >= 3;
+				if (has_table && g_cfg.core.spu_block_size == spu_block_size_type::safe)
+				{
+					// Seed offline dispatch without adding table data to this block.
+					const auto& table = jt_abs.size() > jt_rel.size() ? jt_abs : jt_rel;
+					if (jt_abs.size() != jt_rel.size())
+					{
+						out_dispatch_targets->insert(out_dispatch_targets->end(), table.begin(), table.end());
+					}
+				}
+				else if (has_table)
 				{
 					if (jt_abs.size() == jt_rel.size())
 					{
@@ -3426,8 +3475,15 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 					// Add 8 targets (TODO)
 					for (u32 addr = start + 4; addr < start + 36; addr += 4)
 					{
-						m_targets[pos].push_back(addr);
-						add_block(addr);
+						if (out_dispatch_targets && g_cfg.core.spu_block_size == spu_block_size_type::safe)
+						{
+							out_dispatch_targets->push_back(addr);
+						}
+						else
+						{
+							m_targets[pos].push_back(addr);
+							add_block(addr);
+						}
 					}
 				}
 				else if (hbr_loc > start && hbr_loc < limit && hbr_tg == start)
@@ -3524,6 +3580,11 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 
 			m_targets[pos].push_back(target);
 
+			if (out_dispatch_targets)
+			{
+				out_dispatch_targets->push_back(spu_branch_target(pos, 1));
+			}
+
 			if (!is_no_return && g_cfg.core.spu_block_size != spu_block_size_type::safe)
 			{
 				m_ret_info.set(pos / 4 + 1, true);
@@ -3604,6 +3665,24 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			break;
 		}
 
+		case spu_itype::STQA:
+		case spu_itype::STQR:
+		{
+			const u32 store_addr = spu_ls_target(type == spu_itype::STQA ? 0 : pos, op.i16);
+			if (out_dispatch_targets && store_addr == 0 && (vflags[op.rt] & vf::is_const))
+			{
+				// Some workload loaders install the interrupt branch at LS zero.
+				// Follow its destination when the instruction is known at build time.
+				const spu_opcode_t vector{values[op.rt]};
+				const auto branch = g_spu_itype.decode(vector.opcode);
+				if (vector.rt == 0 && (branch == spu_itype::BR || branch == spu_itype::BRA))
+				{
+					out_dispatch_targets->push_back(spu_branch_target(0, vector.i16));
+				}
+			}
+			break;
+		}
+
 		case spu_itype::DSYNC:
 		case spu_itype::HEQ:
 		case spu_itype::HEQI:
@@ -3615,9 +3694,7 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 		case spu_itype::NOP:
 		case spu_itype::MTSPR:
 		case spu_itype::FSCRWR:
-		case spu_itype::STQA:
 		case spu_itype::STQD:
-		case spu_itype::STQR:
 		case spu_itype::STQX:
 		{
 			// Do nothing
@@ -4047,6 +4124,12 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			// initiate_patterns guard added below - all defense in depth.
 			if (*it2 < lsa || *it2 >= limit || !m_block_info[*it2 / 4])
 			{
+				// Keep resolved exits for the offline planner. The LLVM CFG needs
+				// only local edges, while the linked bundle needs their callees too.
+				if (out_dispatch_targets && *it2 < SPU_LS_SIZE)
+				{
+					out_dispatch_targets->push_back(*it2);
+				}
 				it2 = it->second.erase(it2);
 				removed = true;
 				continue;

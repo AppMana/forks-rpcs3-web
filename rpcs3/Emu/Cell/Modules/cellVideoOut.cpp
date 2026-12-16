@@ -513,9 +513,9 @@ error_code cellVideoOutUnregisterCallback(u32 slot)
 
 void cellSysutil_VideoOut_init()
 {
-	REG_FUNC(cellSysutil, cellVideoOutGetState);
+	REG_FUNC(cellSysutil, cellVideoOutGetState).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellSysutil, cellVideoOutGetResolution).flag(MFF_PERFECT);
-	REG_FUNC(cellSysutil, cellVideoOutConfigure);
+	REG_FUNC(cellSysutil, cellVideoOutConfigure).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellSysutil, cellVideoOutGetConfiguration);
 	REG_FUNC(cellSysutil, cellVideoOutGetDeviceInfo);
 	REG_FUNC(cellSysutil, cellVideoOutGetNumberOfDevice);

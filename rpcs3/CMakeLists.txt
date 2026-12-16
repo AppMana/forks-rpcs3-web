@@ -295,6 +295,7 @@ if(RPCS3_WEB)
 		tests/test_rsx_fp_asm.cpp
 		tests/test_tuple.cpp
 		tests/test_simple_array.cpp
+		tests/test_spurs_event_flag.cpp
 		tests/test_types_util.cpp
 		tests/test_spu_web_dispatch.cpp)
 	target_link_libraries(rpcs3_web_unit_tests PRIVATE rpcs3_web_gtest)
@@ -326,6 +327,15 @@ if(RPCS3_WEB)
 		"-sASSERTIONS=1"
 		"-sSTACK_OVERFLOW_CHECK=0"
 		"-sWASM_BIGINT=1")
+	if(RPCS3_WEB_JSPI)
+		add_custom_command(TARGET rpcs3_web_unit_tests POST_BUILD
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/web/public/core"
+			COMMAND ${CMAKE_COMMAND} -E copy_if_different
+				"$<TARGET_FILE_DIR:rpcs3_web_unit_tests>/rpcs3-web-units.mjs"
+				"$<TARGET_FILE_DIR:rpcs3_web_unit_tests>/rpcs3-web-units.wasm"
+				"${CMAKE_SOURCE_DIR}/web/public/core/"
+			COMMENT "Staging Wasm unit tests from the JSPI build")
+	endif()
 
 	# Correctness iterations: link at -O1 (seconds of wasm-opt instead of a minute per module). The
 	# shipped and measured builds stay at the Release level.
@@ -560,6 +570,7 @@ if(BUILD_RPCS3_TESTS)
             tests/test_rsx_fp_asm.cpp
             tests/test_dmux_pamf.cpp
             tests/test_spu_analyser.cpp
+            tests/test_spurs_event_flag.cpp
             tests/test_types_util.cpp
             tests/test_spu_web_dispatch.cpp
     )

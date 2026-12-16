@@ -25,7 +25,7 @@ TEST(PpuCodegenPolicy, AotPolicyIsFailClosedAndCacheVersioned)
 
 	EXPECT_EQ(policy.target, ppu_target_kind::wasm);
 	EXPECT_TRUE(policy.fail_closed);
-	EXPECT_EQ(ppu_codegen_policy::semantics_version, 23u);
+	EXPECT_EQ(ppu_codegen_policy::semantics_version, 30u);
 	EXPECT_EQ(ppu_codegen_policy::cache_schema, "ppu-codegen-v2");
 	EXPECT_EQ(sizeof(ppu_wasm_dispatch_context), 24u);
 	EXPECT_EQ(offsetof(ppu_wasm_dispatch_context, gpr11_write_pc), 16u);

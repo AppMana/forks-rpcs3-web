@@ -50,8 +50,10 @@ namespace vm
 	inline bool web_is_contiguous(u32 addr, u32 size) noexcept
 	{
 		if (!size) [[unlikely]] return true;
+		const u32 last_addr = addr + size - 1;
+		if (last_addr < addr) [[unlikely]] return false;
 		const u32 first_page = addr >> 12;
-		const u32 last_page = (addr + size - 1) >> 12;
+		const u32 last_page = last_addr >> 12;
 		if (first_page == last_page) [[likely]]
 		{
 			return g_web_pages[first_page] != nullptr;
@@ -88,25 +90,24 @@ namespace vm
 	{
 		if (page < 0x100000) [[likely]]
 		{
-			auto* versions = reinterpret_cast<volatile u32*>(g_web_page_versions.data());
-			versions[page] = versions[page] + 1u;
+			g_web_page_versions[page].fetch_add(1, std::memory_order_relaxed);
 		}
 	}
-	inline void web_note_write_addr(u32 addr) noexcept
+	inline void web_note_write_addr(u32 addr, u32 size = 1) noexcept
 	{
 		__atomic_signal_fence(__ATOMIC_ACQ_REL);
 		const u32 page = addr >> 12;
 #ifdef RPCS3_WEB
 		if (g_pages[page].load() & (1u << 2)) [[unlikely]]
 		{
-			ppu_web_code_invalidate(addr, 1);
+			ppu_web_code_invalidate(addr, size);
 		}
 #endif
-		auto* versions = reinterpret_cast<volatile u32*>(g_web_page_versions.data());
-		versions[page] = versions[page] + 1u;
+		g_web_page_versions[page].fetch_add(1, std::memory_order_relaxed);
 		const u32 raddr = addr & -128u;
-		const auto* waiters = reinterpret_cast<const volatile u32*>(g_web_spu_waiter_addr.data());
-		if (static_cast<int>(waiters[web_spu_waiter_slot(addr)] != 0u) | static_cast<int>(*reinterpret_cast<const volatile u32*>(&g_web_rsx_wait_raddr) == raddr)) [[unlikely]]
+		const bool spu_waiting = g_web_spu_waiter_addr[web_spu_waiter_slot(addr)].load(std::memory_order_relaxed) != 0;
+		const bool rsx_waiting = g_web_rsx_wait_raddr.load(std::memory_order_relaxed) == raddr;
+		if (spu_waiting | rsx_waiting) [[unlikely]]
 		{
 			web_notify_spu_waiter(raddr);
 		}
@@ -118,7 +119,7 @@ namespace vm
 		const u32 end = addr + size - 1;
 		if ((addr ^ end) < 0x80) [[likely]]
 		{
-			web_note_write_addr(addr);
+			web_note_write_addr(addr, size);
 			return;
 		}
 		web_note_write_slow(addr, size);

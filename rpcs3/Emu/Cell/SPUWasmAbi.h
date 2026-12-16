@@ -1,5 +1,9 @@
 #pragma once
 
+// Scoped to an offline compiler invocation. The caller owns the LS image.
+void spu_llvm_set_wasm_literal_image(const unsigned char* image) noexcept;
+unsigned spu_llvm_guarded_shuffle_count() noexcept;
+
 #define RPCS3_SPU_WASM_ABI_FIELDS(X) \
 	X(block_hash, 8) \
 	X(state, 20) \

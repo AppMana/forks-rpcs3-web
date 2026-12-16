@@ -431,6 +431,7 @@ u32 g_rpcs3_web_clocks_scale = 24;
 spu_decoder_type g_rpcs3_web_spu_decoder = spu_decoder_type::asmjit;
 // The host's SPU block size choice (rpcs3_web_set_spu_block_size)
 spu_block_size_type g_rpcs3_web_spu_block_size = spu_block_size_type::safe;
+bool g_rpcs3_web_spu_accurate_dma = false;
 #endif
 
 void Emulator::Init()
@@ -505,6 +506,7 @@ void Emulator::Init()
 	g_cfg.core.clocks_scale.set(g_rpcs3_web_clocks_scale);
 	g_cfg.core.spu_decoder.set(g_rpcs3_web_spu_decoder);
 	g_cfg.core.spu_block_size.set(g_rpcs3_web_spu_block_size);
+	g_cfg.core.spu_accurate_dma.set(g_rpcs3_web_spu_accurate_dma);
 	// Wasm atomics require natural alignment, while guest lwmutex storage is only
 	// guaranteed four-byte alignment. Keep browser synchronization on C++ HLE.
 	g_cfg.core.hle_lwmutex.set(true);

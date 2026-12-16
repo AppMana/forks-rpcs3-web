@@ -15,6 +15,38 @@ const designs = [
 ];
 const captured: { design: string; frameHash: number; colored: number }[] = [];
 
+test("direct JSPI replay captures a stuck worker snapshot at the frame deadline", async ({ page }) => {
+  await page.goto("/runtime.html");
+  await page.waitForFunction(() => Boolean((window as any).__rpcs3Runtime));
+  const failure = await page.evaluate(async () => {
+    const OriginalWorker = window.Worker;
+    class StalledWorker extends EventTarget {
+      postMessage({ type }: { type: string }) {
+        const data = type === "boot" ? { type: "runtime-result", ok: true, emuFlipId: 1 }
+          : type === "snapshot" ? { type: "runtime-progress", threads: "RSX running=1" } : undefined;
+        if (data) queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data })));
+      }
+      terminate() {}
+    }
+    window.Worker = StalledWorker as unknown as typeof Worker;
+    try {
+      await (window as any).__rpcs3Runtime.run("fixtures/gs_gcm_tetris.elf", {
+        frames: 2, directRenderer: true, suspending: true, packetTimeoutMs: 100, timeoutMs: 5_000,
+      });
+    } catch (error) {
+      return (error as Error & { partial?: Record<string, unknown> }).partial;
+    } finally {
+      window.Worker = OriginalWorker;
+    }
+  });
+  expect(failure).toMatchObject({
+    ok: false,
+    detail: "real RPCS3 direct renderer stalled after flip 1",
+    frames: [{ emuFlipId: 1 }],
+    events: expect.arrayContaining([expect.objectContaining({ type: "runtime-progress", threads: "RSX running=1" })]),
+  });
+});
+
 for (const { suspending, presentationYield, bindGroupCache } of designs) {
   test(`direct session presents and captures real flips (${suspending ? "JSPI" : "bitmap"}, ${presentationYield}, cache=${bindGroupCache})`, async ({ page }) => {
     await page.goto("/runtime.html");
@@ -33,7 +65,9 @@ for (const { suspending, presentationYield, bindGroupCache } of designs) {
       return { ok: result.ok, flips: result.emuFlipId, timings: result.flipTimings,
         stats: result.directStats, bindGroupCache: result.directGpu?.bindGroupCache, presentationYield: result.directGpu?.presentationYield,
         timingDrops: result.timingDrops, presented: result.gpu?.presented,
-        frameHash: result.gpu?.frameHash, colored, shutdown: result.shutdown?.stoppedCleanly };
+        frameHash: result.gpu?.frameHash, colored, shutdown: result.shutdown?.stoppedCleanly,
+        shutdownDetail: result.shutdown?.detail, stopMs: result.shutdown?.stopMs,
+        liveThreadNames: result.shutdown?.liveThreadNames };
     }, { suspending, presentationYield, bindGroupCache, coreUrl: process.env.RPCS3_TEST_CORE_URL });
     if (suspending) captured.push({ design: `${presentationYield}:${bindGroupCache}`, frameHash: report.frameHash, colored: report.colored });
     expect(report.ok).toBe(true);
@@ -47,15 +81,19 @@ for (const { suspending, presentationYield, bindGroupCache } of designs) {
     // stats nor policies; it is a presentation smoke path only.
     if (suspending) {
       expect(report.stats.bindGroupCreates).toBeGreaterThan(0);
-      // This fixture has one draw per flip: cache lifetime must end at submission.
-      expect(report.stats.bindGroupHits).toBe(0);
-      if (process.env.RPCS3_TEST_SPLIT_BINDINGS === "1") {
-        expect(report.stats.textureBindGroupHits).toBe(0);
-        expect(report.stats.textureBindGroupCreates).toBe(bindGroupCache ? report.stats.bindGroupCreates : 0);
-      }
-      if (process.env.RPCS3_TEST_TEXTURE_BIND_CACHE === "1") {
+      expect(report.stats.streamUploadBytes).toBeGreaterThan(0);
+      expect(report.stats.streamUploadBytes + report.stats.indexUploadBytes).toBeLessThanOrEqual(report.stats.ringUploadBytes);
+      expect(Number.isSafeInteger(report.stats.streamReuseHits)).toBe(true);
+      expect(report.stats.streamReuseHits).toBeLessThanOrEqual(report.stats.draws);
+      // The fixture reuses its ring buffers across flips with dynamic offsets.
+      if (bindGroupCache) {
+        expect(report.stats.bindGroupHits).toBeGreaterThan(0);
         expect(report.stats.textureBindGroupHits).toBeGreaterThan(0);
         expect(report.stats.textureBindGroupCreates).toBeGreaterThan(0);
+      } else {
+        expect(report.stats.bindGroupHits).toBe(0);
+        expect(report.stats.textureBindGroupHits).toBe(0);
+        expect(report.stats.textureBindGroupCreates).toBe(0);
       }
     }
     expect(report.flips).toBeGreaterThanOrEqual(60);
@@ -71,7 +109,7 @@ for (const { suspending, presentationYield, bindGroupCache } of designs) {
     expect(report.timingDrops).toBe(0);
     expect(report.timings.length).toBeGreaterThan(0);
     if (process.env.RPCS3_TEST_DRAW_PHASES === "1") {
-      for (const name of ["draw", "drawSetup", "drawTextures", "drawProgram", "drawClause", "drawVertex", "drawUniform", "drawBind", "drawEncode", "drawEnd"]) {
+      for (const name of ["submitUploads", "submitCommands", "draw", "drawSetup", "drawTextures", "drawProgram", "drawClause", "drawVertex", "drawUniform", "drawBind", "drawEncode", "drawEnd"]) {
         expect(report.timings.every((sample: any) => Number.isFinite(sample.phasesUs?.[name]))).toBe(true);
         expect(report.timings.reduce((sum: number, sample: any) => sum + sample.phasesUs[name], 0)).toBeGreaterThan(0);
       }
@@ -80,7 +118,9 @@ for (const { suspending, presentationYield, bindGroupCache } of designs) {
       expect(report.timings[i].emuFlipId).toBe(report.timings[i - 1].emuFlipId + 1);
       expect(report.timings[i].hostTimeMs).toBeGreaterThan(report.timings[i - 1].hostTimeMs);
     }
-    expect(report.shutdown).toBe(true);
+    expect(report.shutdown, JSON.stringify({
+      detail: report.shutdownDetail, elapsedMs: report.stopMs, liveThreads: report.liveThreadNames,
+    })).toBe(true);
   });
 }
 

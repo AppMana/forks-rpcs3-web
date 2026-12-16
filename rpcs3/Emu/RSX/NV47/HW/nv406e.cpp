@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/FrameTiming.h"
 #include "nv406e.h"
 #include "nv47_sync.hpp"
 
@@ -28,10 +29,9 @@ namespace rsx
 			// Syncronization point, may be associated with memory changes without actually changing addresses
 			RSX(ctx)->m_graphics_state |= rsx::pipeline_state::fragment_program_needs_rehash;
 
-			const auto& sema = vm::_ref<RsxSemaphore>(addr);
 			const auto& atomic_sema = vm::_ref<atomic_t<RsxSemaphore>>(addr);
 
-			if (sema == arg)
+			if (atomic_sema.load() == arg)
 			{
 				// Flip semaphore doesnt need wake-up delay
 				if (addr != RSX(ctx)->label_addr + 0x10)
@@ -47,6 +47,9 @@ namespace rsx
 				RSX(ctx)->flush_fifo();
 			}
 
+			utils::frame_timing::semaphore_scope wait_timing(addr);
+			utils::frame_timing::phase_scope flip_wait_timing(utils::frame_timing::phase::flip_semaphore_wait,
+				addr == RSX(ctx)->label_addr + 0x10 || addr == RSX(ctx)->device_addr + 0x30);
 			u64 start = get_system_time();
 			u64 last_check_val = start;
 
@@ -55,10 +58,12 @@ namespace rsx
 			// every turn costs more than the wait itself
 			constexpr u32 watchdog_period = 8;
 			u32 turns_until_watchdog = 0;
+			constexpr u64 wait_timeout_us = 100;
 
 #ifdef RPCS3_WEB
 			const u32 wait_raddr = addr & -128u;
-			vm::g_web_rsx_wait_ptr.store(reinterpret_cast<s32*>(const_cast<RsxSemaphore*>(&atomic_sema.raw())), std::memory_order_release);
+			auto* const wait_word = reinterpret_cast<s32*>(const_cast<RsxSemaphore*>(&atomic_sema.raw()));
+			vm::g_web_rsx_wait_ptr.store(wait_word, std::memory_order_release);
 			vm::g_web_rsx_wait_raddr.store(wait_raddr, std::memory_order_release);
 			struct rsx_wait_guard_t
 			{
@@ -69,9 +74,25 @@ namespace rsx
 				}
 			} rsx_wait_guard{};
 #endif
+#if defined(RPCS3_WEB) && defined(ARCH_WASM32)
+			const bool measure_wait = utils::frame_timing::detailed_enabled() && !emscripten_is_main_runtime_thread();
+			double last_timeout_us = 0;
+#endif
 
-			while (sema != arg)
+			while (true)
 			{
+				const auto observed = atomic_sema.load();
+				if (observed == arg)
+				{
+#if defined(RPCS3_WEB) && defined(ARCH_WASM32)
+					if (last_timeout_us > 0)
+					{
+						utils::frame_timing::add_phase_us(utils::frame_timing::phase::semaphore_ready_after_timeout, last_timeout_us);
+					}
+#endif
+					break;
+				}
+
 				if (RSX(ctx)->test_stopped())
 				{
 					RSX(ctx)->state += cpu_flag::again;
@@ -110,17 +131,26 @@ namespace rsx
 
 				RSX(ctx)->on_semaphore_acquire_wait();
 
-#ifdef RPCS3_WEB
-				for (u32 spin = 0; spin < 8; ++spin)
+				// Use the same snapshot for the readiness check and the wait.
+#if defined(RPCS3_WEB) && defined(ARCH_WASM32)
+				if (measure_wait)
 				{
-					utils::pause();
-					if (sema == arg) break;
+					last_timeout_us = 0;
+					const double wait_start = utils::frame_timing::now_us();
+					const int result = __builtin_wasm_memory_atomic_wait32(wait_word, std::bit_cast<s32>(observed), wait_timeout_us * 1000);
+					// Result 1 means the word changed before sleeping.
+					if (result != 1)
+					{
+						const auto phase = result == 0 ? utils::frame_timing::phase::semaphore_notified_wait
+							: utils::frame_timing::phase::semaphore_timeout_wait;
+						const double elapsed_us = utils::frame_timing::now_us() - wait_start;
+						utils::frame_timing::add_phase_us(phase, elapsed_us);
+						if (result == 2) last_timeout_us = elapsed_us;
+					}
+					continue;
 				}
-				if (sema == arg) break;
 #endif
-
-				// Wait until the value changes or until 100us pass.
-				utils::spin_on_cacheline_once(atomic_sema, sema, 100);
+				utils::spin_on_cacheline_once(atomic_sema, observed, wait_timeout_us);
 			}
 
 			RSX(ctx)->fifo_wake_delay();

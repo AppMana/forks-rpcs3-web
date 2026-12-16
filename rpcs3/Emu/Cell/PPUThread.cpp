@@ -62,6 +62,9 @@
 #include <charconv>
 #include <unordered_map>
 #include <thread>
+#ifdef RPCS3_WEB
+#include <emscripten/emscripten.h>
+#endif
 
 #include "util/asm.hpp"
 #include "util/vm.hpp"
@@ -175,6 +178,25 @@ atomic_t<u32> g_ppu_web_trace_delay_pc{0};
 atomic_t<u32> g_ppu_web_trace_delay_hits{0};
 atomic_t<u32> g_ppu_web_trace_delay_ms{0};
 atomic_t<u32> g_ppu_web_watch_address{0};
+atomic_t<u64> g_ppu_web_watch_access_sequence{0};
+static atomic_t<u32> g_ppu_web_descriptor_publish_pc{0};
+static atomic_t<u32> g_ppu_web_descriptor_publish_register{0};
+static atomic_t<u32> g_ppu_web_descriptor_publish_offset{0};
+static atomic_t<u32> g_ppu_web_descriptor_source_stack_offset{umax};
+
+void spu_web_record_descriptor_publish(u32 address, u32 pc, u32 thread_id, u32 source_pointer_slot, u32 source_offset);
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_ppu_descriptor_publish_source_stack(u32 offset)
+{
+	g_ppu_web_descriptor_source_stack_offset = offset;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_ppu_descriptor_publish_watch(u32 pc, u32 reg, u32 offset)
+{
+	g_ppu_web_descriptor_publish_register = reg & 31;
+	g_ppu_web_descriptor_publish_offset = offset;
+	g_ppu_web_descriptor_publish_pc = pc;
+}
 #endif
 
 template <>
@@ -198,6 +220,10 @@ extern void ppu_web_jit_register_module(const ppu_module<lv2_obj>& info);
 extern void ppu_web_recomp_module_sync(const ppu_module<lv2_obj>& info);
 extern bool ppu_web_jit_compile_sync(u32 addr);
 extern u32 ppu_web_codegen_fail_closed();
+extern atomic_t<bool> g_web_strict_aot;
+extern std::optional<u32> ppu_web_find_forced_import_hle(u32 faddr, u32 fnid, u32 export_opd, bool& fixed, bool& allow_transfer);
+extern void sys_initialize_tls(ppu_thread&, u64, u32, u32, u32);
+extern std::string ppu_web_describe_import(u32 stub, u32 descriptor);
 extern u32 ppu_web_auto_recomp_enabled();
 #endif
 extern void ppu_finalize(const ppu_module<lv2_obj>& info, bool force_mem_release = false);
@@ -648,8 +674,25 @@ using ppu_web_aot_func_t = void (*)(void* exec, ppu_thread* thread, u64 seg0, vo
 
 atomic_t<u64> g_ppu_web_aot_dispatch_count{0};
 atomic_t<u64> g_ppu_web_hle_hook_count{0};
+struct alignas(64) ppu_web_hle_call_counter
+{
+	std::atomic<u64> value{0};
+};
+static std::array<ppu_web_hle_call_counter, 64> g_ppu_web_direct_hle_calls{};
+
+u64 ppu_web_direct_hle_call_count()
+{
+	u64 total = 0;
+	for (const auto& counter : g_ppu_web_direct_hle_calls)
+		total += counter.value.load(std::memory_order_relaxed);
+	return total;
+}
+std::atomic<u64> g_ppu_web_unregistered_hle_calls{0};
+std::atomic<u64> g_ppu_web_firmware_hle_call_count{0};
 static atomic_t<bool> g_ppu_web_batched_diagnostics{true};
+static atomic_t<bool> g_ppu_web_boundary_history{false};
 static std::mutex g_ppu_web_instance_spans_mutex;
+static atomic_t<u32> g_ppu_web_instance_spans_generation{0};
 static std::vector<ppu_wasm_dispatch_context> g_ppu_web_instance_spans;
 
 enum class ppu_web_boundary_kind : u8
@@ -723,6 +766,14 @@ void ppu_web_record_boundary(const ppu_thread& ppu, ppu_web_boundary_kind kind, 
 	u32 target = 0, u32 fnid = 0, u32 expected = 0, u32 actual = 0)
 {
 	const u64 sequence = ++tl_ppu_web_boundary_sequence;
+	if (const u32 publish_pc = g_ppu_web_descriptor_publish_pc.load(); publish_pc && publish_pc == pc) [[unlikely]]
+	{
+		const u32 reg = g_ppu_web_descriptor_publish_register.load();
+		const u32 offset = g_ppu_web_descriptor_publish_offset.load();
+		const u32 source_stack_offset = g_ppu_web_descriptor_source_stack_offset.load();
+		const u32 source_slot = source_stack_offset == umax ? 0 : static_cast<u32>(ppu.gpr[1]) + source_stack_offset;
+		spu_web_record_descriptor_publish(static_cast<u32>(ppu.gpr[reg]) + offset, pc, ppu.id, source_slot, offset);
+	}
 	if (const u32 watch = g_ppu_web_watch_address; watch && vm::check_addr<4>(watch))
 	{
 		const u32 value = vm::read32(watch);
@@ -802,14 +853,53 @@ void ppu_web_register_instance_span(u32 begin, u32 end)
 	const auto pos = std::lower_bound(g_ppu_web_instance_spans.begin(), g_ppu_web_instance_spans.end(), begin,
 		[](const ppu_wasm_dispatch_context& span, u32 b) { return span.table_begin < b; });
 	g_ppu_web_instance_spans.insert(pos, {begin, end});
+	g_ppu_web_instance_spans_generation++;
 }
 
 static ppu_wasm_dispatch_context ppu_web_instance_span(u32 index)
 {
+	struct cached_span
+	{
+		u32 first = 1;
+		u32 last = 0;
+		ppu_wasm_dispatch_context context{};
+	};
+	thread_local std::array<cached_span, 4> recent{};
+	thread_local u32 next = 0;
+	thread_local u32 generation = umax;
+
+	const u32 current_generation = g_ppu_web_instance_spans_generation.load();
+	if (generation != current_generation) [[unlikely]]
+	{
+		recent = {};
+		next = 0;
+		generation = current_generation;
+	}
+	for (const auto& cached : recent)
+	{
+		if (index >= cached.first && index <= cached.last)
+			return cached.context;
+	}
+
 	std::lock_guard lock(g_ppu_web_instance_spans_mutex);
 	const auto found = std::upper_bound(g_ppu_web_instance_spans.begin(), g_ppu_web_instance_spans.end(), index,
 		[](u32 slot, const ppu_wasm_dispatch_context& span) { return slot < span.table_begin; });
-	if (found != g_ppu_web_instance_spans.begin() && std::prev(found)->contains(index)) return *std::prev(found);
+	const u32 last = found == g_ppu_web_instance_spans.end() ? static_cast<u32>(umax) : found->table_begin - 1;
+	auto& cached = recent[next++ % recent.size()];
+	if (found != g_ppu_web_instance_spans.begin())
+	{
+		const auto& span = *std::prev(found);
+		if (span.contains(index))
+		{
+			cached = {span.table_begin, std::min(last, span.table_end - 1), span};
+			return span;
+		}
+		cached = {span.table_end, last, {}};
+	}
+	else
+	{
+		cached = {0, last, {}};
+	}
 	return {};
 }
 
@@ -819,25 +909,46 @@ void ppu_web_batched_diagnostics_enable(bool enabled)
 	g_ppu_web_batched_diagnostics = enabled;
 }
 
+void ppu_web_boundary_history_enable(bool enabled)
+{
+	g_ppu_web_boundary_history = enabled;
+}
+
 // Execution-local diagnostics: shared counters describe progress, never drive execution.
 // Publish at most once per 256 dispatcher entries and flush on normal or exceptional exit.
+class ppu_web_execution_counters;
+static thread_local ppu_web_execution_counters* tl_ppu_web_counters = nullptr;
+
 class ppu_web_execution_counters
 {
 	const bool batched = g_ppu_web_batched_diagnostics.load();
+	const u32 thread_id;
+	ppu_web_execution_counters* const previous = tl_ppu_web_counters;
 	u32 entries = 0;
 	u32 interpreted = 0;
 	u32 compiled = 0;
 	u32 hle = 0;
+	u32 direct_hle = 0;
 	u32 last_pc = 0;
 
 public:
-	~ppu_web_execution_counters() { flush(); }
+	explicit ppu_web_execution_counters(u32 id) : thread_id(id)
+	{
+		tl_ppu_web_counters = batched ? this : nullptr;
+	}
+
+	~ppu_web_execution_counters()
+	{
+		flush();
+		tl_ppu_web_counters = previous;
+	}
 
 	void flush()
 	{
 		if (interpreted) g_ppu_web_instruction_count += std::exchange(interpreted, 0);
 		if (compiled) g_ppu_web_aot_dispatch_count += std::exchange(compiled, 0);
 		if (hle) g_ppu_web_hle_hook_count += std::exchange(hle, 0);
+		if (direct_hle) flush_direct_hle();
 		if (entries) g_ppu_web_last_pc = last_pc;
 		entries = 0;
 	}
@@ -863,6 +974,20 @@ public:
 	}
 
 	void interpreted_entry() { ++interpreted; }
+
+	bool direct_hle_entry(u32 id)
+	{
+		if (id != thread_id) return false;
+		if (++direct_hle == 256) flush_direct_hle();
+		return true;
+	}
+
+private:
+	void flush_direct_hle()
+	{
+		g_ppu_web_direct_hle_calls[thread_id % g_ppu_web_direct_hle_calls.size()].value.fetch_add(
+			std::exchange(direct_hle, 0), std::memory_order_relaxed);
+	}
 };
 
 
@@ -872,6 +997,12 @@ public:
 static std::array<atomic_t<u64>, (1u << 20) / 64> g_ppu_web_block_used{};
 static atomic_t<u64> g_ppu_web_block_used_count{0};
 static atomic_t<u32> g_ppu_web_block_base{0};
+static atomic_t<bool> g_ppu_web_profile_blocks{false};
+
+extern void ppu_web_profile_blocks(bool enabled)
+{
+	g_ppu_web_profile_blocks = enabled;
+}
 
 extern void ppu_web_set_block_base(u32 base)
 {
@@ -1905,11 +2036,14 @@ namespace
 		u32 exec_pc = 0;
 		u32 lle_r2 = 0;
 		u32 opcode = 0;
+		u64 logged_state_abort_key = ~0ull;
 		be_t<u32>* op = nullptr;
 		ppu_intrp_func_t hle_hook = nullptr;
+		bool forced_hle = false;
+		bool allow_transfer = false;
+		bool writes_thread_pointer = false;
 		bool logged_unresolved = false;
 		bool logged_return_mismatch = false;
-		bool logged_state_abort = false;
 		bool logged_continuation_mismatch = false;
 	};
 
@@ -1975,19 +2109,49 @@ static void ppu_far_jump(ppu_thread& ppu, ppu_opcode_t, be_t<u32>* this_op, ppu_
 }
 
 #ifdef RPCS3_WEB
+namespace
+{
+	struct ppu_web_hle_transfer_scope;
+	thread_local ppu_web_hle_transfer_scope* current_hle_transfer = nullptr;
+
+	struct ppu_web_hle_transfer_scope
+	{
+		ppu_thread* const thread;
+		ppu_web_hle_transfer_scope* const previous;
+		u32 continuation = 0;
+
+		explicit ppu_web_hle_transfer_scope(ppu_thread* ppu)
+			: thread(ppu), previous(current_hle_transfer)
+		{
+			if (thread || previous)
+				current_hle_transfer = thread ? this : nullptr;
+		}
+
+		~ppu_web_hle_transfer_scope()
+		{
+			if (thread || previous)
+				current_hle_transfer = previous;
+		}
+	};
+}
+
+bool ppu_web_stage_hle_transfer(ppu_thread& ppu, u32 continuation)
+{
+	if (!current_hle_transfer || current_hle_transfer->thread != &ppu || !continuation ||
+		(continuation & 3) || !vm::check_addr<4>(continuation, vm::page_executable))
+		return false;
+	current_hle_transfer->continuation = continuation;
+	return true;
+}
+
 extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32 return_pc)
 {
 	auto& entry = tl_ppu_hle_target_cache[((target_pc >> 2) ^ (fnid * 2654435761u)) & 2047];
-	if (entry.target_pc != target_pc || entry.fnid != fnid) [[unlikely]]
+	const auto state = ppu.state.load();
+	if (!target_pc || state) [[unlikely]]
 	{
-		entry.target_pc = target_pc;
-		entry.fnid = fnid;
-		entry.logged_state_abort = false;
-	}
-
-	if (!target_pc || ppu.state.load()) [[unlikely]]
-	{
-		if (!entry.logged_state_abort)
+		const u64 key = (u64{target_pc} << 32) | fnid;
+		if (entry.logged_state_abort_key != key)
 		{
 			const u64 saved_r1 = ppu.gpr[1];
 			u64 frame_lr = 0;
@@ -1999,18 +2163,26 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 			}
 			std::fprintf(stderr,
 				"RPCS3 Web PPU direct HLE state abort: target=0x%08x fnid=0x%08x return_pc=0x%08x state=0x%x lr=0x%08x cia=0x%08x r1=0x%08x r2=0x%08x frame_lr=0x%016llx stack_lr=0x%08x\n",
-				target_pc, fnid, return_pc, static_cast<u32>(+ppu.state), static_cast<u32>(ppu.lr), ppu.cia,
+				target_pc, fnid, return_pc, static_cast<u32>(state), static_cast<u32>(ppu.lr), ppu.cia,
 				static_cast<u32>(saved_r1), static_cast<u32>(ppu.gpr[2]), static_cast<unsigned long long>(std::byteswap(frame_lr)), stack_lr);
-			entry.logged_state_abort = true;
+			entry.logged_state_abort_key = key;
 		}
 		return 0;
 	}
 
 	const bool is_faddr = (target_pc & 0x80000000u) != 0;
 	const u32 faddr = target_pc & 0x7fffffffu;
-	const u32 live_opd = (is_faddr && vm::check_addr(faddr, vm::page_readable)) ? static_cast<u32>(vm::read32(faddr)) : 0;
 	const u32 gen = g_ppu_far_jump_generation.load();
-	if (entry.target_pc != target_pc || entry.fnid != fnid || entry.opd_addr != live_opd || entry.generation != gen) [[unlikely]]
+	bool refresh = entry.target_pc != target_pc || entry.fnid != fnid || entry.generation != gen;
+	// A forced SDK binding is selected by module and NID. Guest writes to its
+	// OPD slot cannot change the provider. Keep checking slots that can bind LLE.
+	u32 live_opd = entry.opd_addr;
+	if (refresh || !entry.forced_hle)
+	{
+		live_opd = is_faddr && vm::check_addr(faddr, vm::page_readable) ? static_cast<u32>(vm::read32(faddr)) : 0;
+		refresh |= entry.opd_addr != live_opd;
+	}
+	if (refresh) [[unlikely]]
 	{
 		const u32 hle_base = g_fxo->is_init<ppu_function_manager>() ? g_fxo->get<ppu_function_manager>().addr : 0;
 		const auto& funcs = ppu_function_manager::get();
@@ -2021,36 +2193,29 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 		u32 lle_r2 = 0;
 		bool logged_unresolved = false;
 		bool logged_return_mismatch = false;
+		bool forced_hle = false;
+		bool allow_transfer = false;
 
 		if (is_faddr && live_opd && vm::check_addr(live_opd + 4, vm::page_readable))
 		{
 			exec_pc = vm::read32(live_opd);
 			lle_r2 = vm::read32(live_opd + 4);
 		}
-		if (!hle_hook && hle_base && fnid)
+		if (hle_base && fnid && is_faddr)
 		{
-			for (const auto& [mod_name, sm] : ppu_module_manager::get())
+			const auto index = ppu_web_find_forced_import_hle(faddr, fnid, live_opd, forced_hle, allow_transfer);
+			if (index && *index < funcs.size() && funcs[*index])
 			{
-				if (!sm) continue;
-				const auto it = sm->functions.find(fnid);
-				if (it != sm->functions.end() && (it->second.flags & (MFF_FORCED_HLE | MFF_PERFECT)))
-				{
-					const u32 index = it->second.index;
-					if (index < funcs.size() && funcs[index])
-					{
-						exec_pc = hle_base + index * 8 + 4;
-						hle_hook = funcs[index];
-						op = vm::_ptr<u32>(exec_pc);
-						opcode = *op;
-						break;
-					}
-				}
+				exec_pc = hle_base + *index * 8 + 4;
+				hle_hook = funcs[*index];
+				op = vm::_ptr<u32>(exec_pc);
+				opcode = *op;
 			}
 		}
 
 		if (!hle_hook)
 		{
-			if (hle_base && exec_pc && exec_pc < hle_base)
+			if (hle_base && exec_pc && ((exec_pc - hle_base) >> 3) >= funcs.size())
 			{
 				if (const auto page = ppu_web_dispatch_page_for(exec_pc, false))
 				{
@@ -2088,8 +2253,12 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 		entry.opcode = opcode;
 		entry.op = op;
 		entry.hle_hook = hle_hook;
+		entry.forced_hle = forced_hle;
+		entry.allow_transfer = allow_transfer;
+		entry.writes_thread_pointer = hle_hook && exec_pc == hle_base + FIND_FUNC(sys_initialize_tls) * 8 + 4;
 		entry.logged_unresolved = logged_unresolved;
 		entry.logged_return_mismatch = logged_return_mismatch;
+		entry.logged_continuation_mismatch = false;
 	}
 
 	if (!entry.hle_hook) [[unlikely]]
@@ -2109,6 +2278,11 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 			ppu.cia = entry.exec_pc;
 			return !ppu.state.load() ? entry.exec_pc : 0;
 		}
+		if (is_faddr && g_web_strict_aot)
+		{
+			fmt::throw_exception("PPU AOT fail-closed: unresolved import %s (faddr=0x%08x, NID=0x%08x)",
+				ppu_web_describe_import(0, faddr), faddr, fnid);
+		}
 		return 0;
 	}
 
@@ -2121,11 +2295,14 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 		if (!page) return true;
 		return !page->hook_raw((pc & 0xffff) / sizeof(u32));
 	};
-	const bool caller_lr_valid = is_guest_continuation(caller_lr);
-	const bool compiled_ret_valid = is_guest_continuation(compiled_ret);
 	// The live LR is the guest continuation for a direct call. Compiled call-site
 	// metadata is a fallback when LR is absent or points back into an HLE hook.
-	const u32 expected_ret = caller_lr_valid ? caller_lr : compiled_ret_valid ? compiled_ret : caller_lr ? caller_lr : compiled_ret;
+	u32 expected_ret = caller_lr ? caller_lr : compiled_ret;
+	if (caller_lr && compiled_ret && caller_lr != compiled_ret &&
+		!is_guest_continuation(caller_lr) && is_guest_continuation(compiled_ret)) [[unlikely]]
+	{
+		expected_ret = compiled_ret;
+	}
 	if (return_pc && caller_lr && (return_pc & ~3u) != expected_ret && !entry.logged_continuation_mismatch) [[unlikely]]
 	{
 		entry.logged_continuation_mismatch = true;
@@ -2136,9 +2313,11 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 	const u32 saved_lr = static_cast<u32>(ppu.lr);
 	const u64 saved_r2 = ppu.gpr[2];
 	const u64 saved_r1 = ppu.gpr[1];
+	const bool trace_details = g_ppu_web_trace_pc.load() || g_ppu_web_watch_address.load() || !expected_ret;
+	const bool trace_stack = trace_details && saved_r1 <= u32{umax} - 128;
 	u64 frame_lr = 0;
 	u32 stack_lr = 0;
-	if (saved_r1 <= u32{umax})
+	if (trace_stack) [[unlikely]]
 	{
 		vm::try_access(static_cast<u32>(saved_r1) + 128, &frame_lr, sizeof(frame_lr), false);
 		vm::try_access(static_cast<u32>(saved_r1) + 16, &stack_lr, sizeof(stack_lr), false);
@@ -2154,81 +2333,114 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 		std::fprintf(stderr, "PPU direct HLE missing continuation: target=0x%08x fnid=0x%08x return_pc=0x%08x lr=0x%08x r1=0x%08x stack_lr=0x%08x\n",
 			target_pc, fnid, return_pc, static_cast<u32>(ppu.lr), static_cast<u32>(saved_r1), stack_lr);
 	}
-	std::array<u64, 19> saved_nonvolatile_gprs{};
-	for (u32 reg = 13; reg < 32; ++reg)
+	std::array<u64, 19> saved_nonvolatile_gprs;
+	std::memcpy(saved_nonvolatile_gprs.data(), &ppu.gpr[13], sizeof(saved_nonvolatile_gprs));
+	const u32 exec_pc = entry.exec_pc;
+	// A callback can invoke another HLE import on this thread. Keep the
+	// detailed snapshot local until this call returns, and skip it in normal play.
+	std::optional<ppu_web_direct_hle_trace_t> trace;
+	if (trace_details) [[unlikely]]
 	{
-		saved_nonvolatile_gprs[reg - 13] = ppu.gpr[reg];
-	}
-	tl_ppu_web_direct_hle_trace = {
-		.target = target_pc,
-		.fnid = fnid,
-		.lr = expected_ret,
-		.cia = ppu.cia,
-		.frame_lr = std::byteswap(frame_lr),
-		.r2_before = ppu.gpr[2],
-		.r1_before = ppu.gpr[1],
-		.r3_before = ppu.gpr[3],
-		.r4_before = ppu.gpr[4],
-		.r29_before = ppu.gpr[29],
-		.r30_before = ppu.gpr[30],
-		.r31_before = ppu.gpr[31],
-	};
-	if (saved_r1 <= u32{umax})
-	{
-		be_t<u64> toc_slot{};
-		if (vm::try_access(static_cast<u32>(saved_r1) + 40, &toc_slot, sizeof(toc_slot), false))
+		trace.emplace(ppu_web_direct_hle_trace_t{
+			.target = target_pc,
+			.fnid = fnid,
+			.lr = expected_ret,
+			.cia = ppu.cia,
+			.frame_lr = std::byteswap(frame_lr),
+			.r2_before = ppu.gpr[2],
+			.r1_before = ppu.gpr[1],
+			.r3_before = ppu.gpr[3],
+			.r4_before = ppu.gpr[4],
+			.r29_before = ppu.gpr[29],
+			.r30_before = ppu.gpr[30],
+			.r31_before = ppu.gpr[31],
+		});
+		if (trace_stack)
 		{
-			tl_ppu_web_direct_hle_trace.toc_slot_before = std::bit_cast<u64>(toc_slot);
+			be_t<u64> toc_slot{};
+			if (vm::try_access(static_cast<u32>(saved_r1) + 40, &toc_slot, sizeof(toc_slot), false))
+			{
+				trace->toc_slot_before = std::bit_cast<u64>(toc_slot);
+			}
 		}
+		tl_ppu_web_direct_hle_trace = *trace;
+		ppu_web_record_boundary(ppu, ppu_web_boundary_kind::direct_enter, target_pc, 0, exec_pc, fnid, expected_ret);
 	}
-	ppu_web_record_boundary(ppu, ppu_web_boundary_kind::direct_enter, target_pc, 0, entry.exec_pc, fnid, expected_ret);
-	ppu.cia = entry.exec_pc;
+	ppu.cia = exec_pc;
+	if (!tl_ppu_web_counters || !tl_ppu_web_counters->direct_hle_entry(ppu.id))
+		g_ppu_web_direct_hle_calls[ppu.id % g_ppu_web_direct_hle_calls.size()].value.fetch_add(1, std::memory_order_relaxed);
+	if (!is_faddr && fnid)
+		g_ppu_web_firmware_hle_call_count.fetch_add(1, std::memory_order_relaxed);
+	ppu_web_hle_transfer_scope transfer(entry.allow_transfer ? &ppu : nullptr);
+	// TLS initialization returns the guest thread pointer in R13. Other HLE
+	// calls keep it callee-saved. Read this before a callback can replace the cache slot.
+	const u32 first_restored_gpr = entry.writes_thread_pointer ? 14 : 13;
 	entry.hle_hook(ppu, {entry.opcode}, entry.op, &ppu_ret);
+	if (transfer.continuation)
+	{
+		// The hook has supplied the destination register state. Returning zero
+		// leaves the current Wasm frame and lets the dispatcher enter that state.
+		ppu.cia = transfer.continuation;
+		ppu.web_hle_actual = ppu.cia;
+		ppu.web_hle_after = ppu.cia;
+		return 0;
+	}
 	ppu.gpr[1] = saved_r1;
 	ppu.gpr[2] = saved_r2;
-	for (u32 reg = 13; reg < 32; ++reg)
-	{
-		ppu.gpr[reg] = saved_nonvolatile_gprs[reg - 13];
-	}
+	const u32 preserved_offset = first_restored_gpr - 13;
+	std::memcpy(&ppu.gpr[first_restored_gpr], saved_nonvolatile_gprs.data() + preserved_offset,
+		(32 - first_restored_gpr) * sizeof(u64));
 	ppu.lr = saved_lr;
-	tl_ppu_web_direct_hle_trace.r2_after = ppu.gpr[2];
-	tl_ppu_web_direct_hle_trace.r1_after = ppu.gpr[1];
-	tl_ppu_web_direct_hle_trace.r29_after = ppu.gpr[29];
-	tl_ppu_web_direct_hle_trace.r30_after = ppu.gpr[30];
-	tl_ppu_web_direct_hle_trace.r31_after = ppu.gpr[31];
-	if (saved_r1 <= u32{umax})
+	if (trace) [[unlikely]]
 	{
-		be_t<u64> toc_slot{};
-		if (vm::try_access(static_cast<u32>(saved_r1) + 40, &toc_slot, sizeof(toc_slot), false))
+		trace->r2_after = ppu.gpr[2];
+		trace->r1_after = ppu.gpr[1];
+		trace->r29_after = ppu.gpr[29];
+		trace->r30_after = ppu.gpr[30];
+		trace->r31_after = ppu.gpr[31];
+		if (trace_stack)
 		{
-			tl_ppu_web_direct_hle_trace.toc_slot_after = std::bit_cast<u64>(toc_slot);
+			be_t<u64> toc_slot{};
+			if (vm::try_access(static_cast<u32>(saved_r1) + 40, &toc_slot, sizeof(toc_slot), false))
+			{
+				trace->toc_slot_after = std::bit_cast<u64>(toc_slot);
+			}
 		}
+		tl_ppu_web_direct_hle_trace = *trace;
+		ppu_web_record_boundary(ppu, ppu_web_boundary_kind::direct_return, target_pc, 0, exec_pc, fnid, expected_ret, ppu.cia);
 	}
-	if (tl_ppu_web_direct_hle_trace.r29_after != tl_ppu_web_direct_hle_trace.r29_before) [[unlikely]]
-	{
-		std::fprintf(stderr, "PPU direct HLE changed r29: target=0x%08x fnid=0x%08x lr=0x%08x before=0x%016llx after=0x%016llx cia=0x%08x\n",
-			target_pc, fnid, expected_ret,
-			static_cast<unsigned long long>(tl_ppu_web_direct_hle_trace.r29_before),
-			static_cast<unsigned long long>(tl_ppu_web_direct_hle_trace.r29_after), ppu.cia);
-	}
-	ppu_web_record_boundary(ppu, ppu_web_boundary_kind::direct_return, target_pc, 0, entry.exec_pc, fnid, expected_ret, ppu.cia);
 	// A JSPI-capable HLE hook may request a suspension while still returning
 	// through this synchronous boundary. Commit the caller continuation before
 	// unwinding so resumption cannot dispatch from the HLE trampoline or PC 0.
 	const u32 actual_cia = ppu.cia;
 	ppu.web_hle_actual = actual_cia;
+	const auto state_after_call = ppu.state.load();
+	if (state_after_call & cpu_flag::again) [[unlikely]]
+	{
+		// Keep the binder's post-call CIA convention. fast_call rewinds CIA by
+		// one instruction when it snapshots a pending syscall for restore.
+		ppu.cia = exec_pc + sizeof(u32);
+		ppu.web_hle_after = ppu.cia;
+		return 0;
+	}
 	ppu.cia = expected_ret;
 	ppu.web_hle_after = ppu.cia;
-	const u32 final_state = static_cast<u32>(+ppu.state);
+	const u32 final_state = static_cast<u32>(+state_after_call);
+	const auto should_log_return = [&]
+	{
+		// A re-entrant callback can replace this slot in the import cache.
+		if (entry.target_pc != target_pc || entry.fnid != fnid || entry.generation != gen)
+			return true;
+		return !std::exchange(entry.logged_return_mismatch, true);
+	};
 	if (!final_state)
 	{
 		if (expected_ret && actual_cia != expected_ret) [[unlikely]]
 		{
-			if (!entry.logged_return_mismatch)
+			if (should_log_return())
 			{
-				entry.logged_return_mismatch = true;
 				std::fprintf(stderr, "PPU direct HLE return mismatch: target=0x%08x fnid=0x%08x exec=0x%08x expected=0x%08x actual=0x%08x\n",
-				target_pc, fnid, entry.exec_pc, expected_ret, actual_cia);
+				target_pc, fnid, exec_pc, expected_ret, actual_cia);
 			}
 			// A synchronous HLE hook may leave cia at its trampoline when it
 			// re-enters guest code. The direct-call lowering still continues at
@@ -2237,12 +2449,11 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 
 		return expected_ret;
 	}
-	if (!entry.logged_return_mismatch)
+	if (should_log_return())
 	{
-		entry.logged_return_mismatch = true;
 		std::fprintf(stderr,
 			"RPCS3 Web PPU direct HLE unwind: target=0x%08x fnid=0x%08x exec=0x%08x expected=0x%08x actual=0x%08x state=0x%x\n",
-			target_pc, fnid, entry.exec_pc, expected_ret, actual_cia, final_state);
+			target_pc, fnid, exec_pc, expected_ret, actual_cia, final_state);
 	}
 	return 0;
 }
@@ -3741,7 +3952,15 @@ void ppu_thread::cpu_task()
 				break;
 			}
 		#endif
-			cmd_pop(), fast_call(entry_func.addr, entry_func.rtoc, true);
+			cmd_pop();
+#ifdef RPCS3_WEB
+			// The preceding PRX start commands can leave CIA at the HLE
+			// return hook. The thread entry has no guest caller. As with
+			// cia_call, clear CIA so fast_call preserves the live registers
+			// on stop and rewinds an interrupted syscall for savestate.
+			cia = 0;
+#endif
+			fast_call(entry_func.addr, entry_func.rtoc, true);
 			break;
 		}
 		case ppu_cmd::hle_call:
@@ -3923,6 +4142,17 @@ void ppu_thread::cpu_wait(bs_t<cpu_flag> old)
 		return;
 	}
 
+#ifdef RPCS3_WEB
+	// A parked PPU can be scheduled and preempted again before its host
+	// worker resumes. Acknowledge the new suspension even when check_state
+	// has already called cpu_sleep for the previous one.
+	if ((old & cpu_flag::suspend) && ack_suspend.load())
+	{
+		lv2_obj::awake(this);
+		return;
+	}
+#endif
+
 	state.wait(old);
 }
 
@@ -3970,7 +4200,6 @@ extern void ppu_web_dump_last_blocks(const ppu_thread& ppu)
 {
 		std::fprintf(stderr, "RPCS3 Web PPU fatal state: id=0x%x cia=0x%08x lr=0x%08llx ctr=0x%08llx r0=0x%08llx r1=0x%08llx r2=0x%08llx r3=0x%08llx r4=0x%08llx r11=0x%08llx r12=0x%08llx r17=0x%08llx r29=0x%08llx r30=0x%08llx r31=0x%08llx\n",
 			ppu.id, ppu.cia, ppu.lr, ppu.ctr, ppu.gpr[0], ppu.gpr[1], ppu.gpr[2], ppu.gpr[3], ppu.gpr[4], ppu.gpr[11], ppu.gpr[12], ppu.gpr[17], ppu.gpr[29], ppu.gpr[30], ppu.gpr[31]);
-	extern std::string ppu_web_describe_import(u32 stub, u32 descriptor);
 	if (const std::string import = ppu_web_describe_import(ppu.web_dispatch_source, ppu.web_dispatch_r12); !import.empty())
 	{
 		std::fprintf(stderr, "RPCS3 Web PPU last import stub: pc=0x%08x %s\n", ppu.web_dispatch_source, import.c_str());
@@ -3980,11 +4209,16 @@ extern void ppu_web_dump_last_blocks(const ppu_thread& ppu)
 			ppu.gpr[5], ppu.gpr[6], ppu.gpr[7], ppu.gpr[8], ppu.gpr[9], ppu.gpr[10], ppu.gpr[13], ppu.gpr[14],
 			ppu.gpr[15], ppu.gpr[16], ppu.gpr[18], ppu.gpr[19], ppu.gpr[20], ppu.gpr[21], ppu.gpr[22], ppu.gpr[23],
 			ppu.gpr[24], ppu.gpr[25], ppu.gpr[26], ppu.gpr[27], ppu.gpr[28]);
+	if (ppu.web_hle_target)
+	{
+		std::fprintf(stderr, "RPCS3 Web PPU direct HLE state: target=0x%08x fnid=0x%08x expected=0x%08x\n",
+			ppu.web_hle_target, ppu.web_hle_fnid, ppu.web_hle_expected);
+	}
 	const auto& direct_hle = tl_ppu_web_direct_hle_trace;
 	if (direct_hle.target)
 	{
 		std::fprintf(stderr,
-			"RPCS3 Web PPU last direct HLE: target=0x%08x fnid=0x%08x lr=0x%08x frame_lr=0x%016llx cia=0x%08x r2=0x%016llx->0x%016llx r1=0x%016llx->0x%016llx r3=0x%016llx r4=0x%016llx r29=0x%016llx->0x%016llx r30=0x%016llx->0x%016llx r31=0x%016llx->0x%016llx toc40=0x%016llx->0x%016llx\n",
+			"RPCS3 Web PPU last traced HLE: target=0x%08x fnid=0x%08x lr=0x%08x frame_lr=0x%016llx cia=0x%08x r2=0x%016llx->0x%016llx r1=0x%016llx->0x%016llx r3=0x%016llx r4=0x%016llx r29=0x%016llx->0x%016llx r30=0x%016llx->0x%016llx r31=0x%016llx->0x%016llx toc40=0x%016llx->0x%016llx\n",
 			direct_hle.target, direct_hle.fnid, direct_hle.lr, static_cast<unsigned long long>(direct_hle.frame_lr), direct_hle.cia,
 			static_cast<unsigned long long>(direct_hle.r2_before), static_cast<unsigned long long>(direct_hle.r2_after),
 			static_cast<unsigned long long>(direct_hle.r1_before), static_cast<unsigned long long>(direct_hle.r1_after),
@@ -4094,10 +4328,11 @@ void ppu_thread::exec_task()
 	thread_local u32 tl_web_jit_placed = 0;
 	thread_local u32 tl_web_aot_warmup = 0;
 
-	ppu_web_execution_counters web_counters;
+	ppu_web_execution_counters web_counters(id);
 	ppu_wasm_dispatch_context web_context;
 	bool web_reported_zero_pc = false;
 	const bool web_fail_closed = ppu_web_codegen_fail_closed() != 0;
+	const bool web_profile_blocks = g_ppu_web_profile_blocks.load();
 	// The first function table index the runtime tier / whole-module recompiler may use; the host
 	// installs it before any guest code runs and the registry only grows from there.
 	const u32 web_jit_base = (ppu_web_jit_enabled() || ppu_web_auto_recomp_enabled()) ? web_hot_table_base() : 0;
@@ -4113,9 +4348,10 @@ void ppu_thread::exec_task()
 		web_trace_extra_pcs[i] = g_ppu_web_trace_extra_pcs[i];
 	}
 	const u32 web_trace_match = g_ppu_web_watch_address;
+	const auto trace_end = web_trace_extra_pcs + web_trace_extra_count;
 	const auto web_is_trace_pc = [&](u32 pc)
 	{
-		return web_trace_pc == pc || std::find(std::begin(web_trace_extra_pcs), std::end(web_trace_extra_pcs), pc) != std::end(web_trace_extra_pcs);
+		return (web_trace_pc && web_trace_pc == pc) || std::find(web_trace_extra_pcs, trace_end, pc) != trace_end;
 	};
 	const auto web_trace_read32 = [](u64 addr) -> u32
 	{
@@ -4123,6 +4359,8 @@ void ppu_thread::exec_task()
 			? static_cast<u32>(vm::read32(static_cast<u32>(addr))) : 0;
 	};
 	const bool web_has_trace = web_delay_pc || web_trace_pc || web_trace_extra_count;
+	const bool web_record_compiled_history = web_has_trace || web_trace_match || g_ppu_web_boundary_history.load();
+	const u32 web_descriptor_publish_pc = g_ppu_web_descriptor_publish_pc.load();
 	u32 cached_page_idx = 0xffff'ffffu;
 	ppu_web_dispatch_page* cached_page = nullptr;
 	g_ppu_web_last_pc = cia;
@@ -4290,9 +4528,19 @@ void ppu_thread::exec_task()
 							next_context.gpr11_write_value = web_context.gpr11_write_value;
 							web_context = next_context;
 						}
-						ppu_web_note_block(aot_index, web_instruction_pc);
-						ppu_web_record_dispatch_state(*this, 4, web_instruction_pc, web_instruction_pc, aot_index);
-						ppu_web_record_boundary(*this, ppu_web_boundary_kind::compiled, web_instruction_pc, aot_index, web_dispatch_source);
+						if (web_profile_blocks) [[unlikely]]
+						{
+							ppu_web_note_block(aot_index, web_instruction_pc);
+						}
+						if (web_record_compiled_history) [[unlikely]]
+						{
+							ppu_web_record_dispatch_state(*this, 4, web_instruction_pc, web_instruction_pc, aot_index);
+							ppu_web_record_boundary(*this, ppu_web_boundary_kind::compiled, web_instruction_pc, aot_index, web_dispatch_source);
+						}
+						else if (web_descriptor_publish_pc && web_descriptor_publish_pc == web_instruction_pc) [[unlikely]]
+						{
+							ppu_web_record_boundary(*this, ppu_web_boundary_kind::compiled, web_instruction_pc, aot_index, web_dispatch_source);
+						}
 						const u64 entry_seg0 = ppu_web_dispatch_seg0_fast(web_instruction_pc >> 16);
 						if (web_is_trace_pc(web_instruction_pc))
 						{
@@ -4420,7 +4668,7 @@ void ppu_thread::exec_task()
 							}
 							if (aot_index) break;
 							if (!vm::check_addr<4>(web_instruction_pc, vm::page_executable)) [[unlikely]] break;
-							if (web_instruction_pc < ppu_web_used_span)
+							if (web_profile_blocks && web_instruction_pc < ppu_web_used_span)
 							{
 								auto& word = g_ppu_web_address_used[(web_instruction_pc / 4) / 64];
 								const u64 bit = 1ull << ((web_instruction_pc / 4) % 64);
@@ -4458,7 +4706,7 @@ void ppu_thread::exec_task()
 				}
 			}
 		}
-		if (web_instruction_pc < ppu_web_used_span)
+		if (web_profile_blocks && web_instruction_pc < ppu_web_used_span)
 		{
 			auto& word = g_ppu_web_address_used[(web_instruction_pc / 4) / 64];
 			const u64 bit = 1ull << ((web_instruction_pc / 4) % 64);
@@ -4531,6 +4779,10 @@ void ppu_thread::exec_task()
 
 ppu_thread::~ppu_thread()
 {
+#ifdef RPCS3_WEB
+	if (libnet_resolver_result)
+		vm::dealloc(libnet_resolver_result, vm::main);
+#endif
 }
 
 ppu_thread::ppu_thread(const ppu_thread_params& param, std::string_view name, u32 _prio, int detached)
@@ -4665,6 +4917,17 @@ ppu_thread::ppu_thread(utils::serial& ar)
 
 	serialize_common(ar);
 
+#ifdef RPCS3_WEB
+	// The HLE return hook advances CIA before setting the return state, which
+	// is transient and is not serialized. Re-enter the hook if a checkpoint
+	// captured that boundary before fast_call consumed the return state.
+	const u32 return_hook = g_fxo->get<ppu_function_manager>().func_addr(1, true);
+	if (return_hook && cia == return_hook + sizeof(u32) && lr == return_hook)
+	{
+		cia = return_hook;
+	}
+#endif
+
 	// Restore jm_mask
 	jm_mask = nj ? 0x7F800000 : 0x7fff'ffff;
 
@@ -4771,11 +5034,34 @@ ppu_thread::ppu_thread(utils::serial& ar)
 
 				+[](ppu_thread& ppu, ppu_opcode_t, be_t<u32>*, ppu_intrp_func*)
 				{
-					const u32 op = vm::read32(ppu.cia);
-					const auto& table = g_fxo->get<ppu_interpreter_rt>();
+#ifdef RPCS3_WEB
+					// The subsequent fast_call owns the return hook. Running it here
+					// advances CIA into the descriptor after the hook.
+					if (ppu.cia == g_fxo->get<ppu_function_manager>().func_addr(1, true)) return;
+#endif
+					const auto instruction = vm::_ptr<u32>(ppu.cia);
+					const u32 op = *instruction;
 					ppu.loaded_from_savestate = true;
 					ppu.prio.raw().preserve_bit = 1;
-					table.decode(op)(ppu, {op}, vm::_ptr<u32>(ppu.cia), &ppu_ret);
+#ifdef RPCS3_WEB
+					const auto* page = ppu_web_dispatch_page_fast(ppu.cia >> 16);
+					if (const auto hook = page ? page->hook_raw((ppu.cia & 0xffff) / sizeof(u32)) : nullptr)
+					{
+						hook(ppu, {op}, instruction, &ppu_ret);
+					}
+					else if (op == ppu_instructions::SC(0))
+					{
+						ppu_execute_syscall(ppu, ppu.gpr[11]);
+					}
+					else if (g_web_strict_aot)
+					{
+						fmt::throw_exception("PPU AOT fail-closed: no restore hook at guest PC 0x%08x", ppu.cia);
+					}
+					else
+#endif
+					{
+						g_fxo->get<ppu_interpreter_rt>().decode(op)(ppu, {op}, instruction, &ppu_ret);
+					}
 					ppu.prio.raw().preserve_bit = 0;
 
 					ppu.optional_savestate_state->clear(); // Reset to writing state
@@ -4787,6 +5073,15 @@ ppu_thread::ppu_thread(utils::serial& ar)
 		}
 
 		queue_intr_entry();
+#ifdef RPCS3_WEB
+		// An idle interrupt thread has already returned from its callback.
+		// Its next command comes from the RSX or interrupt service. Replaying
+		// the return hook as a thread entry puts it back to sleep on wakeup.
+		if (is_interrupt_thread && return_hook && cia == return_hook && lr == return_hook)
+		{
+			break;
+		}
+#endif
 		cmd_push({ppu_cmd::cia_call, 0});
 		break;
 	}

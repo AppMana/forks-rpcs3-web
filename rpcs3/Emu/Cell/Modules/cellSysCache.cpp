@@ -177,15 +177,15 @@ error_code cellSysCacheClear()
 
 error_code cellSysCacheMount(vm::ptr<CellSysCacheParam> param)
 {
-	cellSysutil.notice("cellSysCacheMount(param=*0x%x ('%s'))", param, param.ptr(&CellSysCacheParam::cacheId));
-
-	auto& cache = g_fxo->get<syscache_info>();
-
 	if (!param)
 	{
+		cellSysutil.notice("cellSysCacheMount(param=nullptr)");
 		return CELL_SYSCACHE_ERROR_PARAM;
 	}
 
+	cellSysutil.notice("cellSysCacheMount(param=*0x%x ('%s'))", param, param.ptr(&CellSysCacheParam::cacheId));
+
+	auto& cache = g_fxo->get<syscache_info>();
 	std::string cache_name;
 
 	ensure(vm::read_string(param.ptr(&CellSysCacheParam::cacheId).addr(), sizeof(param->cacheId), cache_name), "Access violation");
@@ -263,6 +263,6 @@ error_code cellSysCacheMount(vm::ptr<CellSysCacheParam> param)
 
 extern void cellSysutil_SysCache_init()
 {
-	REG_FUNC(cellSysutil, cellSysCacheMount);
+	REG_FUNC(cellSysutil, cellSysCacheMount).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellSysutil, cellSysCacheClear);
 }

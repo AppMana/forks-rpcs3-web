@@ -3,6 +3,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { loadPpuAotBundle } from "../public/rpcs3-ppu-aot-table.mjs";
+
+it("identifies the manifest URL when a PPU bundle serves an HTML fallback", async () => {
+  const manifestUrl = "data:text/html,<!doctype html>";
+  await expect(loadPpuAotBundle({ mainMemory: new WebAssembly.Memory({ initial: 1 }), manifestUrl }))
+    .rejects.toThrow(`PPU AOT manifest is not valid JSON at ${manifestUrl}`);
+});
 
 describe("PPU LLVM WebAssembly AOT pipeline", () => {
   it("emits an instantiable shared-memory wasm32 module", () => {

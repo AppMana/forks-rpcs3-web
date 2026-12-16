@@ -151,6 +151,61 @@ fallback:
   assert.match(readFileSync(output, 'utf8'), /call i32 @__hle_call_fnid/);
 });
 
+test('guest VM helpers can alias memory visible to compiled code before region lowering', () => {
+  const input = join(scratch, 'guest-helper-effects.ll'), output = join(scratch, 'guest-helper-effects-out.ll');
+  writeFileSync(input, `declare void @rpcs3_web_vm_write64_raw(i32, i64) memory(inaccessiblemem: readwrite)
+define void @test(ptr %memory, i32 %addr, i64 %value) {
+  call void @rpcs3_web_vm_write64_raw(i32 %addr, i64 %value)
+  store volatile i64 %value, ptr %memory, align 8
+  ret void
+}
+`);
+  execFileSync(tool, [input, output, '--stubs-only'], { encoding: 'utf8' });
+  const lowered = readFileSync(output, 'utf8');
+  assert.doesNotMatch(lowered, /inaccessiblemem/);
+  assert.match(lowered, /store volatile i64/);
+});
+
+test('direct HLE targets stay attached to their own exit in a multi-exit PPU function', () => {
+  const input = join(scratch, 'hle-independent-exits.ll'), output = join(scratch, 'hle-independent-exits-out.ll');
+  const contextFields = Array.from({ length: 167 }, () => 'i64').join(', ');
+  writeFileSync(input, `%context_t = type { ${contextFields} }
+declare i32 @__hle_call_fnid(ptr, i32, i32, i32)
+declare void @__0xb1da6c(ptr, ptr, i64, ptr, i64, i64, i64)
+define void @__0x608214(ptr %0, ptr noalias %1, i64 %2, ptr %3, i64 %4, i64 %5, i64 %6) {
+entry:
+  %condition = icmp eq i64 %2, 0
+  br i1 %condition, label %import, label %other
+import:
+  musttail call void @__0xb1da6c(ptr %0, ptr %1, i64 %2, ptr %3, i64 %4, i64 %5, i64 %6)
+  ret void
+other:
+  %predicate = icmp eq i64 %4, 0
+  br i1 %predicate, label %slot, label %fallback
+slot:
+  br label %dynamic
+dynamic:
+  musttail call void %3(ptr %0, ptr %1, i64 %2, ptr %3, i64 %4, i64 %5, i64 %6)
+  ret void
+fallback:
+  %cia = getelementptr %context_t, ptr %1, i32 0, i32 166
+  store i32 512, ptr %cia, align 4
+  ret void
+}
+`);
+  const report = JSON.parse(execFileSync(tool, [
+    input, output, '--stubs-only', '--stub', 'b1da6c:c6c7a0:1bc200f4',
+  ], { encoding: 'utf8' }));
+  assert.equal(report.stubCalls, 1);
+  const lowered = readFileSync(output, 'utf8');
+  assert.match(lowered, /import:[\s\S]*?call i32 @__hle_call_fnid/);
+  assert.match(lowered, /call i32 @__hle_call_fnid\([^\n]*\)\n\s*%hle_ok = icmp/);
+  assert.match(lowered, /import_table_bounds:[^\n]*\n\s*%[^\n]*load i32, ptr %3/);
+  assert.match(lowered, /import_table_bounds:[\s\S]*?icmp uge i32[\s\S]*?icmp ult i32[\s\S]*?label %hle_c, label %hle_x/);
+  assert.match(lowered, /dynamic:[^\n]*\n\s*musttail call void %3/);
+  assert.match(lowered, /fallback:[\s\S]*?store i32 512/);
+});
+
 test('self import stubs lower after large dispatch fallback canonicalization', () => {
   const input = join(scratch, 'hle-self-stub.ll'), output = join(scratch, 'hle-self-stub-out.ll');
   const contextFields = Array.from({ length: 167 }, () => 'i64').join(', ');
@@ -195,7 +250,7 @@ fallback:
   assert.match(lowered, /call i32 @__hle_call_fnid/);
 });
 
-test('self import stubs lower with the page-test dispatch CFG', () => {
+test('a self import stub retries with the caller context after a page-test miss', () => {
   const input = join(scratch, 'hle-self-page-cfg.ll'), output = join(scratch, 'hle-self-page-cfg-out.ll');
   const contextFields = Array.from({ length: 167 }, () => 'i64').join(', ');
   writeFileSync(input, `%context_t = type { ${contextFields} }
@@ -215,7 +270,8 @@ call:
 fallback:
   %unused_dispatch = phi i32 [ 0, %no_page ], [ %index, %have_page ]
   %cia = getelementptr %context_t, ptr %1, i32 0, i32 166
-  store i32 11656972, ptr %cia, align 4
+  %callee_pc = trunc i64 %6 to i32
+  store i32 %callee_pc, ptr %cia, align 4
   %r0 = getelementptr %context_t, ptr %1, i32 0, i32 3
   store i64 %4, ptr %r0, align 8
   %r1 = getelementptr %context_t, ptr %1, i32 0, i32 4
@@ -232,6 +288,7 @@ fallback:
   ], { encoding: 'utf8' }));
   assert.equal(report.stubCalls, 1);
   const lowered = readFileSync(output, 'utf8');
+  assert.match(lowered, /getelementptr inbounds %context_t, ptr %1, i32 0, i32 166\n\s+store i32 11656972, ptr/);
   assert.match(lowered, /call i32 @__hle_call_fnid/);
   assert.match(lowered, /musttail call void %fn/);
 });

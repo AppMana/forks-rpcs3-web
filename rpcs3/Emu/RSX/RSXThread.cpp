@@ -117,6 +117,10 @@ bool serialize<rsx::rsx_iomap_table>(utils::serial& ar, rsx::rsx_iomap_table& o)
 	return true;
 }
 
+#ifdef RPCS3_WEB
+extern atomic_t<u32> g_ppu_web_watch_address;
+#endif
+
 namespace rsx
 {
 	std::function<bool(u32 addr, bool is_writing)> g_access_violation_handler;
@@ -2574,7 +2578,7 @@ namespace rsx
 
 		if (info.emu_flip)
 		{
-			if (utils::frame_timing::note_flip())
+			if (utils::frame_timing::note_flip(vblank_count.load()))
 			{
 				g_user_asked_for_frame_capture = true;
 				rsx_log.notice("Benchmark requested RSX capture at guest flip %u", utils::frame_timing::capture_frame);
@@ -3009,6 +3013,18 @@ namespace rsx
 			result += '\n';
 		}
 	}
+
+#ifdef RPCS3_WEB
+	void thread::trace_memory_transfer(const char* engine, u32 src, u32 src_size, u32 dst, u32 dst_size, u32 src_pitch, u32 dst_pitch)
+	{
+		const u32 watch = g_ppu_web_watch_address.load();
+		if (watch && (watch - src < src_size || watch - dst < dst_size))
+		{
+			std::fprintf(stderr, "RPCS3 Web RSX transfer watch: engine=%s src=0x%08x size=0x%x pitch=0x%x dst=0x%08x size=0x%x pitch=0x%x watch=0x%08x\n",
+				engine, src, src_size, src_pitch, dst, dst_size, dst_pitch, watch);
+		}
+	}
+#endif
 
 	flags32_t thread::read_barrier(u32 memory_address, u32 memory_range, bool unconditional)
 	{
@@ -3495,6 +3511,10 @@ namespace rsx
 
 			if (requested_vsync && (exit || vblank_at_flip == vblank_count))
 			{
+				if (exit && utils::frame_timing::enabled.load(std::memory_order_relaxed))
+				{
+					flip_vblank_wait_started = utils::frame_timing::now_us();
+				}
 				// Not yet signaled, handle it later
 				async_flip_requested |= flip_request::emu_requested;
 				async_flip_buffer = buffer;
@@ -3506,6 +3526,11 @@ namespace rsx
 		else
 		{
 			flip_notification_count = 1;
+		}
+
+		if (const double start = std::exchange(flip_vblank_wait_started, 0.0))
+		{
+			utils::frame_timing::add_phase_us(utils::frame_timing::phase::flip_vblank_wait, utils::frame_timing::now_us() - start);
 		}
 
 		int_flip_index += flip_notification_count;

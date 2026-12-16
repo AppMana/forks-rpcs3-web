@@ -189,11 +189,14 @@ static int run_spu_group(void)
 	memset(results, 0, sizeof(worker_result) * count);
 	memset(pages, 0, 16384);
 	memset(atomic_counter, 0, 128);
-	uint8_t* spans[count] = {pages + 4096 - 64, pages + 12288 - 64};
+	uint8_t* spans[count] = {pages + 4096 - 64, pages + 12288 + 64};
 	for (uint32_t rank = 0; rank < count; rank++)
 	{
 		for (uint32_t index = 0; index < span_size; index++) spans[rank][index] = (uint8_t)(index + rank * 29);
 		args[rank].data_ea = EA(spans[rank]);
+#ifdef RPCS3_FIXTURE_SPU_DMA_FAULT
+		if (rank == 0) args[rank].data_ea = 0x3f800000;
+#endif
 		args[rank].atomic_ea = EA(atomic_counter);
 		args[rank].result_ea = EA(&results[rank]);
 		args[rank].rank = rank;
@@ -216,6 +219,8 @@ static int run_spu_group(void)
 	for (uint32_t rank = 0; rank < count; rank++)
 	{
 		uint32_t* words = (uint32_t*)spans[rank];
+		for (uint32_t index = 0; index < span_size; index++)
+			result |= spans[rank][span_size + index] != (uint8_t)(index ^ 0xa5);
 		const uint32_t delta = rank + 7 + rank;
 		for (uint32_t index = 0; index < 4; index++)
 		{
@@ -259,9 +264,16 @@ int main(int argc, char** argv)
 {
 	printf("RPCS3-DISPATCH/1 BEGIN\n");
 	fflush(stdout);
-	if (!run_ppu() || !run_spu_group()) return 1;
+#ifndef RPCS3_FIXTURE_SPU_ONLY
+	if (!run_ppu()) return 1;
+#endif
+	if (!run_spu_group()) return 1;
 	if (argc > 1 && strcmp(argv[1], "--raw-spu") == 0 && !run_raw_spu()) return 1;
+#ifdef RPCS3_FIXTURE_SPU_ONLY
+	printf("RPCS3-DISPATCH/1 PASS spu-dma\n");
+#else
 	printf("RPCS3-DISPATCH/1 PASS %016llx\n", (unsigned long long)aggregate);
+#endif
 	fflush(stdout);
 	return 0;
 }

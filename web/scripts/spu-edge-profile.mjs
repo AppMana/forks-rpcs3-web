@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { programExports } from '../public/rpcs3-spu-aot-table.mjs';
 
 function counts(snapshot) {
   if (snapshot?.error || snapshot?.report?.schemaVersion !== 1) throw new Error('missing or unsupported edge snapshot');
@@ -51,14 +52,13 @@ export function loadEdgeProfile(report, directory) {
   if (!manifestUrl) throw new Error('bundle manifest does not match recorded artifact');
   const manifest = JSON.parse(bytes);
   const spans = report.edgeWindow?.end?.report?.spans;
-  if (![2, 3].includes(manifest.chainAbi) || !spans || spans.length !== manifest.parts.length) throw new Error('edge profile requires matching ABI 2/3 bundle ownership');
+  if (![2, 3, 4, 5].includes(manifest.chainAbi) || !spans || spans.length !== manifest.parts.length) throw new Error('edge profile requires matching bundle ownership with edge sampling support');
   const entries = new Map();
   for (const [partIndex, part] of manifest.parts.entries()) {
     const wasm = readFileSync(join(directory, part.url));
     const digest = hash(wasm);
     if (part.sha256 !== digest || report.artifacts[new URL(part.url, manifestUrl).href] !== digest) throw new Error(`part identity mismatch: ${part.url}`);
-    const names = WebAssembly.Module.exports(new WebAssembly.Module(wasm))
-      .filter(e => e.kind === 'function' && /^__spu-0x[0-9a-f]+-/i.test(e.name)).map(e => e.name);
+    const names = programExports(new WebAssembly.Module(wasm));
     const span = spans[partIndex];
     if (span.end - span.begin !== names.length) throw new Error('program ownership span does not match bundle exports');
     for (const [offset, symbol] of names.entries()) {

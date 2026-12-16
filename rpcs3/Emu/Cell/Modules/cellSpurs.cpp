@@ -3,6 +3,9 @@
 #include "Emu/system_config.h"
 #include "Emu/Memory/vm_reservation.h"
 #include "Emu/Cell/PPUModule.h"
+#ifdef RPCS3_WEB
+#include "Emu/Cell/PPUAnalyser.h"
+#endif
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/lv2/sys_lwmutex.h"
 #include "Emu/Cell/lv2/sys_lwcond.h"
@@ -12,8 +15,13 @@
 #include "Emu/Cell/lv2/sys_process.h"
 #include "Emu/Cell/lv2/sys_semaphore.h"
 #include "Emu/Cell/lv2/sys_event.h"
+#include "Emu/Cell/lv2/sys_event_flag.h"
 #include "sysPrxForUser.h"
 #include "cellSpurs.h"
+#include "Loader/ELF.h"
+
+extern error_code sys_spu_image_import(ppu_thread&, vm::ptr<sys_spu_image>, u32, u32);
+s32 cellSpursFinalize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs);
 
 #include "util/asm.hpp"
 #include "util/v128.hpp"
@@ -182,7 +190,7 @@ namespace _spurs
 	s32 attach_lv2_eq(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 queue, vm::ptr<u8> port, s32 isDynamic, bool spursCreated);
 
 	// Detach an LV2 event queue from the SPURS instance
-	s32 detach_lv2_eq(vm::ptr<CellSpurs> spurs, u8 spuPort, bool spursCreated);
+	s32 detach_lv2_eq(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u8 spuPort, bool spursCreated);
 
 	// Wait until a workload in the SPURS instance becomes ready
 	void handler_wait_ready(ppu_thread& ppu, vm::ptr<CellSpurs> spurs);
@@ -191,7 +199,7 @@ namespace _spurs
 	void handler_entry(ppu_thread& ppu, vm::ptr<CellSpurs> spurs);
 
 	// Create the SPURS handler thread
-	s32 create_handler(vm::ptr<CellSpurs> spurs, u32 ppuPriority);
+	s32 create_handler(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 ppuPriority, u32 entry);
 
 	// Invoke event handlers
 	s32 invoke_event_handlers(ppu_thread& ppu, vm::ptr<CellSpurs::EventPortMux> eventPortMux);
@@ -203,7 +211,7 @@ namespace _spurs
 	void event_helper_entry(ppu_thread& ppu, vm::ptr<CellSpurs> spurs);
 
 	// Create the SPURS event helper thread
-	s32 create_event_helper(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 ppuPriority);
+	s32 create_event_helper(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 ppuPriority, u32 entry);
 
 	// Initialise the event port multiplexor structure
 	void init_event_port_mux(vm::ptr<CellSpurs::EventPortMux> eventPortMux, u8 spuPort, u32 eventPort, u32 unknown);
@@ -224,7 +232,7 @@ namespace _spurs
 	s32 join_handler_thread(ppu_thread& ppu, vm::ptr<CellSpurs> spurs);
 
 	// Initialise SPURS
-	s32 initialize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 revision, u32 sdkVersion, s32 nSpus, s32 spuPriority, s32 ppuPriority, u32 flags, vm::cptr<char> prefix, u32 prefixSize, u32 container, vm::cptr<u8> swlPriority, u32 swlMaxSpu, u32 swlIsPreem);
+	s32 initialize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 revision, u32 sdkVersion, s32 nSpus, s32 spuPriority, s32 ppuPriority, u32 flags, vm::cptr<char> prefix, u32 prefixSize, u32 container, vm::cptr<u8> swlPriority, u32 swlMaxSpu, u32 swlIsPreem, bool with_firmware = false);
 }
 
 //
@@ -361,7 +369,7 @@ s32 cellSpursLookUpTasksetAddress(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm:
 namespace _spurs
 {
 	// Create task
-	s32 create_task(vm::ptr<CellSpursTaskset> taskset, vm::ptr<u32> task_id, vm::cptr<void> elf, vm::cptr<void> context, u32 size, vm::ptr<CellSpursTaskLsPattern> ls_pattern, vm::ptr<CellSpursTaskArgument> arg);
+	s32 create_task(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset, u32& task_id, vm::cptr<void> elf, vm::cptr<void> context, u32 size, vm::cptr<CellSpursTaskLsPattern> ls_pattern, vm::cptr<CellSpursTaskArgument> arg);
 
 	// Start task
 	s32 task_start(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset, u32 taskId);
@@ -462,7 +470,7 @@ namespace _spurs
 
 	s32 create_job_chain(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<CellSpursJobChain> jobChain, vm::cptr<u64> jobChainEntry, u16 sizeJob
 		, u16 maxGrabbedJob, vm::cptr<u8[8]> prio, u32 maxContention, b8 autoReadyCount
-		, u32 tag1, u32 tag2, u32 HaltOnError, vm::cptr<char> name, u32 param_13, u32 param_14);
+		, u32 tag1, u32 tag2, u32 haltOnError, vm::cptr<char> name, [[maybe_unused]] bool withAttribute);
 
 }
 
@@ -518,10 +526,11 @@ s32 _spurs::create_lv2_eq(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32
 		return rc;
 	}
 
-	if (_spurs::attach_lv2_eq(ppu, spurs, *queueId, port, 1, true))
+	if (const s32 rc = _spurs::attach_lv2_eq(ppu, spurs, *queueId, port, 1, true))
 	{
 		sys_event_queue_destroy(ppu, *queueId, SYS_EVENT_QUEUE_DESTROY_FORCE);
 		static_cast<void>(ppu.test_stopped());
+		return rc;
 	}
 
 	return CELL_OK;
@@ -544,29 +553,25 @@ s32 _spurs::attach_lv2_eq(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 queue, 
 		return CELL_SPURS_CORE_ERROR_STAT;
 	}
 
-	u8 _port     = 0x3f;
-	u64 portMask = 0;
+	u64 port_mask = ~0ull << 16;
 
 	if (isDynamic == 0)
 	{
-		_port = *port;
-		if (_port > 0x3f)
+		const u8 requested_port = *port;
+		if (requested_port > 0x3f)
 		{
 			return CELL_SPURS_CORE_ERROR_INVAL;
 		}
 
-		if (_spurs::get_sdk_version() >= 0x180000 && _port > 0xf)
+		if (_spurs::get_sdk_version() >= 0x180000 && requested_port > 0xf)
 		{
 			return CELL_SPURS_CORE_ERROR_PERM;
 		}
+		port_mask = 1ull << requested_port;
 	}
 
-	for (u32 i = isDynamic ? 0x10 : _port; i <= _port; i++)
-	{
-		portMask |= 1ull << (i);
-	}
-
-	if (s32 res = sys_spu_thread_group_connect_event_all_threads(ppu, spurs->spuTG, queue, portMask, port))
+	vm::var<u8> selected_port;
+	if (s32 res = sys_spu_thread_group_connect_event_all_threads(ppu, spurs->spuTG, queue, port_mask, selected_port))
 	{
 		if (res + 0u == CELL_EISCONN)
 		{
@@ -576,15 +581,21 @@ s32 _spurs::attach_lv2_eq(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 queue, 
 		return res;
 	}
 
+	const u8 connected_port = *selected_port;
+	vm::write8(port.addr(), connected_port);
 	if (!spursCreated)
 	{
-		spurs->spuPortBits |= 1ull << *port;
+		ppu.state += cpu_flag::wait;
+		vm::reservation_op<true>(ppu, spurs.ptr(&CellSpurs::spuPortBits), [&](atomic_be_t<u64>& ports)
+		{
+			ports |= 1ull << connected_port;
+		});
 	}
 
 	return CELL_OK;
 }
 
-s32 _spurs::detach_lv2_eq(vm::ptr<CellSpurs> spurs, u8 spuPort, bool spursCreated)
+s32 _spurs::detach_lv2_eq(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u8 spuPort, bool spursCreated)
 {
 	if (!spurs)
 	{
@@ -608,11 +619,20 @@ s32 _spurs::detach_lv2_eq(vm::ptr<CellSpurs> spurs, u8 spuPort, bool spursCreate
 
 	if (!spursCreated)
 	{
-		if (!spurs->spuPortBits.bit_test_reset(spuPort) && _spurs::get_sdk_version() >= 0x180000)
+		const bool allow_unregistered = _spurs::get_sdk_version() < 0x180000;
+		ppu.state += cpu_flag::wait;
+		const bool detached = vm::reservation_op<true>(ppu, spurs.ptr(&CellSpurs::spuPortBits), [&](atomic_be_t<u64>& ports)
+		{
+			return ports.bit_test_reset(spuPort) || allow_unregistered;
+		});
+		if (!detached)
 		{
 			return CELL_SPURS_CORE_ERROR_SRCH;
 		}
 	}
+
+	if (const auto result = sys_spu_thread_group_disconnect_event_all_threads(ppu, spurs->spuTG, spuPort); result != CELL_OK)
+		cellSpurs.error("SPURS event queue detach failed (spuPort=%u, error=%s)", spuPort, result);
 
 	return CELL_OK;
 }
@@ -733,26 +753,18 @@ void _spurs::handler_entry(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 	}
 }
 
-s32 _spurs::create_handler(vm::ptr<CellSpurs> /*spurs*/, u32 /*ppuPriority*/)
+static s32 create_spurs_handler_thread(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 ppu_priority,
+	vm::ptr<u64> id, u32 entry, u32 stack_size, const char* suffix)
 {
-	struct handler_thread : ppu_thread
-	{
-		using ppu_thread::ppu_thread;
+	auto name = vm::make_str(std::string(spurs->prefix, spurs->prefixSize) + suffix);
+	return sys_ppu_thread_create(ppu, id, entry, spurs.addr(), ppu_priority, stack_size, SYS_PPU_THREAD_CREATE_JOINABLE, +name);
+}
 
-		void non_task()
-		{
-			//BIND_FUNC(_spurs::handler_entry)(*this);
-		}
-	};
-
-	// auto eht = idm::make_ptr<ppu_thread, handler_thread>(std::string(spurs->prefix, spurs->prefixSize) + "SpursHdlr0", ppuPriority, 0x4000);
-
-	// spurs->ppu0 = eht->id;
-
-	// eht->gpr[3] = spurs.addr();
-	// eht->run();
-
-	return CELL_OK;
+s32 _spurs::create_handler(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 ppuPriority, u32 entry)
+{
+	if (!entry)
+		return CELL_OK;
+	return create_spurs_handler_thread(ppu, spurs, ppuPriority, spurs.ptr(&CellSpurs::ppu0), entry, 0x4000, "SpursHdlr0");
 }
 
 s32 _spurs::invoke_event_handlers(ppu_thread& ppu, vm::ptr<CellSpurs::EventPortMux> eventPortMux)
@@ -904,7 +916,7 @@ void _spurs::event_helper_entry(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 	}
 }
 
-s32 _spurs::create_event_helper(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 /*ppuPriority*/)
+s32 _spurs::create_event_helper(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 ppuPriority, u32 entry)
 {
 	if (s32 rc = _spurs::create_lv2_eq(ppu, spurs, spurs.ptr(&CellSpurs::eventQueue), spurs.ptr(&CellSpurs::spuPort), 0x2A, sys_event_queue_attribute_t{SYS_SYNC_PRIORITY, SYS_PPU_QUEUE, {"_spuPrv\0"_u64}}))
 	{
@@ -913,7 +925,7 @@ s32 _spurs::create_event_helper(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 /
 
 	if (sys_event_port_create(ppu, spurs.ptr(&CellSpurs::eventPort), SYS_EVENT_PORT_LOCAL, SYS_EVENT_PORT_NO_NAME))
 	{
-		if (_spurs::detach_lv2_eq(spurs, spurs->spuPort, true))
+		if (_spurs::detach_lv2_eq(ppu, spurs, spurs->spuPort, true))
 		{
 			return CELL_SPURS_CORE_ERROR_AGAIN;
 		}
@@ -926,7 +938,7 @@ s32 _spurs::create_event_helper(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 /
 	{
 		sys_event_port_destroy(ppu, spurs->eventPort);
 
-		if (_spurs::detach_lv2_eq(spurs, spurs->spuPort, true))
+		if (_spurs::detach_lv2_eq(ppu, spurs, spurs->spuPort, true))
 		{
 			return CELL_SPURS_CORE_ERROR_STAT;
 		}
@@ -935,37 +947,17 @@ s32 _spurs::create_event_helper(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 /
 		return CELL_SPURS_CORE_ERROR_STAT;
 	}
 
-	struct event_helper_thread : ppu_thread
-	{
-		using ppu_thread::ppu_thread;
+	const s32 rc = entry ? create_spurs_handler_thread(ppu, spurs, ppuPriority, spurs.ptr(&CellSpurs::ppu1), entry, 0x8000, "SpursHdlr1")
+		: static_cast<s32>(CELL_SPURS_CORE_ERROR_STAT);
+	if (!rc)
+		return CELL_OK;
 
-		void non_task()
-		{
-			//BIND_FUNC(_spurs::event_helper_entry)(*this);
-		}
-	};
-
-	//auto eht = idm::make_ptr<ppu_thread, event_helper_thread>(std::string(spurs->prefix, spurs->prefixSize) + "SpursHdlr1", ppuPriority, 0x8000);
-
-	//if (!eht)
-	{
-		sys_event_port_disconnect(ppu, spurs->eventPort);
-		sys_event_port_destroy(ppu, spurs->eventPort);
-
-		if (_spurs::detach_lv2_eq(spurs, spurs->spuPort, true))
-		{
-			return CELL_SPURS_CORE_ERROR_STAT;
-		}
-
-		sys_event_queue_destroy(ppu, spurs->eventQueue, SYS_EVENT_QUEUE_DESTROY_FORCE);
+	sys_event_port_disconnect(ppu, spurs->eventPort);
+	sys_event_port_destroy(ppu, spurs->eventPort);
+	if (_spurs::detach_lv2_eq(ppu, spurs, spurs->spuPort, true))
 		return CELL_SPURS_CORE_ERROR_STAT;
-	}
-
-	// eht->gpr[3] = spurs.addr();
-	// eht->run();
-
-	// spurs->ppu1 = eht->id;
-	return CELL_OK;
+	sys_event_queue_destroy(ppu, spurs->eventQueue, SYS_EVENT_QUEUE_DESTROY_FORCE);
+	return rc;
 }
 
 void _spurs::init_event_port_mux(vm::ptr<CellSpurs::EventPortMux> eventPortMux, u8 spuPort, u32 eventPort, u32 unknown)
@@ -1037,7 +1029,7 @@ s32 _spurs::stop_event_helper(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 
 	ensure(sys_event_port_disconnect(ppu, spurs->eventPort) == 0);
 	ensure(sys_event_port_destroy(ppu, spurs->eventPort) == 0);
-	ensure(_spurs::detach_lv2_eq(spurs, spurs->spuPort, true) == 0);
+	ensure(_spurs::detach_lv2_eq(ppu, spurs, spurs->spuPort, true) == 0);
 	ensure(sys_event_queue_destroy(ppu, spurs->eventQueue, SYS_EVENT_QUEUE_DESTROY_FORCE) == 0);
 
 	return CELL_OK;
@@ -1065,7 +1057,11 @@ s32 _spurs::join_handler_thread(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 	return CELL_OK;
 }
 
-s32 _spurs::initialize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 revision, u32 sdkVersion, s32 nSpus, s32 spuPriority, s32 ppuPriority, u32 flags, vm::cptr<char> prefix, u32 prefixSize, u32 container, vm::cptr<u8> swlPriority, u32 swlMaxSpu, u32 swlIsPreem)
+#ifdef RPCS3_WEB
+std::atomic<u32> g_spurs_hle_initializations{0};
+#endif
+
+s32 _spurs::initialize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 revision, u32 sdkVersion, s32 nSpus, s32 spuPriority, s32 ppuPriority, u32 flags, vm::cptr<char> prefix, u32 prefixSize, u32 container, vm::cptr<u8> swlPriority, u32 swlMaxSpu, u32 swlIsPreem, [[maybe_unused]] bool with_firmware)
 {
 	vm::var<u32>                            sem;
 	vm::var<sys_semaphore_attribute_t>      semAttr;
@@ -1097,6 +1093,22 @@ s32 _spurs::initialize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 revision, 
 
 	// Intialise SPURS context
 	const bool isSecond = (flags & SAF_SECOND_VERSION) != 0;
+	u32 kernel = 0;
+	u32 handler_entry = 0;
+	u32 event_helper_entry = 0;
+	u32 system_workload = SPURS_IMG_ADDR_SYS_SRV_WORKLOAD;
+	u32 system_workload_size = 0x2200;
+#ifdef RPCS3_WEB
+	const auto resources = with_firmware ? ppu_web_find_spurs_firmware_resources() : nullptr;
+	if (resources && resources->kernel2)
+	{
+		kernel = isSecond ? resources->kernel2 : resources->kernel1;
+		handler_entry = resources->handler_entry;
+		event_helper_entry = resources->event_helper_entry;
+		system_workload = resources->system_workload;
+		system_workload_size = resources->system_workload_size;
+	}
+#endif
 
 	auto rollback = [&]
 	{
@@ -1145,8 +1157,8 @@ s32 _spurs::initialize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 revision, 
 	}
 
 	// Import default system workload
-	spurs->wklInfoSysSrv.addr.set(SPURS_IMG_ADDR_SYS_SRV_WORKLOAD);
-	spurs->wklInfoSysSrv.size = 0x2200;
+	spurs->wklInfoSysSrv.addr.set(system_workload);
+	spurs->wklInfoSysSrv.size = system_workload_size;
 	spurs->wklInfoSysSrv.arg  = 0;
 	spurs->wklInfoSysSrv.uniqueId = 0xff;
 
@@ -1193,10 +1205,19 @@ s32 _spurs::initialize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 revision, 
 	spurs->spuPriority = spuPriority;
 
 	// Import SPURS kernel
-	spurs->spuImg.type        = SYS_SPU_IMAGE_TYPE_USER;
-	spurs->spuImg.segs        = vm::null;
-	spurs->spuImg.entry_point = isSecond ? CELL_SPURS_KERNEL2_ENTRY_ADDR : CELL_SPURS_KERNEL1_ENTRY_ADDR;
-	spurs->spuImg.nsegs       = 0;
+	if (kernel)
+	{
+		if (const s32 rc = sys_spu_image_import(ppu, spurs.ptr(&CellSpurs::spuImg), kernel, SYS_SPU_IMAGE_DIRECT))
+			return rollback(), rc;
+		static_cast<void>(ppu.test_stopped());
+	}
+	else
+	{
+		spurs->spuImg.type        = SYS_SPU_IMAGE_TYPE_USER;
+		spurs->spuImg.segs        = vm::null;
+		spurs->spuImg.entry_point = isSecond ? CELL_SPURS_KERNEL2_ENTRY_ADDR : CELL_SPURS_KERNEL1_ENTRY_ADDR;
+		spurs->spuImg.nsegs       = 0;
+	}
 
 	// Create a thread group for this SPURS context
 	std::memcpy(spuTgName.get_ptr(), spurs->prefix, spurs->prefixSize);
@@ -1306,7 +1327,7 @@ s32 _spurs::initialize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 revision, 
 	spurs->ppuPriority = ppuPriority;
 
 	// Create the SPURS event helper thread
-	if (s32 rc = _spurs::create_event_helper(ppu, spurs, ppuPriority))
+	if (s32 rc = _spurs::create_event_helper(ppu, spurs, ppuPriority, event_helper_entry))
 	{
 		ppu_execute<&sys_lwcond_destroy>(ppu, lwCond);
 		ppu_execute<&sys_lwmutex_destroy>(ppu, lwMutex);
@@ -1315,7 +1336,7 @@ s32 _spurs::initialize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 revision, 
 	}
 
 	// Create the SPURS handler thread
-	if (s32 rc = _spurs::create_handler(spurs, ppuPriority))
+	if (s32 rc = _spurs::create_handler(ppu, spurs, ppuPriority, handler_entry))
 	{
 		_spurs::stop_event_helper(ppu, spurs);
 		ppu_execute<&sys_lwcond_destroy>(ppu, lwCond);
@@ -1327,6 +1348,7 @@ s32 _spurs::initialize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 revision, 
 	// Enable SPURS exception handler
 	if (s32 rc = cellSpursEnableExceptionEventHandler(ppu, spurs, true /*enable*/))
 	{
+		spurs->handlerExiting = 1;
 		_spurs::signal_to_handler_thread(ppu, spurs);
 		_spurs::join_handler_thread(ppu, spurs);
 		_spurs::stop_event_helper(ppu, spurs);
@@ -1343,17 +1365,37 @@ s32 _spurs::initialize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 revision, 
 	_spurs::init_event_port_mux(spurs.ptr(&CellSpurs::eventPortMux), spurs->spuPort, spurs->eventPort, 3);
 
 	// Enable the default system workload if required
+	s32 rc = CELL_OK;
 	if (flags & SAF_SYSTEM_WORKLOAD_ENABLED)
 	{
-		ensure(_spurs::add_default_syswkl(spurs, swlPriority, swlMaxSpu, swlIsPreem) == 0);
-		return CELL_OK;
+#ifdef RPCS3_WEB
+		if (kernel)
+		{
+			vm::var<ppu_func_opd_t> opd;
+			opd->addr = resources->default_system_workload_pc;
+			opd->rtoc = resources->toc;
+			const auto add_system = vm::ptr<s32(vm::ptr<CellSpurs>, vm::cptr<u8>, u32, u32)>::make(opd.addr());
+			rc = add_system(ppu, spurs, swlPriority, swlMaxSpu, swlIsPreem);
+			if (rc)
+			{
+				ppu_execute<&cellSpursFinalize>(ppu, spurs);
+			}
+		}
+		else
+#endif
+		{
+			rc = _spurs::add_default_syswkl(spurs, swlPriority, swlMaxSpu, swlIsPreem);
+		}
 	}
 	else if (flags & SAF_EXIT_IF_NO_WORK)
 	{
-		return cellSpursWakeUp(ppu, spurs);
+		rc = cellSpursWakeUp(ppu, spurs);
 	}
-
-	return CELL_OK;
+#ifdef RPCS3_WEB
+	if (!rc && kernel)
+		g_spurs_hle_initializations.fetch_add(1, std::memory_order_relaxed);
+#endif
+	return rc;
 }
 
 /// Initialize SPURS
@@ -1435,7 +1477,8 @@ s32 cellSpursInitializeWithAttribute2(ppu_thread& ppu, vm::ptr<CellSpurs> spurs,
 		attr->container,
 		attr.ptr(&CellSpursAttribute::swlPriority, 0),
 		attr->swlMaxSpu,
-		attr->swlIsPreem);
+		attr->swlIsPreem,
+		true);
 }
 
 // Initialise SPURS
@@ -1448,7 +1491,7 @@ s32 cellSpursInitializeForSpuSharing()
 /// Initialise SPURS attribute
 s32 _cellSpursAttributeInitialize(vm::ptr<CellSpursAttribute> attr, u32 revision, u32 sdkVersion, u32 nSpus, s32 spuPriority, s32 ppuPriority, b8 exitIfNoWork)
 {
-	cellSpurs.warning("_cellSpursAttributeInitialize(attr=*0x%x, revision=%d, sdkVersion=0x%x, nSpus=%d, spuPriority=%d, ppuPriority=%d, exitIfNoWork=%d)",
+	cellSpurs.trace("_cellSpursAttributeInitialize(attr=*0x%x, revision=%d, sdkVersion=0x%x, nSpus=%d, spuPriority=%d, ppuPriority=%d, exitIfNoWork=%d)",
 		attr, revision, sdkVersion, nSpus, spuPriority, ppuPriority, exitIfNoWork);
 
 	if (!attr)
@@ -1461,20 +1504,20 @@ s32 _cellSpursAttributeInitialize(vm::ptr<CellSpursAttribute> attr, u32 revision
 		return CELL_SPURS_CORE_ERROR_ALIGN;
 	}
 
-	memset(attr.get_ptr(), 0, sizeof(CellSpursAttribute));
-	attr->revision     = revision;
-	attr->sdkVersion   = sdkVersion;
-	attr->nSpus        = nSpus;
-	attr->spuPriority  = spuPriority;
-	attr->ppuPriority  = ppuPriority;
-	attr->exitIfNoWork = exitIfNoWork;
-	return CELL_OK;
+	CellSpursAttribute initialized{};
+	initialized.revision     = revision;
+	initialized.sdkVersion   = sdkVersion;
+	initialized.nSpus        = nSpus;
+	initialized.spuPriority  = spuPriority;
+	initialized.ppuPriority  = ppuPriority;
+	initialized.exitIfNoWork = exitIfNoWork;
+	return vm::try_access(attr.addr(), &initialized, sizeof(initialized), true) ? CELL_OK : CELL_EFAULT;
 }
 
 /// Set memory container ID for creating the SPU thread group
 s32 cellSpursAttributeSetMemoryContainerForSpuThread(vm::ptr<CellSpursAttribute> attr, u32 container)
 {
-	cellSpurs.warning("cellSpursAttributeSetMemoryContainerForSpuThread(attr=*0x%x, container=0x%x)", attr, container);
+	cellSpurs.trace("cellSpursAttributeSetMemoryContainerForSpuThread(attr=*0x%x, container=0x%x)", attr, container);
 
 	if (!attr)
 	{
@@ -1493,13 +1536,14 @@ s32 cellSpursAttributeSetMemoryContainerForSpuThread(vm::ptr<CellSpursAttribute>
 
 	attr->container  = container;
 	attr->flags     |= SAF_SPU_MEMORY_CONTAINER_SET;
+	vm::note_write(attr.addr() + offsetof(CellSpursAttribute, flags), sizeof(attr->flags) + sizeof(attr->container));
 	return CELL_OK;
 }
 
 /// Set the prefix for SPURS
 s32 cellSpursAttributeSetNamePrefix(vm::ptr<CellSpursAttribute> attr, vm::cptr<char> prefix, u32 size)
 {
-	cellSpurs.warning("cellSpursAttributeSetNamePrefix(attr=*0x%x, prefix=%s, size=%d)", attr, prefix, size);
+	cellSpurs.trace("cellSpursAttributeSetNamePrefix(attr=*0x%x, prefix=*0x%x, size=%d)", attr, prefix, size);
 
 	if (!attr || !prefix)
 	{
@@ -1516,15 +1560,21 @@ s32 cellSpursAttributeSetNamePrefix(vm::ptr<CellSpursAttribute> attr, vm::cptr<c
 		return CELL_SPURS_CORE_ERROR_INVAL;
 	}
 
-	memcpy(attr->prefix, prefix.get_ptr(), size);
+	std::array<char, CELL_SPURS_NAME_MAX_LENGTH> bytes;
+	if (size && (!vm::try_access(prefix.addr(), bytes.data(), size, false)
+		|| !vm::try_access(attr.addr() + offsetof(CellSpursAttribute, prefix), bytes.data(), size, true)))
+	{
+		return CELL_EFAULT;
+	}
 	attr->prefixSize = size;
+	vm::note_write(attr.addr() + offsetof(CellSpursAttribute, prefixSize), sizeof(attr->prefixSize));
 	return CELL_OK;
 }
 
 /// Enable spu_printf()
 s32 cellSpursAttributeEnableSpuPrintfIfAvailable(vm::ptr<CellSpursAttribute> attr)
 {
-	cellSpurs.warning("cellSpursAttributeEnableSpuPrintfIfAvailable(attr=*0x%x)", attr);
+	cellSpurs.trace("cellSpursAttributeEnableSpuPrintfIfAvailable(attr=*0x%x)", attr);
 
 	if (!attr)
 	{
@@ -1537,13 +1587,14 @@ s32 cellSpursAttributeEnableSpuPrintfIfAvailable(vm::ptr<CellSpursAttribute> att
 	}
 
 	attr->flags |= SAF_SPU_PRINTF_ENABLED;
+	vm::note_write(attr.addr() + offsetof(CellSpursAttribute, flags), sizeof(attr->flags));
 	return CELL_OK;
 }
 
 /// Set the type of SPU thread group
 s32 cellSpursAttributeSetSpuThreadGroupType(vm::ptr<CellSpursAttribute> attr, s32 type)
 {
-	cellSpurs.warning("cellSpursAttributeSetSpuThreadGroupType(attr=*0x%x, type=%d)", attr, type);
+	cellSpurs.trace("cellSpursAttributeSetSpuThreadGroupType(attr=*0x%x, type=%d)", attr, type);
 
 	if (!attr)
 	{
@@ -1572,6 +1623,7 @@ s32 cellSpursAttributeSetSpuThreadGroupType(vm::ptr<CellSpursAttribute> attr, s3
 		return CELL_SPURS_CORE_ERROR_INVAL;
 	}
 
+	vm::note_write(attr.addr() + offsetof(CellSpursAttribute, flags), sizeof(attr->flags));
 	return CELL_OK;
 }
 
@@ -1616,8 +1668,11 @@ s32 cellSpursAttributeEnableSystemWorkload(vm::ptr<CellSpursAttribute> attr, vm:
 				return CELL_SPURS_CORE_ERROR_BUSY;
 			}
 
-			attr->flags |= SAF_SYSTEM_WORKLOAD_ENABLED; // set flag
-			std::memcpy(attr->swlPriority, priority.get_ptr(), 8);
+			vm::write32(attr.ptr(&CellSpursAttribute::flags).addr(), attr->flags | SAF_SYSTEM_WORKLOAD_ENABLED);
+			for (u32 j = 0; j < std::size(attr->swlPriority); j++)
+			{
+				vm::write8(attr.ptr(&CellSpursAttribute::swlPriority, j).addr(), (*priority)[j]);
+			}
 
 			u32 isPreem = 0; // generate mask from isPreemptible values
 			for (u32 j = 0; j < nSpus; j++)
@@ -1628,8 +1683,8 @@ s32 cellSpursAttributeEnableSystemWorkload(vm::ptr<CellSpursAttribute> attr, vm:
 				}
 			}
 
-			attr->swlMaxSpu  = maxSpu;  // write max spu for system workload
-			attr->swlIsPreem = isPreem; // write isPreemptible mask
+			vm::write32(attr.ptr(&CellSpursAttribute::swlIsPreem).addr(), isPreem);
+			vm::write32(attr.ptr(&CellSpursAttribute::swlMaxSpu).addr(), maxSpu);
 			return CELL_OK;
 		}
 	}
@@ -1638,9 +1693,13 @@ s32 cellSpursAttributeEnableSystemWorkload(vm::ptr<CellSpursAttribute> attr, vm:
 }
 
 /// Release resources allocated for SPURS
-s32 cellSpursFinalize(vm::ptr<CellSpurs> spurs)
+#ifdef RPCS3_WEB
+std::atomic<u32> g_spurs_hle_finalizations{0};
+#endif
+
+s32 cellSpursFinalize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 {
-	cellSpurs.todo("cellSpursFinalize(spurs=*0x%x)", spurs);
+	cellSpurs.trace("cellSpursFinalize(spurs=*0x%x)", spurs);
 
 	if (!spurs)
 	{
@@ -1657,25 +1716,93 @@ s32 cellSpursFinalize(vm::ptr<CellSpurs> spurs)
 		return CELL_SPURS_CORE_ERROR_STAT;
 	}
 
-	[[maybe_unused]] u32 wklEnabled = spurs->wklEnabled.load();
+	const bool second = (spurs->flags1 & SF1_32_WORKLOADS) != 0;
+	u32 active_workloads = spurs->wklEnabled.load();
+	if (!second)
+		active_workloads &= 0xffff0000;
 
-	if (spurs->flags1 & SF1_32_WORKLOADS)
+#ifdef RPCS3_WEB
+	const bool has_default = (spurs->flags & SAF_SYSTEM_WORKLOAD_ENABLED) != 0;
+	const auto resources = has_default ? ppu_web_find_spurs_firmware_resources() : nullptr;
+	if (has_default)
 	{
-		wklEnabled &= 0xFFFF0000;
+		if (!resources || !resources->stop_default_system_workload_pc)
+			return CELL_SPURS_CORE_ERROR_STAT;
+		const u32 id = vm::read32(resources->default_system_workload_id);
+		if (id < spurs->max_workloads())
+			active_workloads &= ~(0x80000000u >> id);
+	}
+#endif
+	if (active_workloads)
+		return CELL_SPURS_CORE_ERROR_BUSY;
+
+#ifdef RPCS3_WEB
+	if (has_default)
+	{
+		vm::var<ppu_func_opd_t> opd;
+		opd->addr = resources->stop_default_system_workload_pc;
+		opd->rtoc = resources->toc;
+		const auto stop_default = vm::ptr<s32(vm::ptr<CellSpurs>)>::make(opd.addr());
+		if (const s32 rc = stop_default(ppu, spurs))
+			return rc;
+	}
+#endif
+
+	const auto lock = spurs.ptr(&CellSpurs::mutex);
+	const auto condition = spurs.ptr(&CellSpurs::cond);
+	if (const s32 rc = ppu_execute<&sys_lwmutex_lock>(ppu, lock, 0))
+		return rc;
+	const bool already_exiting = spurs->handlerExiting.exchange(1);
+	const s32 wake = already_exiting ? 0 : static_cast<s32>(ppu_execute<&sys_lwcond_signal>(ppu, condition));
+	const s32 unlock = ppu_execute<&sys_lwmutex_unlock>(ppu, lock);
+	if (already_exiting)
+		return CELL_SPURS_CORE_ERROR_STAT;
+	if (wake || unlock)
+		return wake ? wake : unlock;
+
+	if (spurs->exception)
+	{
+		if (const s32 rc = sys_spu_thread_group_terminate(ppu, spurs->spuTG, -1); rc && rc + 0u != CELL_ESTAT)
+			return rc;
+	}
+	if (!(spurs->flags1 & SF1_EXIT_IF_NO_WORK))
+	{
+		spurs->sysSrvMsgTerminate = 0xff;
+		spurs->sysSrvMessage.release(0xff);
 	}
 
-	if (spurs->flags & SAF_SYSTEM_WORKLOAD_ENABLED)
-	{
-	}
+	if (const s32 rc = _spurs::join_handler_thread(ppu, spurs))
+		return rc;
+	if (const s32 rc = cellSpursEnableExceptionEventHandler(ppu, spurs, false))
+		return rc;
+	if (const s32 rc = _spurs::stop_event_helper(ppu, spurs))
+		return rc;
+	if ((spurs->flags & SAF_SPU_PRINTF_ENABLED) && g_spu_printf_dgcb)
+		g_spu_printf_dgcb(ppu, spurs->spuTG);
+	if (const s32 rc = _spurs::finalize_spu(ppu, spurs))
+		return rc;
+	if (const s32 rc = ppu_execute<&sys_lwcond_destroy>(ppu, condition))
+		return rc;
+	if (const s32 rc = ppu_execute<&sys_lwmutex_destroy>(ppu, lock))
+		return rc;
 
-	// TODO: Implement the rest of this function
+	for (u32 index = 0; index < spurs->max_workloads(); ++index)
+	{
+		if (const s32 rc = sys_semaphore_destroy(ppu, static_cast<u32>(spurs->wklSyncInfo(index).sem)))
+			return rc;
+	}
+	if (const s32 rc = sys_semaphore_destroy(ppu, static_cast<u32>(spurs->semPrv)))
+		return rc;
+#ifdef RPCS3_WEB
+	g_spurs_hle_finalizations.fetch_add(1, std::memory_order_relaxed);
+#endif
 	return CELL_OK;
 }
 
 /// Get the SPU thread group ID
 s32 cellSpursGetSpuThreadGroupId(vm::ptr<CellSpurs> spurs, vm::ptr<u32> group)
 {
-	cellSpurs.warning("cellSpursGetSpuThreadGroupId(spurs=*0x%x, group=*0x%x)", spurs, group);
+	cellSpurs.trace("cellSpursGetSpuThreadGroupId(spurs=*0x%x, group=*0x%x)", spurs, group);
 
 	if (!spurs || !group)
 	{
@@ -1694,7 +1821,7 @@ s32 cellSpursGetSpuThreadGroupId(vm::ptr<CellSpurs> spurs, vm::ptr<u32> group)
 // Get the number of SPU threads
 s32 cellSpursGetNumSpuThread(vm::ptr<CellSpurs> spurs, vm::ptr<u32> nThreads)
 {
-	cellSpurs.warning("cellSpursGetNumSpuThread(spurs=*0x%x, nThreads=*0x%x)", spurs, nThreads);
+	cellSpurs.trace("cellSpursGetNumSpuThread(spurs=*0x%x, nThreads=*0x%x)", spurs, nThreads);
 
 	if (!spurs || !nThreads)
 	{
@@ -1713,7 +1840,7 @@ s32 cellSpursGetNumSpuThread(vm::ptr<CellSpurs> spurs, vm::ptr<u32> nThreads)
 /// Get SPU thread ids
 s32 cellSpursGetSpuThreadId(vm::ptr<CellSpurs> spurs, vm::ptr<u32> thread, vm::ptr<u32> nThreads)
 {
-	cellSpurs.warning("cellSpursGetSpuThreadId(spurs=*0x%x, thread=*0x%x, nThreads=*0x%x)", spurs, thread, nThreads);
+	cellSpurs.trace("cellSpursGetSpuThreadId(spurs=*0x%x, thread=*0x%x, nThreads=*0x%x)", spurs, thread, nThreads);
 
 	if (!spurs || !thread || !nThreads)
 	{
@@ -1868,17 +1995,17 @@ s32 cellSpursSetPreemptionVictimHints(vm::ptr<CellSpurs> spurs, vm::cptr<b8> isP
 /// Attach an LV2 event queue to a SPURS instance
 s32 cellSpursAttachLv2EventQueue(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 queue, vm::ptr<u8> port, s32 isDynamic)
 {
-	cellSpurs.warning("cellSpursAttachLv2EventQueue(spurs=*0x%x, queue=0x%x, port=*0x%x, isDynamic=%d)", spurs, queue, port, isDynamic);
+	cellSpurs.trace("cellSpursAttachLv2EventQueue(spurs=*0x%x, queue=0x%x, port=*0x%x, isDynamic=%d)", spurs, queue, port, isDynamic);
 
 	return _spurs::attach_lv2_eq(ppu, spurs, queue, port, isDynamic, false);
 }
 
 /// Detach an LV2 event queue from a SPURS instance
-s32 cellSpursDetachLv2EventQueue(vm::ptr<CellSpurs> spurs, u8 port)
+s32 cellSpursDetachLv2EventQueue(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u8 port)
 {
-	cellSpurs.warning("cellSpursDetachLv2EventQueue(spurs=*0x%x, port=%d)", spurs, port);
+	cellSpurs.trace("cellSpursDetachLv2EventQueue(spurs=*0x%x, port=%d)", spurs, port);
 
-	return _spurs::detach_lv2_eq(spurs, port, false);
+	return _spurs::detach_lv2_eq(ppu, spurs, port, false);
 }
 
 s32 cellSpursEnableExceptionEventHandler(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, b8 flag)
@@ -1908,7 +2035,7 @@ s32 cellSpursEnableExceptionEventHandler(ppu_thread& ppu, vm::ptr<CellSpurs> spu
 	{
 		if (oldEnableEH == 1u)
 		{
-			rc = sys_spu_thread_group_disconnect_event(ppu, spurs->eventQueue, SYS_SPU_THREAD_GROUP_EVENT_EXCEPTION);
+			rc = sys_spu_thread_group_disconnect_event(ppu, spurs->spuTG, SYS_SPU_THREAD_GROUP_EVENT_EXCEPTION);
 		}
 	}
 
@@ -1967,7 +2094,7 @@ s32 cellSpursUnsetGlobalExceptionEventHandler(vm::ptr<CellSpurs> spurs)
 }
 
 /// Get internal information of a SPURS instance
-s32 cellSpursGetInfo(vm::ptr<CellSpurs> spurs, vm::ptr<CellSpursInfo> info)
+s32 cellSpursGetInfo(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<CellSpursInfo> info)
 {
 	cellSpurs.trace("cellSpursGetInfo(spurs=*0x%x, info=*0x%x)", spurs, info);
 
@@ -1998,9 +2125,24 @@ s32 cellSpursGetInfo(vm::ptr<CellSpurs> spurs, vm::ptr<CellSpursInfo> info)
 	info->namePrefix[name_size] = '\0';
 	info->namePrefixLength = name_size;
 
-	// TODO: Should call sys_spu_thread_group_syscall_253 for specific SPU group types
-	info->deadlineMeetCounter = 0;
-	info->deadlineMissCounter = 0;
+	u32 deadline_meet = 0;
+	u32 deadline_miss = 0;
+	if (flags & SAF_SYSTEM_WORKLOAD_ENABLED)
+	{
+		vm::var<sys_spu_thread_group_syscall_253_info> counters;
+		if (const auto result = sys_spu_thread_group_syscall_253(ppu, spurs->spuTG, counters); result == CELL_OK)
+		{
+			deadline_meet = counters->deadlineMeetCounter;
+			deadline_miss = counters->deadlineMissCounter;
+		}
+		else
+		{
+			cellSpurs.error("cellSpursGetInfo: SPU group counters unavailable (group=0x%x, error=%s)", spurs->spuTG, result);
+		}
+	}
+	info->deadlineMeetCounter = deadline_meet;
+	info->deadlineMissCounter = deadline_miss;
+	vm::note_write(info.addr(), offsetof(CellSpursInfo, padding));
 	return CELL_OK;
 }
 
@@ -2234,7 +2376,7 @@ s32 cellSpursTraceStop(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 /// Initialize attributes of a workload
 s32 _cellSpursWorkloadAttributeInitialize(ppu_thread& /*ppu*/, vm::ptr<CellSpursWorkloadAttribute> attr, u32 revision, u32 sdkVersion, vm::cptr<void> pm, u32 size, u64 data, vm::cptr<u8[8]> priority, u32 minCnt, u32 maxCnt)
 {
-	cellSpurs.warning("_cellSpursWorkloadAttributeInitialize(attr=*0x%x, revision=%d, sdkVersion=0x%x, pm=*0x%x, size=0x%x, data=0x%llx, priority=*0x%x, minCnt=0x%x, maxCnt=0x%x)",
+	cellSpurs.trace("_cellSpursWorkloadAttributeInitialize(attr=*0x%x, revision=%d, sdkVersion=0x%x, pm=*0x%x, size=0x%x, data=0x%llx, priority=*0x%x, minCnt=0x%x, maxCnt=0x%x)",
 		attr, revision, sdkVersion, pm, size, data, priority, minCnt, maxCnt);
 
 	if (!attr)
@@ -2257,31 +2399,36 @@ s32 _cellSpursWorkloadAttributeInitialize(ppu_thread& /*ppu*/, vm::ptr<CellSpurs
 		return CELL_SPURS_POLICY_MODULE_ERROR_ALIGN;
 	}
 
-	// Load packed priorities (endian-agnostic)
-	const u64 prio = std::bit_cast<u64>(*priority);
-
-	// check if some priority > 15
-	if (minCnt == 0 || prio & 0xf0f0f0f0f0f0f0f0)
+	if (minCnt == 0)
 	{
 		return CELL_SPURS_POLICY_MODULE_ERROR_INVAL;
 	}
 
-	std::memset(attr.get_ptr(), 0, sizeof(CellSpursWorkloadAttribute));
-	attr->revision = revision;
-	attr->sdkVersion = sdkVersion;
-	attr->pm = pm;
-	attr->size = size;
-	attr->data = data;
-	std::memcpy(attr->priority, &prio, 8);
-	attr->minContention = minCnt;
-	attr->maxContention = maxCnt;
-	return CELL_OK;
+	CellSpursWorkloadAttribute initialized{};
+	if (!vm::try_access(priority.addr(), initialized.priority, sizeof(initialized.priority), false))
+	{
+		return CELL_EFAULT;
+	}
+
+	if (std::bit_cast<u64>(initialized.priority) & 0xf0f0f0f0f0f0f0f0)
+	{
+		return CELL_SPURS_POLICY_MODULE_ERROR_INVAL;
+	}
+
+	initialized.revision = revision;
+	initialized.sdkVersion = sdkVersion;
+	initialized.pm = pm;
+	initialized.size = size;
+	initialized.data = data;
+	initialized.minContention = minCnt;
+	initialized.maxContention = maxCnt;
+	return vm::try_access(attr.addr(), &initialized, sizeof(initialized), true) ? CELL_OK : CELL_EFAULT;
 }
 
 /// Set the name of a workload
 s32 cellSpursWorkloadAttributeSetName(ppu_thread& /*ppu*/, vm::ptr<CellSpursWorkloadAttribute> attr, vm::cptr<char> nameClass, vm::cptr<char> nameInstance)
 {
-	cellSpurs.warning("cellSpursWorkloadAttributeSetName(attr=*0x%x, nameClass=%s, nameInstance=%s)", attr, nameClass, nameInstance);
+	cellSpurs.trace("cellSpursWorkloadAttributeSetName(attr=*0x%x, nameClass=*0x%x, nameInstance=*0x%x)", attr, nameClass, nameInstance);
 
 	if (!attr)
 	{
@@ -2293,8 +2440,8 @@ s32 cellSpursWorkloadAttributeSetName(ppu_thread& /*ppu*/, vm::ptr<CellSpursWork
 		return CELL_SPURS_POLICY_MODULE_ERROR_ALIGN;
 	}
 
-	attr->nameClass = nameClass;
-	attr->nameInstance = nameInstance;
+	vm::write32(attr.addr() + offsetof(CellSpursWorkloadAttribute, nameInstance), nameInstance.addr());
+	vm::write32(attr.addr() + offsetof(CellSpursWorkloadAttribute, nameClass), nameClass.addr());
 	return CELL_OK;
 }
 
@@ -2409,7 +2556,9 @@ s32 _spurs::add_workload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32>
 
 		spurs->wklH1[wnum].nameClass = nameClass;
 		spurs->wklH1[wnum].nameInstance = nameInstance;
-		memset(spurs->wklF1[wnum].unk0, 0, 0x20); // clear struct preserving semaphore id
+		spurs->wklF1[wnum].exceptionHandler.store(0);
+		spurs->wklF1[wnum].exceptionHandlerArgs.store(0);
+		memset(spurs->wklF1[wnum].unk0, 0, sizeof(spurs->wklF1[wnum].unk0)); // preserve semaphore id
 		memset(&spurs->wklF1[wnum].x28, 0, 0x58);
 
 		if (hook)
@@ -2424,8 +2573,6 @@ s32 _spurs::add_workload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32>
 			spurs->wklIdleSpuCountOrReadyCount2[wnum] = 0;
 			spurs->wklMinContention[wnum] = minContention > 8 ? 8 : minContention;
 		}
-
-		spurs->wklReadyCount1[wnum].release(0);
 	}
 	else
 	{
@@ -2445,7 +2592,9 @@ s32 _spurs::add_workload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32>
 
 		spurs->wklH2[index].nameClass = nameClass;
 		spurs->wklH2[index].nameInstance = nameInstance;
-		memset(spurs->wklF2[index].unk0, 0, 0x20); // clear struct preserving semaphore id
+		spurs->wklF2[index].exceptionHandler.store(0);
+		spurs->wklF2[index].exceptionHandlerArgs.store(0);
+		memset(spurs->wklF2[index].unk0, 0, sizeof(spurs->wklF2[index].unk0)); // preserve semaphore id
 		memset(&spurs->wklF2[index].x28, 0, 0x58);
 
 		if (hook)
@@ -2454,9 +2603,9 @@ s32 _spurs::add_workload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32>
 			spurs->wklF2[index].hookArg = hookArg;
 			spurs->wklEvent2[index] |= 2;
 		}
-
-		spurs->wklIdleSpuCountOrReadyCount2[wnum].release(0);
 	}
+
+	spurs->readyCount(wnum).release(0);
 
 	spurs->wklMaxContention[index].atomic_op([&](u8& v)
 	{
@@ -2478,6 +2627,7 @@ s32 _spurs::add_workload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32>
 	spurs_res += 127;
 	spurs_res2 += 127;
 
+	vm::note_write(spurs.addr(), 0x100);
 	spurs_res.notify_all();
 	spurs_res2.notify_all();
 
@@ -2724,6 +2874,7 @@ s32 cellSpursRemoveWorkload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 wid)
 		ensure(ppu_execute<&_cellSpursWorkloadFlagReceiver>(ppu, spurs, wid, 0) == 0);
 	}
 
+	ppu.state += cpu_flag::wait;
 	s32 rc;
 	vm::reservation_op(ppu, vm::unsafe_ptr_cast<spurs_wkl_state_op>(spurs.ptr(&CellSpurs::wklState1)), [&](spurs_wkl_state_op& op)
 	{
@@ -2812,6 +2963,8 @@ s32 cellSpursSendWorkloadSignal(ppu_thread& /*ppu*/, vm::ptr<CellSpurs> spurs, u
 		return CELL_SPURS_POLICY_MODULE_ERROR_STAT;
 	}
 
+	// Publish workload data before signaling the SPU scheduler.
+	std::atomic_thread_fence(std::memory_order_seq_cst);
 	vm::light_op<true>(wid < CELL_SPURS_MAX_WORKLOAD ? spurs->wklSignal1 : spurs->wklSignal2, [&](atomic_be_t<u16>& sig)
 	{
 		sig |= 0x8000 >> (wid % 16);
@@ -2823,7 +2976,7 @@ s32 cellSpursSendWorkloadSignal(ppu_thread& /*ppu*/, vm::ptr<CellSpurs> spurs, u
 /// Get the address of the workload flag
 s32 cellSpursGetWorkloadFlag(vm::ptr<CellSpurs> spurs, vm::pptr<CellSpursWorkloadFlag> flag)
 {
-	cellSpurs.warning("cellSpursGetWorkloadFlag(spurs=*0x%x, flag=**0x%x)", spurs, flag);
+	cellSpurs.trace("cellSpursGetWorkloadFlag(spurs=*0x%x, flag=**0x%x)", spurs, flag);
 
 	if (!spurs || !flag)
 	{
@@ -2995,11 +3148,9 @@ s32 cellSpursReadyCountAdd(ppu_thread& /*ppu*/, vm::ptr<CellSpurs> spurs, u32 wi
 }
 
 /// Get workload's data to be passed to policy module
-s32 cellSpursGetWorkloadData(vm::ptr<CellSpurs> spurs, vm::ptr<u64> data, u32 wid)
+static s32 spurs_get_workload_data(vm::ptr<CellSpurs> spurs, u32 wid, u64& data)
 {
-	cellSpurs.trace("cellSpursGetWorkloadData(spurs=*0x%x, data=*0x%x, wid=%d)", spurs, data, wid);
-
-	if (!spurs || !data)
+	if (!spurs)
 	{
 		return CELL_SPURS_POLICY_MODULE_ERROR_NULL_POINTER;
 	}
@@ -3024,14 +3175,37 @@ s32 cellSpursGetWorkloadData(vm::ptr<CellSpurs> spurs, vm::ptr<u64> data, u32 wi
 		return CELL_SPURS_POLICY_MODULE_ERROR_STAT;
 	}
 
-	if (wid >= CELL_SPURS_MAX_WORKLOAD)
-	{
-		*data = spurs->wklInfo2[wid & 0x0F].arg;
-	}
-	else
-	{
-		*data = spurs->wklInfo1[wid].arg;
-	}
+	data = spurs->wklInfo(wid).arg;
+	return CELL_OK;
+}
+
+s32 cellSpursGetWorkloadData(vm::ptr<CellSpurs> spurs, vm::ptr<u64> data, u32 wid)
+{
+	cellSpurs.trace("cellSpursGetWorkloadData(spurs=*0x%x, data=*0x%x, wid=%d)", spurs, data, wid);
+
+	if (!data)
+		return CELL_SPURS_POLICY_MODULE_ERROR_NULL_POINTER;
+	u64 workload_data;
+	if (const s32 error = spurs_get_workload_data(spurs, wid, workload_data))
+		return error;
+
+	*data = workload_data;
+	return CELL_OK;
+}
+
+static s32 spurs_validate_workload_info(vm::ptr<CellSpurs> spurs, u32 wid)
+{
+	if (!spurs)
+		return CELL_SPURS_POLICY_MODULE_ERROR_NULL_POINTER;
+
+	if (!spurs.aligned())
+		return CELL_SPURS_POLICY_MODULE_ERROR_ALIGN;
+
+	if (wid >= spurs->max_workloads())
+		return CELL_SPURS_POLICY_MODULE_ERROR_INVAL;
+
+	if (!(spurs->wklEnabled.load() & (0x80000000u >> wid)))
+		return CELL_SPURS_POLICY_MODULE_ERROR_SRCH;
 
 	return CELL_OK;
 }
@@ -3039,21 +3213,106 @@ s32 cellSpursGetWorkloadData(vm::ptr<CellSpurs> spurs, vm::ptr<u64> data, u32 wi
 /// Get workload information
 s32 cellSpursGetWorkloadInfo(ppu_thread& /*ppu*/, vm::ptr<CellSpurs> spurs, u32 wid, vm::ptr<CellSpursWorkloadInfo> info)
 {
-	cellSpurs.todo("cellSpursGetWorkloadInfo(spurs=*0x%x, wid=0x%x, info=*0x%x)", spurs, wid, info);
+	cellSpurs.trace("cellSpursGetWorkloadInfo(spurs=*0x%x, wid=0x%x, info=*0x%x)", spurs, wid, info);
+
+	if (!info)
+		return CELL_SPURS_POLICY_MODULE_ERROR_NULL_POINTER;
+	if (const s32 error = spurs_validate_workload_info(spurs, wid))
+		return error;
+
+	const bool spurs2 = spurs->max_workloads() == CELL_SPURS_MAX_WORKLOAD2;
+	const bool upper_bank = wid >= CELL_SPURS_MAX_WORKLOAD;
+	const u32 index = wid & 0xf;
+	const u32 shift = upper_bank ? 4 : 0;
+	const u8 contention_mask = spurs2 ? 0xf : 0xff;
+	const auto& workload = spurs->wklInfo(wid);
+	const auto& name = spurs->wklName(wid);
+	const auto& sync = spurs->wklSyncInfo(wid);
+	const auto priorities = workload.prio64.load();
+
+	CellSpursWorkloadInfo result{};
+	result.data = workload.arg;
+	std::memcpy(result.priority, &priorities, sizeof(priorities));
+	result.policyModule = vm::cptr<void>::make(static_cast<u32>(workload.addr.addr()));
+	result.sizePolicyModule = workload.size;
+	result.nameClass = vm::cptr<char>::make(static_cast<u32>(name.nameClass.addr()));
+	result.nameInstance = vm::cptr<char>::make(static_cast<u32>(name.nameInstance.addr()));
+	result.contention = (atomic_storage<u8>::load(spurs->wklCurrentContention[index]) >> shift) & contention_mask;
+	result.minContention = spurs2 ? 0 : spurs->wklMinContention[index];
+	result.maxContention = (spurs->wklMaxContention[index].load() >> shift) & contention_mask;
+	result.readyCount = upper_bank ? spurs->wklIdleSpuCountOrReadyCount2[index].load() : spurs->wklReadyCount1[index].load();
+	result.idleSpuRequest = spurs2 ? 0 : spurs->wklIdleSpuCountOrReadyCount2[index].load();
+	result.hasSignal = ((upper_bank ? spurs->wklSignal2.load() : spurs->wklSignal1.load()) & (0x8000u >> index)) != 0;
+	result.shutdownCompletionEventHook = vm::ptr<void>::make(static_cast<u32>(sync.hook.addr()));
+	result.shutdownCompletionEventHookArgument = vm::ptr<void>::make(static_cast<u32>(sync.hookArg.addr()));
+
+	// The firmware leaves the two padding bytes between the signal and the hook untouched.
+	constexpr u32 hook_offset = offsetof(CellSpursWorkloadInfo, shutdownCompletionEventHook);
+	if (!vm::try_access(info.addr(), &result, offsetof(CellSpursWorkloadInfo, padding), true)
+		|| !vm::try_access(info.addr() + hook_offset, &result.shutdownCompletionEventHook, sizeof(result) - hook_offset, true))
+		return CELL_EFAULT;
+
 	return CELL_OK;
 }
 
-/// Set the SPU exception event handler
-s32 cellSpursSetExceptionEventHandler()
+static s32 spurs_validate_workload_exception_handler(vm::ptr<CellSpurs> spurs, u32 wid)
 {
-	UNIMPLEMENTED_FUNC(cellSpurs);
+	if (!spurs)
+		return CELL_SPURS_POLICY_MODULE_ERROR_NULL_POINTER;
+	if (!spurs.aligned())
+		return CELL_SPURS_POLICY_MODULE_ERROR_ALIGN;
+	if (wid >= spurs->max_workloads())
+		return CELL_SPURS_POLICY_MODULE_ERROR_INVAL;
+	if (!(spurs->wklEnabled.load() & (0x80000000u >> wid)))
+		return CELL_SPURS_POLICY_MODULE_ERROR_SRCH;
+	if (spurs->exception)
+		return CELL_SPURS_POLICY_MODULE_ERROR_STAT;
 	return CELL_OK;
 }
 
-/// Disable the SPU exception event handler
-s32 cellSpursUnsetExceptionEventHandler()
+/// Set a workload's SPU exception event handler
+s32 cellSpursSetExceptionEventHandler(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 wid, vm::ptr<void> handler)
 {
-	UNIMPLEMENTED_FUNC(cellSpurs);
+	cellSpurs.trace("cellSpursSetExceptionEventHandler(spurs=*0x%x, wid=%u, handler=*0x%x)", spurs, wid, handler);
+
+	if (!handler)
+		return CELL_SPURS_POLICY_MODULE_ERROR_NULL_POINTER;
+	if (const s32 error = spurs_validate_workload_exception_handler(spurs, wid))
+		return error;
+
+	auto& sync = spurs->wklSyncInfo(wid);
+	const auto slot = vm::ptr<atomic_be_t<u64>>::make(vm::get_addr(&sync.exceptionHandler));
+	ppu.state += cpu_flag::wait;
+	const bool claimed = vm::reservation_op(ppu, slot, [](atomic_be_t<u64>& value)
+	{
+		return value.compare_and_swap_test(0, 1);
+	});
+
+	if (claimed)
+	{
+		// libsre initializes the workload handler argument slot to 1 before publishing the handler.
+		sync.exceptionHandlerArgs.store(1);
+		sync.exceptionHandler.exchange(handler.addr());
+		vm::note_write(slot.addr(), 2 * sizeof(u64));
+	}
+
+	static_cast<void>(ppu.test_stopped());
+	if (!claimed)
+		return CELL_SPURS_POLICY_MODULE_ERROR_BUSY;
+	return CELL_OK;
+}
+
+/// Disable a workload's SPU exception event handler
+s32 cellSpursUnsetExceptionEventHandler(vm::ptr<CellSpurs> spurs, u32 wid)
+{
+	cellSpurs.trace("cellSpursUnsetExceptionEventHandler(spurs=*0x%x, wid=%u)", spurs, wid);
+
+	if (const s32 error = spurs_validate_workload_exception_handler(spurs, wid))
+		return error;
+
+	auto& handler = spurs->wklSyncInfo(wid).exceptionHandler;
+	handler.exchange(0);
+	vm::note_write(vm::get_addr(&handler), sizeof(handler));
 	return CELL_OK;
 }
 
@@ -3238,7 +3497,7 @@ s32 cellSpursRequestIdleSpu(vm::ptr<CellSpurs> spurs, u32 wid, u32 count)
 		return CELL_SPURS_CORE_ERROR_STAT;
 	}
 
-	if (wid >= CELL_SPURS_MAX_WORKLOAD || count >= CELL_SPURS_MAX_SPU)
+	if (wid >= CELL_SPURS_MAX_WORKLOAD || count > CELL_SPURS_MAX_SPU)
 	{
 		return CELL_SPURS_CORE_ERROR_INVAL;
 	}
@@ -3264,7 +3523,7 @@ s32 cellSpursRequestIdleSpu(vm::ptr<CellSpurs> spurs, u32 wid, u32 count)
 /// Initialize a SPURS event flag
 s32 _cellSpursEventFlagInitialize(vm::ptr<CellSpurs> spurs, vm::ptr<CellSpursTaskset> taskset, vm::ptr<CellSpursEventFlag> eventFlag, u32 flagClearMode, u32 flagDirection)
 {
-	cellSpurs.warning("_cellSpursEventFlagInitialize(spurs=*0x%x, taskset=*0x%x, eventFlag=*0x%x, flagClearMode=%d, flagDirection=%d)", spurs, taskset, eventFlag, flagClearMode, flagDirection);
+	cellSpurs.trace("_cellSpursEventFlagInitialize(spurs=*0x%x, taskset=*0x%x, eventFlag=*0x%x, flagClearMode=%d, flagDirection=%d)", spurs, taskset, eventFlag, flagClearMode, flagDirection);
 
 	if ((!taskset && !spurs) || !eventFlag)
 	{
@@ -3286,26 +3545,21 @@ s32 _cellSpursEventFlagInitialize(vm::ptr<CellSpurs> spurs, vm::ptr<CellSpursTas
 		return CELL_SPURS_TASK_ERROR_INVAL;
 	}
 
-	memset(eventFlag.get_ptr(), 0, sizeof(CellSpursEventFlag));
-	eventFlag->direction = flagDirection;
-	eventFlag->clearMode = flagClearMode;
-	eventFlag->spuPort   = CELL_SPURS_EVENT_FLAG_INVALID_SPU_PORT;
+	CellSpursEventFlag initialized{};
+	initialized.direction = flagDirection;
+	initialized.clearMode = flagClearMode;
+	initialized.spuPort = CELL_SPURS_EVENT_FLAG_INVALID_SPU_PORT;
+	initialized.isIwl = !taskset;
+	initialized.addr = taskset ? taskset.addr() : spurs.addr();
+	if (!vm::try_access(eventFlag.addr(), &initialized, sizeof(initialized), true))
+		return CELL_EFAULT;
 
-	if (taskset)
-	{
-		eventFlag->addr = taskset.addr();
-	}
-	else
-	{
-		eventFlag->isIwl = 1;
-		eventFlag->addr  = spurs.addr();
-	}
-
+	atomic_fence_seq_cst();
 	return CELL_OK;
 }
 
 /// Reset a SPURS event flag
-s32 cellSpursEventFlagClear(vm::ptr<CellSpursEventFlag> eventFlag, u16 bits)
+s32 cellSpursEventFlagClear(ppu_thread& ppu, vm::ptr<CellSpursEventFlag> eventFlag, u16 bits)
 {
 	cellSpurs.warning("cellSpursEventFlagClear(eventFlag=*0x%x, bits=0x%x)", eventFlag, bits);
 
@@ -3319,7 +3573,11 @@ s32 cellSpursEventFlagClear(vm::ptr<CellSpursEventFlag> eventFlag, u16 bits)
 		return CELL_SPURS_TASK_ERROR_ALIGN;
 	}
 
-	eventFlag->events &= ~bits;
+	ppu.state += cpu_flag::wait;
+	vm::reservation_op<true>(ppu, vm::unsafe_ptr_cast<CellSpursEventFlag_x00>(eventFlag), [&](CellSpursEventFlag_x00& flag)
+	{
+		flag.ctrl.events &= ~bits;
+	});
 	return CELL_OK;
 }
 
@@ -3338,30 +3596,30 @@ s32 cellSpursEventFlagSet(ppu_thread& ppu, vm::ptr<CellSpursEventFlag> eventFlag
 		return CELL_SPURS_TASK_ERROR_ALIGN;
 	}
 
-	if (auto dir = eventFlag->direction; dir != CELL_SPURS_EVENT_FLAG_SPU2PPU && dir != CELL_SPURS_EVENT_FLAG_ANY2ANY)
+	if (auto dir = eventFlag->direction; dir != CELL_SPURS_EVENT_FLAG_PPU2SPU && dir != CELL_SPURS_EVENT_FLAG_ANY2ANY)
 	{
 		return CELL_SPURS_TASK_ERROR_PERM;
 	}
 
-	bool send;
-	u8   ppuWaitSlot;
-	u16  ppuEvents;
-	u16  pendingRecv;
-	u16  pendingRecvTaskEvents[16];
+	struct task_wake
+	{
+		u8 task_id;
+		u8 workload_id;
+	};
+	task_wake tasks[CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS];
+	u32 task_count = 0;
+	std::optional<u32> port;
+	u64 flag_owner = 0;
+	bool uses_workload_ids = false;
 
 	ppu.state += cpu_flag::wait;
 
-	vm::reservation_op(ppu, vm::unsafe_ptr_cast<CellSpursEventFlag_x00>(eventFlag), [bits, &send, &ppuWaitSlot, &ppuEvents, &pendingRecv, &pendingRecvTaskEvents](CellSpursEventFlag_x00& eventFlag)
+	vm::reservation_op<true>(ppu, vm::unsafe_ptr_cast<CellSpursEventFlag_x00>(eventFlag), [&](CellSpursEventFlag_x00& flag)
 	{
-		send        = false;
-		ppuWaitSlot = 0;
-		ppuEvents   = 0;
-		pendingRecv = 0;
-
 		u16 eventsToClear = 0;
 
-		auto& ctrl = eventFlag.ctrl;
-		if (eventFlag.direction == CELL_SPURS_EVENT_FLAG_ANY2ANY && ctrl.ppuWaitMask)
+		auto& ctrl = flag.ctrl;
+		if (flag.direction == CELL_SPURS_EVENT_FLAG_ANY2ANY && ctrl.ppuWaitMask)
 		{
 			u16 ppuRelevantEvents = (ctrl.events | bits) & ctrl.ppuWaitMask;
 
@@ -3372,87 +3630,58 @@ s32 cellSpursEventFlagSet(ppu_thread& ppu, vm::ptr<CellSpursEventFlag> eventFlag
 			{
 				ctrl.ppuPendingRecv = 1;
 				ctrl.ppuWaitMask    = 0;
-				ppuEvents      = ppuRelevantEvents;
 				eventsToClear  = ppuRelevantEvents;
-				ppuWaitSlot    = ctrl.ppuWaitSlotAndMode >> 4;
-				send           = true;
+				flag.pendingRecvTaskEvents[ctrl.ppuWaitSlotAndMode >> 4] = ppuRelevantEvents;
+				port = flag.eventPortId;
 			}
 		}
 
-		s32 i                 = CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS - 1;
-		s32 j                 = 0;
-		u16 relevantWaitSlots = eventFlag.spuTaskUsedWaitSlots & ~ctrl.spuTaskPendingRecv;
-		while (relevantWaitSlots)
+		u16 received[CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS];
+		const u16 pendingRecv = flag.collect_spu_waiters(ctrl.events | bits, eventsToClear, received);
+		flag_owner = flag.addr;
+		uses_workload_ids = flag.isIwl;
+		for (u32 slot = 0; slot < CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS; ++slot)
 		{
-			if (relevantWaitSlots & 0x0001)
+			if (pendingRecv & (0x8000u >> slot))
 			{
-				u16 spuTaskRelevantEvents = (ctrl.events | bits) & eventFlag.spuTaskWaitMask[i];
-
-				// Unblock the waiting SPU task if either all the bits being waited by the task have been set or
-				// if the wait mode of the task is OR and atleast one bit the thread is waiting on has been set
-				if ((eventFlag.spuTaskWaitMask[i] & ~spuTaskRelevantEvents) == 0 ||
-					(((eventFlag.spuTaskWaitMode >> j) & 0x0001) == CELL_SPURS_EVENT_FLAG_OR && spuTaskRelevantEvents != 0))
-				{
-					eventsToClear            |= spuTaskRelevantEvents;
-					pendingRecv              |= 1 << j;
-					pendingRecvTaskEvents[j]  = spuTaskRelevantEvents;
-				}
+				flag.pendingRecvTaskEvents[slot] = received[slot];
+				tasks[task_count++] = {flag.waitingTaskId[slot], flag.waitingTaskWklId[slot]};
 			}
-
-			relevantWaitSlots >>= 1;
-			i--;
-			j++;
 		}
 
 		ctrl.events             |= bits;
 		ctrl.spuTaskPendingRecv |= pendingRecv;
 
 		// If the clear flag is AUTO then clear the bits comnsumed by all tasks marked to be unblocked
-		if (eventFlag.clearMode == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO)
+		if (flag.clearMode == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO)
 		{
 			 ctrl.events &= ~eventsToClear;
 		}
 
-		//eventFlagControl = ((u64)events << 48) | ((u64)spuTaskPendingRecv << 32) | ((u64)ppuWaitMask << 16) | ((u64)ppuWaitSlotAndMode << 8) | (u64)ppuPendingRecv;
 	});
 
 	static_cast<void>(ppu.test_stopped());
 
-	if (send)
+	if (port)
 	{
-		// Signal the PPU thread to be woken up
-		eventFlag->pendingRecvTaskEvents[ppuWaitSlot] = ppuEvents;
-
-		ensure(sys_event_port_send(eventFlag->eventPortId, 0, 0, 0) == 0);
+		ensure(sys_event_port_send(*port, 0, 0, 0) == 0);
 		static_cast<void>(ppu.test_stopped());
 	}
 
-	if (pendingRecv)
+	for (u32 i = 0; i < task_count; ++i)
 	{
-		// Signal each SPU task whose conditions have been met to be woken up
-		for (s32 i = 0; i < CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS; i++)
+		const auto& task = tasks[i];
+		u64 taskset_addr = flag_owner;
+		if (uses_workload_ids && spurs_get_workload_data(vm::cast(flag_owner), task.workload_id, taskset_addr))
 		{
-			if (pendingRecv & (0x8000 >> i))
-			{
-				eventFlag->pendingRecvTaskEvents[i] = pendingRecvTaskEvents[i];
-				vm::var<vm::ptr<CellSpursTaskset>> taskset;
-				if (eventFlag->isIwl)
-				{
-					cellSpursLookUpTasksetAddress(ppu, vm::cast(eventFlag->addr), taskset, eventFlag->waitingTaskWklId[i]);
-				}
-				else
-				{
-					*taskset = vm::cast(eventFlag->addr);
-				}
+			return CELL_SPURS_TASK_ERROR_FATAL;
+		}
 
-				auto rc = _cellSpursSendSignal(ppu, *taskset, eventFlag->waitingTaskId[i]);
-				if (rc + 0u == CELL_SPURS_TASK_ERROR_INVAL || rc + 0u == CELL_SPURS_TASK_ERROR_STAT)
-				{
-					return CELL_SPURS_TASK_ERROR_FATAL;
-				}
-
-				ensure(rc == CELL_OK);
-			}
+		const s32 rc = _cellSpursSendSignal(ppu, vm::cast(taskset_addr), task.task_id);
+		if (rc != CELL_OK)
+		{
+			cellSpurs.error("cellSpursEventFlagSet: signal to task %u in taskset 0x%x failed (0x%08x)", task.task_id, taskset_addr, rc);
+			return CELL_SPURS_TASK_ERROR_FATAL;
 		}
 	}
 
@@ -3481,136 +3710,54 @@ s32 _spurs::event_flag_wait(ppu_thread& ppu, vm::ptr<CellSpursEventFlag> eventFl
 		return CELL_SPURS_TASK_ERROR_PERM;
 	}
 
-	if (block && eventFlag->spuPort == CELL_SPURS_EVENT_FLAG_INVALID_SPU_PORT)
+	auto& savestate = *ppu.optional_savestate_state;
+	const auto flag = vm::unsafe_ptr_cast<CellSpursEventFlag_x00>(eventFlag);
+	CellSpursEventFlag_x00::PpuWait result;
+	const auto [resuming, saved_slot] = block && ppu.loaded_from_savestate
+		? savestate.try_read<u8>()
+		: std::pair{false, u8{0}};
+	if (resuming)
 	{
-		return CELL_SPURS_TASK_ERROR_STAT;
+		savestate.clear();
+		result.slot = saved_slot;
+	}
+	else
+	{
+		const u16 requested = *mask;
+		ppu.state += cpu_flag::wait;
+		vm::reservation_op(ppu, flag, [&](CellSpursEventFlag_x00& locked)
+		{
+			result = locked.prepare_ppu_wait(requested, mode, block != 0);
+			return result.error == CELL_OK;
+		});
+		if (result.error)
+		{
+			static_cast<void>(ppu.test_stopped());
+			return result.error;
+		}
 	}
 
-	if (eventFlag->ctrl.raw().ppuWaitMask || eventFlag->ctrl.raw().ppuPendingRecv)
+	if (result.slot < CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS)
 	{
-		return CELL_SPURS_TASK_ERROR_BUSY;
-	}
-
-	bool recv;
-	s32  rc;
-	u16  receivedEvents;
-	vm::atomic_op(eventFlag->ctrl, [eventFlag, mask, mode, block, &recv, &rc, &receivedEvents](CellSpursEventFlag::ControlSyncVar& ctrl)
-	{
-		u16 relevantEvents = ctrl.events & *mask;
-		if (eventFlag->direction == CELL_SPURS_EVENT_FLAG_ANY2ANY)
-		{
-			// Make sure the wait mask and mode specified does not conflict with that of the already waiting tasks.
-			// Conflict scenarios:
-			// OR  vs OR  - A conflict never occurs
-			// OR  vs AND - A conflict occurs if the masks for the two tasks overlap
-			// AND vs AND - A conflict occurs if the masks for the two tasks are not the same
-
-			// Determine the set of all already waiting tasks whose wait mode/mask can possibly conflict with the specified wait mode/mask.
-			// This set is equal to 'set of all tasks waiting' - 'set of all tasks whose wait conditions have been met'.
-			// If the wait mode is OR, we prune the set of all tasks that are waiting in OR mode from the set since a conflict cannot occur
-			// with an already waiting task in OR mode.
-			u16 relevantWaitSlots = eventFlag->spuTaskUsedWaitSlots & ~ctrl.spuTaskPendingRecv;
-			if (mode == CELL_SPURS_EVENT_FLAG_OR)
-			{
-				relevantWaitSlots &= eventFlag->spuTaskWaitMode;
-			}
-
-			s32 i = CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS - 1;
-			while (relevantWaitSlots)
-			{
-				if (relevantWaitSlots & 0x0001)
-				{
-					if (eventFlag->spuTaskWaitMask[i] & *mask && eventFlag->spuTaskWaitMask[i] != *mask)
-					{
-						rc = CELL_SPURS_TASK_ERROR_AGAIN;
-						return;
-					}
-				}
-
-				relevantWaitSlots >>= 1;
-				i--;
-			}
-		}
-
-		// There is no need to block if all bits required by the wait operation have already been set or
-		// if the wait mode is OR and atleast one of the bits required by the wait operation has been set.
-		if ((*mask & ~relevantEvents) == 0 || (mode == CELL_SPURS_EVENT_FLAG_OR && relevantEvents))
-		{
-			// If the clear flag is AUTO then clear the bits comnsumed by this thread
-			if (eventFlag->clearMode == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO)
-			{
-				ctrl.events &= ~relevantEvents;
-			}
-
-			recv           = false;
-			receivedEvents = relevantEvents;
-		}
-		else
-		{
-			// If we reach here it means that the conditions for this thread have not been met.
-			// If this is a try wait operation then do not block but return an error code.
-			if (block == 0)
-			{
-				rc = CELL_SPURS_TASK_ERROR_BUSY;
-				return;
-			}
-
-			ctrl.ppuWaitSlotAndMode = 0;
-			if (eventFlag->direction == CELL_SPURS_EVENT_FLAG_ANY2ANY)
-			{
-				// Find an unsed wait slot
-				s32 i                    = 0;
-				u16 spuTaskUsedWaitSlots = eventFlag->spuTaskUsedWaitSlots;
-				while (spuTaskUsedWaitSlots & 0x0001)
-				{
-					spuTaskUsedWaitSlots >>= 1;
-					i++;
-				}
-
-				if (i == CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS)
-				{
-					// Event flag has no empty wait slots
-					rc = CELL_SPURS_TASK_ERROR_BUSY;
-					return;
-				}
-
-				// Mark the found wait slot as used by this thread
-				ctrl.ppuWaitSlotAndMode = (CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS - 1 - i) << 4;
-			}
-
-			// Save the wait mask and mode for this thread
-			ctrl.ppuWaitSlotAndMode |= mode;
-			ctrl.ppuWaitMask         = *mask;
-
-			recv = true;
-		}
-
-		//eventFlagControl = ((u64)events << 48) | ((u64)spuTaskPendingRecv << 32) | ((u64)ppuWaitMask << 16) | ((u64)ppuWaitSlotAndMode << 8) | (u64)ppuPendingRecv;
-		rc = CELL_OK;
-	});
-
-	if (rc != CELL_OK)
-	{
-		return rc;
-	}
-
-	if (recv)
-	{
-		// Block till something happens
+		const u64 argument = ppu.gpr[3];
 		ensure(sys_event_queue_receive(ppu, eventFlag->eventQueueId, vm::null, 0) == 0);
-		static_cast<void>(ppu.test_stopped());
-
-		s32 i = 0;
-		if (eventFlag->direction == CELL_SPURS_EVENT_FLAG_ANY2ANY)
+		if (ppu.state & cpu_flag::again)
 		{
-			i = eventFlag->ctrl.raw().ppuWaitSlotAndMode >> 4;
+			ppu.gpr[3] = argument;
+			savestate(result.slot);
+			return CELL_OK;
 		}
 
-		*mask = eventFlag->pendingRecvTaskEvents[i];
-		vm::atomic_op(eventFlag->ctrl, [](CellSpursEventFlag::ControlSyncVar& ctrl) { ctrl.ppuPendingRecv = 0; });
+		ppu.state += cpu_flag::wait;
+		vm::reservation_op(ppu, flag, [&](CellSpursEventFlag_x00& locked)
+		{
+			result.received = locked.pendingRecvTaskEvents[result.slot];
+			locked.ctrl.ppuPendingRecv = 0;
+		});
 	}
 
-	*mask = receivedEvents;
+	static_cast<void>(ppu.test_stopped());
+	vm::write16(mask.addr(), result.received, &ppu);
 	return CELL_OK;
 }
 
@@ -3631,9 +3778,15 @@ s32 cellSpursEventFlagTryWait(ppu_thread& ppu, vm::ptr<CellSpursEventFlag> event
 }
 
 /// Attach an LV2 event queue to a SPURS event flag
+static s32 spurs_event_flag_queue_error(s32 error)
+{
+	const auto code = static_cast<u32>(error);
+	return (code & 0x0fff0000) == 0x00410000 ? static_cast<s32>(0x80410900 | (code & 0xff)) : error;
+}
+
 s32 cellSpursEventFlagAttachLv2EventQueue(ppu_thread& ppu, vm::ptr<CellSpursEventFlag> eventFlag)
 {
-	cellSpurs.warning("cellSpursEventFlagAttachLv2EventQueue(eventFlag=*0x%x)", eventFlag);
+	cellSpurs.trace("cellSpursEventFlagAttachLv2EventQueue(eventFlag=*0x%x)", eventFlag);
 
 	if (!eventFlag)
 	{
@@ -3642,7 +3795,7 @@ s32 cellSpursEventFlagAttachLv2EventQueue(ppu_thread& ppu, vm::ptr<CellSpursEven
 
 	if (!eventFlag.aligned())
 	{
-		return CELL_SPURS_TASK_ERROR_AGAIN;
+		return CELL_SPURS_TASK_ERROR_ALIGN;
 	}
 
 	if (eventFlag->direction != CELL_SPURS_EVENT_FLAG_SPU2PPU && eventFlag->direction != CELL_SPURS_EVENT_FLAG_ANY2ANY)
@@ -3669,21 +3822,17 @@ s32 cellSpursEventFlagAttachLv2EventQueue(ppu_thread& ppu, vm::ptr<CellSpursEven
 	vm::var<u32> eventQueueId;
 	vm::var<u8>  port;
 
-	auto failure = [](s32 rc) -> s32
-	{
-		// Return rc if its an error code from SPURS otherwise convert the error code to a SPURS task error code
-		return (rc & 0x0FFF0000) == 0x00410000 ? rc : (0x80410900 | (rc & 0xFF));
-	};
-
 	if (s32 rc = _spurs::create_lv2_eq(ppu, spurs, eventQueueId, port, 1, sys_event_queue_attribute_t{SYS_SYNC_PRIORITY, SYS_PPU_QUEUE, {"_spuEvF\0"_u64}}))
 	{
-		return failure(rc);
+		return spurs_event_flag_queue_error(rc);
 	}
 
 	auto success = [&]
 	{
-		eventFlag->eventQueueId = *eventQueueId;
-		eventFlag->spuPort      = *port;
+		vm::write32(eventFlag.addr() + offsetof(CellSpursEventFlag, eventQueueId), *eventQueueId);
+		atomic_fence_seq_cst();
+		vm::write8(eventFlag.addr() + offsetof(CellSpursEventFlag, spuPort), *port);
+		atomic_fence_seq_cst();
 	};
 
 	if (eventFlag->direction == CELL_SPURS_EVENT_FLAG_ANY2ANY)
@@ -3696,19 +3845,19 @@ s32 cellSpursEventFlagAttachLv2EventQueue(ppu_thread& ppu, vm::ptr<CellSpursEven
 			rc = sys_event_port_connect_local(ppu, *eventPortId, *eventQueueId);
 			if (rc == CELL_OK)
 			{
-				eventFlag->eventPortId = *eventPortId;
+				vm::write32(eventFlag.addr() + offsetof(CellSpursEventFlag, eventPortId), *eventPortId);
 				return success(), CELL_OK;
 			}
 
 			sys_event_port_destroy(ppu, *eventPortId);
 		}
 
-		if (_spurs::detach_lv2_eq(spurs, *port, true) == CELL_OK)
+		if (_spurs::detach_lv2_eq(ppu, spurs, *port, true) == CELL_OK)
 		{
 			sys_event_queue_destroy(ppu, *eventQueueId, SYS_EVENT_QUEUE_DESTROY_FORCE);
 		}
 
-		return failure(rc);
+		return spurs_event_flag_queue_error(rc);
 	}
 
 	return success(), CELL_OK;
@@ -3717,7 +3866,7 @@ s32 cellSpursEventFlagAttachLv2EventQueue(ppu_thread& ppu, vm::ptr<CellSpursEven
 /// Detach an LV2 event queue from SPURS event flag
 s32 cellSpursEventFlagDetachLv2EventQueue(ppu_thread& ppu, vm::ptr<CellSpursEventFlag> eventFlag)
 {
-	cellSpurs.warning("cellSpursEventFlagDetachLv2EventQueue(eventFlag=*0x%x)", eventFlag);
+	cellSpurs.trace("cellSpursEventFlagDetachLv2EventQueue(eventFlag=*0x%x)", eventFlag);
 
 	if (!eventFlag)
 	{
@@ -3726,7 +3875,7 @@ s32 cellSpursEventFlagDetachLv2EventQueue(ppu_thread& ppu, vm::ptr<CellSpursEven
 
 	if (!eventFlag.aligned())
 	{
-		return CELL_SPURS_TASK_ERROR_AGAIN;
+		return CELL_SPURS_TASK_ERROR_ALIGN;
 	}
 
 	if (eventFlag->direction != CELL_SPURS_EVENT_FLAG_SPU2PPU && eventFlag->direction != CELL_SPURS_EVENT_FLAG_ANY2ANY)
@@ -3734,19 +3883,28 @@ s32 cellSpursEventFlagDetachLv2EventQueue(ppu_thread& ppu, vm::ptr<CellSpursEven
 		return CELL_SPURS_TASK_ERROR_PERM;
 	}
 
-	if (eventFlag->spuPort == CELL_SPURS_EVENT_FLAG_INVALID_SPU_PORT)
+	u8 port = CELL_SPURS_EVENT_FLAG_INVALID_SPU_PORT;
+	s32 error = CELL_OK;
+	ppu.state += cpu_flag::wait;
+	if (!vm::reservation_op<true>(ppu, vm::unsafe_ptr_cast<CellSpursEventFlag_x00>(eventFlag), [&](CellSpursEventFlag_x00& flag)
 	{
-		return CELL_SPURS_TASK_ERROR_STAT;
-	}
-
-	if (eventFlag->ctrl.raw().ppuWaitMask || eventFlag->ctrl.raw().ppuPendingRecv)
+		if (flag.spuPort == CELL_SPURS_EVENT_FLAG_INVALID_SPU_PORT)
+		{
+			error = CELL_SPURS_TASK_ERROR_STAT;
+			return false;
+		}
+		if (flag.ctrl.ppuWaitMask || flag.ctrl.ppuPendingRecv)
+		{
+			error = CELL_SPURS_TASK_ERROR_BUSY;
+			return false;
+		}
+		port = flag.spuPort;
+		flag.spuPort = CELL_SPURS_EVENT_FLAG_INVALID_SPU_PORT;
+		return true;
+	}))
 	{
-		return CELL_SPURS_TASK_ERROR_BUSY;
+		return error;
 	}
-
-	const u8 port = eventFlag->spuPort;
-
-	eventFlag->spuPort = CELL_SPURS_EVENT_FLAG_INVALID_SPU_PORT;
 
 	vm::ptr<CellSpurs> spurs;
 	if (eventFlag->isIwl == 1)
@@ -3765,14 +3923,14 @@ s32 cellSpursEventFlagDetachLv2EventQueue(ppu_thread& ppu, vm::ptr<CellSpursEven
 		sys_event_port_destroy(ppu, eventFlag->eventPortId);
 	}
 
-	s32 rc = _spurs::detach_lv2_eq(spurs, port, true);
+	s32 rc = _spurs::detach_lv2_eq(ppu, spurs, port, true);
 
 	if (rc == CELL_OK)
 	{
 		rc = sys_event_queue_destroy(ppu, eventFlag->eventQueueId, SYS_EVENT_QUEUE_DESTROY_FORCE);
 	}
 
-	return CELL_OK;
+	return spurs_event_flag_queue_error(rc);
 }
 
 /// Get send-receive direction of the SPURS event flag
@@ -3828,7 +3986,7 @@ s32 cellSpursEventFlagGetTasksetAddress(vm::ptr<CellSpursEventFlag> eventFlag, v
 		return CELL_SPURS_TASK_ERROR_ALIGN;
 	}
 
-	taskset->set(eventFlag->isIwl ? 0u : vm::cast(eventFlag->addr));
+	taskset->set(eventFlag->isIwl ? 0u : static_cast<u32>(+eventFlag->addr));
 	return CELL_OK;
 }
 
@@ -3874,9 +4032,32 @@ s32 cellSpursLFQueueGetTasksetAddress()
 	return CELL_OK;
 }
 
-s32 _cellSpursQueueInitialize()
+s32 _cellSpursQueueInitialize(vm::ptr<CellSpurs> spurs, vm::ptr<CellSpursTaskset> taskset, vm::ptr<CellSpursQueue> queue, vm::cptr<void> buffer, u32 entry_size, u32 depth, u32 direction)
 {
-	UNIMPLEMENTED_FUNC(cellSpurs);
+	cellSpurs.trace("_cellSpursQueueInitialize(spurs=*0x%x, taskset=*0x%x, queue=*0x%x, buffer=*0x%x, entry_size=%u, depth=%u, direction=%u)",
+		spurs, taskset, queue, buffer, entry_size, depth, direction);
+
+	if ((!spurs && !taskset) || !queue || (entry_size && !buffer))
+		return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+	if (!spurs.aligned() || !taskset.aligned() || !queue.aligned() || (buffer.addr() & 0xf))
+		return CELL_SPURS_TASK_ERROR_ALIGN;
+	if ((taskset && taskset->wid >= CELL_SPURS_MAX_WORKLOAD2)
+		|| entry_size > 0x4000 || (entry_size & 0xf) || !depth || depth >= (1u << 30)
+		|| direction > CELL_SYNC_QUEUE_PPU2SPU)
+		return CELL_SPURS_TASK_ERROR_INVAL;
+
+	CellSpursQueue initialized{};
+	initialized.entry_size = entry_size;
+	initialized.depth = depth;
+	initialized.buffer = buffer;
+	initialized.spu_port = 0xffffffffu;
+	initialized.direction = direction;
+	initialized.taskset = taskset;
+	initialized.spurs.set(taskset ? static_cast<u32>(taskset->spurs.addr()) : spurs.addr());
+
+	if (!vm::try_access(queue.addr(), &initialized, offsetof(CellSpursQueue, reserved), true))
+		return CELL_EFAULT;
+	atomic_fence_seq_cst();
 	return CELL_OK;
 }
 
@@ -3910,9 +4091,20 @@ s32 cellSpursQueueGetTasksetAddress()
 	return CELL_OK;
 }
 
-s32 cellSpursQueueClear()
+s32 cellSpursQueueClear(ppu_thread& ppu, vm::ptr<CellSpursQueue> queue)
 {
-	UNIMPLEMENTED_FUNC(cellSpurs);
+	cellSpurs.trace("cellSpursQueueClear(queue=*0x%x)", queue);
+
+	if (!queue)
+		return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+	if (!queue.aligned())
+		return CELL_SPURS_TASK_ERROR_ALIGN;
+
+	ppu.state += cpu_flag::wait;
+	const bool cleared = vm::reservation_op(ppu, queue, &CellSpursQueue::try_clear);
+	static_cast<void>(ppu.test_stopped());
+	if (!cleared)
+		return CELL_SPURS_TASK_ERROR_BUSY;
 	return CELL_OK;
 }
 
@@ -3940,6 +4132,11 @@ s32 cellSpursQueueGetDirection()
 	return CELL_OK;
 }
 
+#ifdef RPCS3_WEB
+std::atomic<u32> g_spurs_taskset_hle_creations{0};
+std::atomic<u32> g_spurs_taskset_attribute_hle_creations{0};
+#endif
+
 s32 _spurs::create_taskset(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<CellSpursTaskset> taskset, u64 args, vm::cptr<u8[8]> priority, u32 max_contention, vm::cptr<char> name, u32 size, s32 enable_clear_ls)
 {
 	if (!spurs || !taskset)
@@ -3952,12 +4149,51 @@ s32 _spurs::create_taskset(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<Ce
 		return CELL_SPURS_TASK_ERROR_ALIGN;
 	}
 
+#ifdef RPCS3_WEB
+	const auto resources = ppu_web_find_spurs_firmware_resources();
+	if (resources && (!priority || (size != sizeof(CellSpursTaskset) && size != sizeof(CellSpursTaskset2))))
+		return priority ? CELL_SPURS_TASK_ERROR_INVAL : CELL_SPURS_TASK_ERROR_NULL_POINTER;
+#endif
+
 	memset(taskset.get_ptr(), 0, size);
 
 	taskset->spurs = spurs;
 	taskset->args = args;
 	taskset->enable_clear_ls = enable_clear_ls > 0 ? 1 : 0;
 	taskset->size = size;
+
+#ifdef RPCS3_WEB
+	if (resources)
+	{
+		// Policy and task errors share their low byte, but use different facility codes.
+		const auto task_error = [](s32 error) -> s32
+		{
+			if ((static_cast<u32>(error) & 0xffffff00) == 0x80410800)
+				return static_cast<s32>(static_cast<u32>(error) | 0x100);
+			return error;
+		};
+		vm::var<CellSpursWorkloadAttribute> attr;
+		if (const s32 rc = _cellSpursWorkloadAttributeInitialize(ppu, attr, 1, SYS_PROCESS_PARAM_VERSION_330_0,
+			vm::cptr<void>::make(resources->policy_module), resources->policy_size, taskset.addr(), priority, 8, max_contention))
+			return task_error(rc);
+
+		attr->nameClass = vm::cptr<char>::make(resources->workload_class);
+		attr->nameInstance = name;
+		attr->hook = vm::ptr<CellSpursShutdownCompletionEventHook>::make(resources->shutdown_callback);
+		attr->hookArg = taskset;
+
+		vm::var<u32> wid;
+		if (const s32 rc = cellSpursAddWorkloadWithAttribute(ppu, spurs, wid, attr))
+			return task_error(rc);
+
+		taskset->wkl_flag_wait_task = 0x80;
+		taskset->wid = *wid;
+		if (const s32 rc = cellSpursSetExceptionEventHandler(ppu, spurs, *wid, vm::ptr<void>::make(resources->exception_callback)))
+			return task_error(rc);
+		g_spurs_taskset_hle_creations.fetch_add(1, std::memory_order_relaxed);
+		return CELL_OK;
+	}
+#endif
 
 	vm::var<CellSpursWorkloadAttribute> wkl_attr;
 	_cellSpursWorkloadAttributeInitialize(ppu, wkl_attr, 1, SYS_PROCESS_PARAM_VERSION_330_0, vm::cptr<void>::make(SPURS_IMG_ADDR_TASKSET_PM), 0x1E40 /*pm_size*/,
@@ -4003,10 +4239,22 @@ s32 cellSpursCreateTasksetWithAttribute(ppu_thread& ppu, vm::ptr<CellSpurs> spur
 
 	auto rc = _spurs::create_taskset(ppu, spurs, taskset, attr->args, attr.ptr(&CellSpursTasksetAttribute::priority), attr->max_contention, attr->name, attr->taskset_size, attr->enable_clear_ls);
 
-	if (attr->taskset_size >= sizeof(CellSpursTaskset2))
+#ifdef RPCS3_WEB
+	if (!rc)
 	{
-		// TODO: Implement this
+		const auto resources = ppu_web_find_spurs_firmware_resources();
+		if (resources && resources->exit_code_program)
+		{
+			if (attr->taskset_size == sizeof(CellSpursTaskset2))
+			{
+				auto extended = vm::ptr<CellSpursTaskset2>::make(taskset.addr());
+				extended->exit_code_data = resources->exit_code_program | (utils::align<u32>(resources->exit_code_size, 128) / 128);
+				vm::note_write(extended.ptr(&CellSpursTaskset2::exit_code_data).addr(), sizeof(extended->exit_code_data));
+			}
+			g_spurs_taskset_attribute_hle_creations.fetch_add(1, std::memory_order_relaxed);
+		}
 	}
+#endif
 
 	return rc;
 }
@@ -4018,11 +4266,128 @@ s32 cellSpursCreateTaskset(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<Ce
 	return _spurs::create_taskset(ppu, spurs, taskset, args, priority, maxContention, vm::null, sizeof(CellSpursTaskset), 0);
 }
 
-s32 cellSpursJoinTaskset(vm::ptr<CellSpursTaskset> taskset)
+s32 cellSpursJoinTaskset(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset)
 {
-	cellSpurs.warning("cellSpursJoinTaskset(taskset=*0x%x)", taskset);
+	cellSpurs.trace("cellSpursJoinTaskset(taskset=*0x%x)", taskset);
 
-	UNIMPLEMENTED_FUNC(cellSpurs);
+	if (!taskset)
+		return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+	if (!taskset.aligned())
+		return CELL_SPURS_TASK_ERROR_ALIGN;
+
+	const u32 wid = taskset->wid;
+	if (wid >= CELL_SPURS_MAX_WORKLOAD2)
+		return CELL_SPURS_TASK_ERROR_INVAL;
+
+	enum class phase : u8 { start, join_flag, workload_semaphore };
+	auto& savestate = *ppu.optional_savestate_state;
+	const auto [restoring, resume_phase] = ppu.loaded_from_savestate
+		? savestate.try_read<phase>()
+		: std::pair{false, phase::start};
+	if (restoring)
+		savestate.clear();
+
+	const u64 argument = ppu.gpr[3];
+	const auto suspend = [&](phase next)
+	{
+		if (cpu_flag::again - ppu.state)
+			return false;
+		ppu.gpr[3] = argument;
+		savestate(next);
+		return true;
+	};
+
+	if (resume_phase != phase::workload_semaphore
+		&& taskset->size >= sizeof(CellSpursTaskset2)
+		&& (taskset->event_flag_id1 || taskset->event_flag_id2))
+	{
+		const auto state = vm::unsafe_ptr_cast<spurs_taskset_signal_op>(taskset);
+		bool wait_for_tasks = resume_phase == phase::join_flag;
+		if (!wait_for_tasks)
+		{
+			using preparation = spurs_taskset_signal_op::JoinPreparation;
+			preparation prepared;
+			ppu.state += cpu_flag::wait;
+			vm::reservation_op(ppu, state, [&](spurs_taskset_signal_op& locked)
+			{
+				prepared = locked.prepare_join();
+				return prepared == preparation::started;
+			});
+			static_cast<void>(ppu.test_stopped());
+			if (prepared == preparation::already_joining)
+				return CELL_SPURS_TASK_ERROR_INVAL;
+			wait_for_tasks = prepared == preparation::needs_event;
+		}
+
+		if (wait_for_tasks)
+		{
+			if (resume_phase == phase::start)
+			{
+				vm::var<sys_event_flag_attribute_t, vm::stack_allocator<ppu_thread>> attr;
+				vm::var<u32, vm::stack_allocator<ppu_thread>> created_event;
+				attr->protocol = SYS_SYNC_PRIORITY;
+				attr->pshared = SYS_SYNC_NOT_PROCESS_SHARED;
+				attr->type = SYS_SYNC_WAITER_MULTIPLE;
+				std::memcpy(attr->name, "taskset2", sizeof(attr->name));
+				if (const s32 rc = sys_event_flag_create(ppu, created_event, attr, 0))
+					return rc;
+
+				ppu.state += cpu_flag::wait;
+				const bool claimed = vm::reservation_op(ppu, state, [&](spurs_taskset_signal_op& locked)
+				{
+					if (locked.enable_clear_ls & CELL_SPURS_TASKSET_JOINING)
+						return false;
+
+					vm::write32(taskset.ptr(&CellSpursTaskset::join_event_flag).addr(), *created_event);
+					locked.enable_clear_ls |= CELL_SPURS_TASKSET_JOINING;
+					wait_for_tasks = locked.x71 != 0;
+					return true;
+				});
+				static_cast<void>(ppu.test_stopped());
+				if (!claimed)
+				{
+					sys_event_flag_destroy(ppu, *created_event);
+					static_cast<void>(ppu.test_stopped());
+					return CELL_SPURS_TASK_ERROR_INVAL;
+				}
+			}
+
+			if (wait_for_tasks)
+			{
+				vm::var<u64, vm::stack_allocator<ppu_thread>> events;
+				const s32 rc = sys_event_flag_wait(ppu, taskset->join_event_flag, 1, SYS_EVENT_FLAG_WAIT_OR, events, 0);
+				if (suspend(phase::join_flag))
+					return CELL_OK;
+				if (rc || *events != 1u)
+					cellSpurs.error("cellSpursJoinTaskset(): join flag wait returned 0x%x with events 0x%llx", rc, +*events);
+			}
+
+			sys_event_flag_destroy(ppu, taskset->join_event_flag);
+		}
+
+		if (taskset->event_flag_id1)
+			sys_event_flag_destroy(ppu, taskset->event_flag_id1);
+		if (taskset->event_flag_id2)
+			sys_event_flag_destroy(ppu, taskset->event_flag_id2);
+	}
+
+	const vm::ptr<CellSpurs> spurs = +taskset->spurs;
+	const s32 shutdown = resume_phase == phase::workload_semaphore
+		? static_cast<s32>(sys_semaphore_wait(ppu, static_cast<u32>(spurs->wklSyncInfo(wid).sem), 0))
+		: cellSpursWaitForWorkloadShutdown(ppu, spurs, wid);
+	if (suspend(phase::workload_semaphore))
+		return CELL_OK;
+	if (shutdown + 0u == CELL_SPURS_POLICY_MODULE_ERROR_INVAL)
+		return CELL_SPURS_TASK_ERROR_INVAL;
+	if (shutdown + 0u == CELL_SPURS_POLICY_MODULE_ERROR_STAT || (resume_phase == phase::workload_semaphore && spurs->exception))
+		return CELL_SPURS_TASK_ERROR_STAT;
+	if (shutdown)
+		return shutdown;
+	if (const s32 rc = cellSpursRemoveWorkload(ppu, spurs, wid))
+		return rc;
+
+	vm::write32(taskset.ptr(&CellSpursTaskset::wid).addr(), CELL_SPURS_MAX_WORKLOAD2, &ppu);
+	static_cast<void>(ppu.test_stopped());
 	return CELL_OK;
 }
 
@@ -4061,7 +4426,7 @@ s32 cellSpursShutdownTaskset(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset)
 
 	const u32 wid = taskset->wid;
 
-	if (wid >= CELL_SPURS_MAX_WORKLOAD)
+	if (wid >= CELL_SPURS_MAX_WORKLOAD2)
 	{
 		return CELL_SPURS_TASK_ERROR_INVAL;
 	}
@@ -4082,114 +4447,59 @@ s32 cellSpursShutdownTaskset(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset)
 	return shutdown_error;
 }
 
-s32 _spurs::create_task(vm::ptr<CellSpursTaskset> taskset, vm::ptr<u32> task_id, vm::cptr<void> elf, vm::cptr<void> context, u32 size, vm::ptr<CellSpursTaskLsPattern> ls_pattern, vm::ptr<CellSpursTaskArgument> arg)
+static s32 spurs_validate_task_elf(vm::cptr<void> elf);
+
+s32 _spurs::create_task(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset, u32& task_id,
+	vm::cptr<void> elf, vm::cptr<void> context, u32 size, vm::cptr<CellSpursTaskLsPattern> ls_pattern, vm::cptr<CellSpursTaskArgument> arg)
 {
 	if (!taskset || !elf)
-	{
 		return CELL_SPURS_TASK_ERROR_NULL_POINTER;
-	}
 
-	if (!elf.aligned(16))
-	{
+	const u32 alignment = _spurs::get_sdk_version() > 0x27ffff ? 128 : 16;
+	if (!elf.aligned(16) || !context.aligned(alignment))
 		return CELL_SPURS_TASK_ERROR_ALIGN;
-	}
+	if (context && size < CELL_SPURS_TASK_EXECUTION_CONTEXT_SIZE)
+		return CELL_SPURS_TASK_ERROR_INVAL;
+	if (const s32 error = spurs_validate_task_elf(elf))
+		return error;
 
-	if (_spurs::get_sdk_version() < 0x27FFFF)
-	{
-		if (!context.aligned(16))
-		{
-			return CELL_SPURS_TASK_ERROR_ALIGN;
-		}
-	}
-	else
-	{
-		if (!context.aligned(128))
-		{
-			return CELL_SPURS_TASK_ERROR_ALIGN;
-		}
-	}
-
-	u32 alloc_ls_blocks = 0;
-
+	CellSpursTaskset::TaskInfo info{};
+	info.elf = elf;
+	if (arg && !vm::try_access(arg.addr(), &info.args, sizeof(info.args), false))
+		return CELL_EFAULT;
 	if (context)
 	{
-		if (size < CELL_SPURS_TASK_EXECUTION_CONTEXT_SIZE)
-		{
-			return CELL_SPURS_TASK_ERROR_INVAL;
-		}
-
-		alloc_ls_blocks = size > 0x3D400 ? 0x7A : ((size - 0x400) >> 11);
+		const u32 capacity = std::min<u32>((size - CELL_SPURS_TASK_EXECUTION_CONTEXT_SIZE) >> 11, 0x7a);
+		info.context_save_storage_and_alloc_ls_blocks = context.addr() | capacity;
 		if (ls_pattern)
 		{
-			v128 ls_pattern_128 = v128::from64r(ls_pattern->_u64[0], ls_pattern->_u64[1]);
-
-			const u32 ls_blocks = utils::popcnt128(ls_pattern_128._u);
-
-			if (ls_blocks > alloc_ls_blocks)
-			{
+			auto& pattern = info.ls_pattern;
+			if (!vm::try_access(ls_pattern.addr(), &pattern, sizeof(pattern), false))
+				return CELL_EFAULT;
+			u32 blocks = 0;
+			for (const auto& word : pattern._u32)
+				blocks += std::popcount(static_cast<u32>(word));
+			if (blocks > capacity || (pattern._u32[0] & 0xfc000000u))
 				return CELL_SPURS_TASK_ERROR_INVAL;
-			}
-
-			v128 _0 = v128::from32(0);
-			if ((ls_pattern_128 & v128::from32r(0xFC000000)) != _0)
-			{
-				// Prevent save/restore to SPURS management area
-				return CELL_SPURS_TASK_ERROR_INVAL;
-			}
 		}
 	}
-	else
+
+	ppu.state += cpu_flag::wait;
+	const bool allocated = vm::reservation_op(ppu, vm::unsafe_ptr_cast<spurs_taskset_signal_op>(taskset), [&](spurs_taskset_signal_op& state)
 	{
-		alloc_ls_blocks = 0;
-	}
-
-	// TODO: Verify the ELF header is proper and all its load segments are at address >= 0x3000
-
-	u32 tmp_task_id;
-
-	vm::light_op(*vm::_ptr<atomic_be_t<v128>>(taskset.ptr(&CellSpursTaskset::enabled).addr()), [&](atomic_be_t<v128>& ptr)
-	{
-		// NOTE: Realfw processes this using 4 32-bits atomic loops
-		// But here its processed within a single 128-bit atomic op
-		ptr.fetch_op([&](be_t<v128>& value)
-		{
-			auto value0 = value.value();
-
-			if (auto pos = std::countl_one(+value0._u64[0]); pos != 64)
-			{
-				tmp_task_id = pos;
-				value0._u64[0] |= (1ull << 63) >> pos;
-				value = value0;
-				return true;
-			}
-
-			if (auto pos = std::countl_one(+value0._u64[1]); pos != 64)
-			{
-				tmp_task_id = pos + 64;
-				value0._u64[1] |= (1ull << 63) >> pos;
-				value = value0;
-				return true;
-			}
-
-			tmp_task_id = CELL_SPURS_MAX_TASK;
+		task_id = state.first_free_task();
+		if (task_id == CELL_SPURS_MAX_TASK)
 			return false;
-		});
+
+		auto& task = taskset->task_info[task_id];
+		task = info;
+		vm::note_write(vm::get_addr(&task), sizeof(info));
+		state.enabled[task_id / 32] |= 0x80000000u >> (task_id % 32);
+		return true;
 	});
-
-	if (tmp_task_id >= CELL_SPURS_MAX_TASK)
-	{
+	static_cast<void>(ppu.test_stopped());
+	if (!allocated)
 		return CELL_SPURS_TASK_ERROR_AGAIN;
-	}
-
-	taskset->task_info[tmp_task_id].elf = elf;
-	taskset->task_info[tmp_task_id].context_save_storage_and_alloc_ls_blocks = (context.addr() | alloc_ls_blocks);
-	taskset->task_info[tmp_task_id].args                                     = *arg;
-	if (ls_pattern)
-	{
-		taskset->task_info[tmp_task_id].ls_pattern = *ls_pattern;
-	}
-
-	*task_id = tmp_task_id;
 	return CELL_OK;
 }
 
@@ -4207,7 +4517,7 @@ s32 _spurs::task_start(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset, u32 t
 	{
 		if (rc + 0u == CELL_SPURS_POLICY_MODULE_ERROR_STAT)
 		{
-			rc = CELL_SPURS_TASK_ERROR_STAT;
+			return CELL_SPURS_TASK_ERROR_STAT;
 		}
 		else
 		{
@@ -4222,7 +4532,7 @@ s32 cellSpursCreateTask(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset, vm::
 {
 	cellSpurs.warning("cellSpursCreateTask(taskset=*0x%x, taskID=*0x%x, elf=*0x%x, context=*0x%x, size=0x%x, lsPattern=*0x%x, argument=*0x%x)", taskset, taskId, elf, context, size, lsPattern, argument);
 
-	if (!taskset)
+	if (!taskset || !taskId)
 	{
 		return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 	}
@@ -4232,18 +4542,20 @@ s32 cellSpursCreateTask(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset, vm::
 		return CELL_SPURS_TASK_ERROR_ALIGN;
 	}
 
-	auto rc = _spurs::create_task(taskset, taskId, elf, context, size, lsPattern, argument);
+	u32 id;
+	auto rc = _spurs::create_task(ppu, taskset, id, elf, context, size, lsPattern, argument);
 	if (rc != CELL_OK)
 	{
 		return rc;
 	}
 
-	rc = _spurs::task_start(ppu, taskset, *taskId);
+	rc = _spurs::task_start(ppu, taskset, id);
 	if (rc != CELL_OK)
 	{
 		return rc;
 	}
 
+	vm::write32(taskId.addr(), id, &ppu);
 	return CELL_OK;
 }
 
@@ -4298,14 +4610,14 @@ s32 _cellSpursSendSignal(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset, u32
 		return true;
 	});
 
+	static_cast<void>(ppu.test_stopped());
+
 	switch (signal)
 	{
 	case 0: break;
 	case 1:
 	{
 		auto spurs = +taskset->spurs;
-
-		static_cast<void>(ppu.test_stopped());
 
 		ppu_execute<&cellSpursSendWorkloadSignal>(ppu, spurs, +taskset->wid);
 		auto rc = ppu_execute<&cellSpursWakeUp>(ppu, spurs);
@@ -4322,15 +4634,72 @@ s32 _cellSpursSendSignal(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset, u32
 	return CELL_OK;
 }
 
-s32 cellSpursCreateTaskWithAttribute()
+s32 cellSpursCreateTaskWithAttribute(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset, vm::ptr<u32> task_id, vm::cptr<CellSpursTaskAttribute> attribute)
 {
-	UNIMPLEMENTED_FUNC(cellSpurs);
+	cellSpurs.trace("cellSpursCreateTaskWithAttribute(taskset=*0x%x, task_id=*0x%x, attribute=*0x%x)", taskset, task_id, attribute);
+	if (!taskset || !task_id || !attribute)
+		return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+	if (!taskset.aligned() || !attribute.aligned())
+		return CELL_SPURS_TASK_ERROR_ALIGN;
+	if (attribute->revision != 1u)
+		return CELL_SPURS_TASK_ERROR_INVAL;
+
+	const auto exit_code = vm::ptr<CellSpursTaskExitCode>::make(static_cast<u32>(attribute->exit_code.addr()));
+	const auto taskset2 = vm::unsafe_ptr_cast<CellSpursTaskset2>(taskset);
+	if (attribute->exit_code && taskset->size < sizeof(CellSpursTaskset2))
+		return CELL_SPURS_TASK_ERROR_PERM;
+
+	u32 id;
+	const auto elf = vm::cptr<void>::make(static_cast<u32>(attribute->elf.addr()));
+	const auto context = vm::cptr<void>::make(static_cast<u32>(attribute->context.addr()));
+	if (const s32 rc = _spurs::create_task(ppu, taskset, id, elf, context, attribute->context_size,
+		attribute.ptr(&CellSpursTaskAttribute::ls_pattern), attribute.ptr(&CellSpursTaskAttribute::argument)))
+		return rc;
+
+	if (attribute->exit_code)
+	{
+		if (exit_code && exit_code.aligned())
+		{
+			exit_code->initialized = 1u;
+			exit_code->taskset = taskset;
+			exit_code->task_id = static_cast<u8>(id);
+			vm::note_write(exit_code.addr(), sizeof(CellSpursTaskExitCode));
+		}
+		auto& entry = taskset2->task_exit_code[id];
+		entry.data = taskset2->exit_code_data;
+		entry.container = exit_code;
+		vm::note_write(vm::get_addr(&entry), sizeof(entry));
+		auto& task = taskset->task_info[id];
+		task.elf.set(task.elf.addr() | 1u);
+		vm::note_write(vm::get_addr(&task), sizeof(task));
+	}
+
+	if (const s32 rc = _spurs::task_start(ppu, taskset, id))
+		return rc;
+
+	if (exit_code && exit_code.aligned())
+	{
+		const auto flags = vm::unsafe_ptr_cast<be_t<u32>>(taskset2.ptr(&CellSpursTaskset2::exit_code_flags));
+		ppu.state += cpu_flag::wait;
+		vm::reservation_op(ppu, flags, [&](be_t<u32>& value)
+		{
+			if (value & ~0xdu)
+				return false;
+			if (taskset2->exit_code_mode == 1u && !(value & 4u))
+				value |= 0xcu;
+			value |= 2u;
+			return true;
+		});
+		static_cast<void>(ppu.test_stopped());
+	}
+
+	vm::write32(task_id.addr(), id, &ppu);
 	return CELL_OK;
 }
 
 s32 cellSpursTasksetAttributeSetName(vm::ptr<CellSpursTasksetAttribute> attr, vm::cptr<char> name)
 {
-	cellSpurs.warning("cellSpursTasksetAttributeSetName(attr=*0x%x, name=%s)", attr, name);
+	cellSpurs.trace("cellSpursTasksetAttributeSetName(attr=*0x%x, name=*0x%x)", attr, name);
 
 	if (!attr || !name)
 	{
@@ -4342,7 +4711,7 @@ s32 cellSpursTasksetAttributeSetName(vm::ptr<CellSpursTasksetAttribute> attr, vm
 		return CELL_SPURS_TASK_ERROR_ALIGN;
 	}
 
-	attr->name = name;
+	vm::write32(attr.addr() + offsetof(CellSpursTasksetAttribute, name), name.addr());
 	return CELL_OK;
 }
 
@@ -4443,9 +4812,84 @@ s32 cellSpursTaskGenerateLsPattern()
 	return CELL_OK;
 }
 
-s32 _cellSpursTaskAttributeInitialize()
+static s32 spurs_validate_task_elf(vm::cptr<void> elf)
 {
-	UNIMPLEMENTED_FUNC(cellSpurs);
+	elf_ehdr<elf_be, u32> header{};
+	if (!vm::try_access(elf.addr(), &header, sizeof(header), false))
+		return CELL_EFAULT;
+
+	constexpr u8 identification[] = {0x7f, 'E', 'L', 'F', 1, 2, 1, 0};
+	if (std::memcmp(&header, identification, sizeof(identification)) || header.e_machine != elf_machine::spu
+		|| header.e_entry < CELL_SPURS_TASK_TOP)
+		return CELL_SPURS_TASK_ERROR_NOEXEC;
+
+	using program_header = elf_phdr<elf_be, u32>;
+	u64 program_addr = u64{elf.addr()} + header.e_phoff;
+	for (u32 i = 0; i < header.e_phnum; i++, program_addr += header.e_phentsize)
+	{
+		program_header program{};
+		// The firmware inspects only the type and virtual address.
+		constexpr u32 read_size = offsetof(program_header, p_paddr);
+		if (program_addr + read_size > (1ull << 32)
+			|| !vm::try_access(static_cast<u32>(program_addr), &program, read_size, false))
+			return CELL_EFAULT;
+		if (program.p_type == 1u && program.p_vaddr < CELL_SPURS_TASK_TOP)
+			return CELL_SPURS_TASK_ERROR_NOEXEC;
+	}
+
+	return CELL_OK;
+}
+
+s32 _cellSpursTaskAttributeInitialize(vm::ptr<CellSpursTaskAttribute> attribute, u32 revision, u32 sdk_version,
+	vm::cptr<void> elf, vm::cptr<CellSpursTaskContextInfo> context, vm::cptr<CellSpursTaskArgument> argument)
+{
+	cellSpurs.trace("_cellSpursTaskAttributeInitialize(attribute=*0x%x, revision=%u, sdk_version=0x%x, elf=*0x%x, context=*0x%x, argument=*0x%x)",
+		attribute, revision, sdk_version, elf, context, argument);
+
+	if (!attribute || !elf)
+		return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+
+	CellSpursTaskContextInfo info{};
+	if (context)
+	{
+		if (!vm::try_access(context.addr(), &info, sizeof(info), false))
+			return CELL_EFAULT;
+		if (!info.context)
+			return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+	}
+
+	const u32 context_alignment = _spurs::get_sdk_version() > 0x27ffff ? 128 : 16;
+	if (!attribute.aligned() || !elf.aligned(16) || !info.context.aligned(context_alignment))
+		return CELL_SPURS_TASK_ERROR_ALIGN;
+	if (context && info.size < CELL_SPURS_TASK_EXECUTION_CONTEXT_SIZE)
+		return CELL_SPURS_TASK_ERROR_INVAL;
+	if (const s32 error = spurs_validate_task_elf(elf))
+		return error;
+
+	CellSpursTaskAttribute initialized{};
+	initialized.revision = revision;
+	initialized.sdk_version = sdk_version;
+	initialized.elf = elf;
+	initialized.context = +info.context;
+	initialized.context_size = info.size;
+	if (info.ls_pattern)
+	{
+		auto& pattern = initialized.ls_pattern;
+		if (!vm::try_access(info.ls_pattern.addr(), &pattern, sizeof(pattern), false))
+			return CELL_EFAULT;
+
+		u32 blocks = 0;
+		for (const auto& word : pattern._u32)
+			blocks += std::popcount(static_cast<u32>(word));
+		const u32 capacity = std::min<u32>((info.size - CELL_SPURS_TASK_EXECUTION_CONTEXT_SIZE) >> 11, 0x7a);
+		if (blocks > capacity || (pattern._u32[0] & 0xfc000000u))
+			return CELL_SPURS_TASK_ERROR_INVAL;
+	}
+	if (argument && !vm::try_access(argument.addr(), &initialized.argument, sizeof(initialized.argument), false))
+		return CELL_EFAULT;
+
+	if (!vm::try_access(attribute.addr(), &initialized, sizeof(initialized), true))
+		return CELL_EFAULT;
 	return CELL_OK;
 }
 
@@ -4473,10 +4917,26 @@ s32 _cellSpursTaskAttribute2Initialize(vm::ptr<CellSpursTaskAttribute2> attribut
 	return CELL_OK;
 }
 
-s32 cellSpursTaskGetContextSaveAreaSize()
+s32 cellSpursTaskGetContextSaveAreaSize(vm::ptr<u32> size, vm::cptr<CellSpursTaskLsPattern> ls_pattern)
 {
-	UNIMPLEMENTED_FUNC(cellSpurs);
-	return CELL_OK;
+	cellSpurs.trace("cellSpursTaskGetContextSaveAreaSize(size=*0x%x, ls_pattern=*0x%x)", size, ls_pattern);
+
+	CellSpursTaskLsPattern pattern{};
+	if (!vm::try_access(ls_pattern.addr(), &pattern, sizeof(pattern), false))
+		return CELL_EFAULT;
+
+	constexpr u32 block_size = 0x800;
+	constexpr u32 reserved_blocks = CELL_SPURS_TASK_TOP / block_size;
+	constexpr u32 reserved_mask = ~0u << (32 - reserved_blocks);
+	if (pattern._u32[0] & reserved_mask)
+		return CELL_SPURS_TASK_ERROR_INVAL;
+
+	u32 blocks = 0;
+	for (const auto& word : pattern._u32)
+		blocks += std::popcount(static_cast<u32>(word));
+
+	be_t<u32> required_size = CELL_SPURS_TASK_EXECUTION_CONTEXT_SIZE + blocks * block_size;
+	return vm::try_access(size.addr(), &required_size, sizeof(required_size), true) ? CELL_OK : static_cast<s32>(CELL_EFAULT);
 }
 
 s32 cellSpursCreateTaskset2(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<CellSpursTaskset> taskset, vm::ptr<CellSpursTasksetAttribute2> attr)
@@ -4597,20 +5057,20 @@ s32 cellSpursLookUpTasksetAddress(ppu_thread& /*ppu*/, vm::ptr<CellSpurs> spurs,
 		return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 	}
 
-	vm::var<u64> data;
-	if (s32 rc = cellSpursGetWorkloadData(spurs, data, id))
+	u64 data;
+	if (s32 rc = spurs_get_workload_data(spurs, id, data))
 	{
 		// Convert policy module error code to a task error code
 		return rc ^ 0x100;
 	}
 
-	*taskset = vm::cast(*data);
+	*taskset = vm::cast(data);
 	return CELL_OK;
 }
 
 s32 cellSpursTasksetGetSpursAddress(vm::cptr<CellSpursTaskset> taskset, vm::ptr<u32> spurs)
 {
-	cellSpurs.warning("cellSpursTasksetGetSpursAddress(taskset=*0x%x, spurs=**0x%x)", taskset, spurs);
+	cellSpurs.trace("cellSpursTasksetGetSpursAddress(taskset=*0x%x, spurs=*0x%x)", taskset, spurs);
 
 	if (!taskset || !spurs)
 	{
@@ -4622,24 +5082,131 @@ s32 cellSpursTasksetGetSpursAddress(vm::cptr<CellSpursTaskset> taskset, vm::ptr<
 		return CELL_SPURS_TASK_ERROR_ALIGN;
 	}
 
-	if (taskset->wid >= CELL_SPURS_MAX_WORKLOAD)
+	if (taskset->wid >= CELL_SPURS_MAX_WORKLOAD2)
 	{
 		return CELL_SPURS_TASK_ERROR_INVAL;
 	}
 
-	*spurs = vm::cast(taskset->spurs.addr());
+	*spurs = static_cast<u32>(taskset->spurs.addr());
 	return CELL_OK;
 }
 
-s32 cellSpursGetTasksetInfo()
+static void spurs_read_task_guid(CellSpursTaskInfo& task)
 {
-	UNIMPLEMENTED_FUNC(cellSpurs);
+	if (!task.eaElf || !task.eaElf.aligned(16))
+		return;
+
+	const u32 elf = static_cast<u32>(task.eaElf.addr());
+	elf_ehdr<elf_be, u32> header{};
+	constexpr u8 magic[] = {0x7f, 'E', 'L', 'F'};
+	if (!vm::try_access(elf, &header, sizeof(header), false)
+		|| std::memcmp(&header, magic, sizeof(magic)) || header.e_machine != elf_machine::spu)
+		return;
+
+	using program_header = elf_phdr<elf_be, u32>;
+	u64 address = u64{elf} + header.e_phoff;
+	for (u32 i = 0; i < header.e_phnum; ++i, address += header.e_phentsize)
+	{
+		program_header program{};
+		constexpr u32 read_size = offsetof(program_header, p_vaddr);
+		if (address + read_size > (1ull << 32)
+			|| !vm::try_access(static_cast<u32>(address), &program, read_size, false))
+			return;
+		if (program.p_type != 1u)
+			continue;
+
+		be_t<u32> code[4];
+		const u64 entry = u64{elf} + program.p_offset;
+		if (entry + sizeof(code) <= (1ull << 32)
+			&& vm::try_access(static_cast<u32>(entry), code, sizeof(code), false))
+			task.set_guid_from_code(code);
+		return;
+	}
+}
+
+s32 cellSpursGetTasksetInfo(vm::ptr<CellSpursTaskset> taskset, vm::ptr<CellSpursTasksetInfo> info)
+{
+	cellSpurs.trace("cellSpursGetTasksetInfo(taskset=*0x%x, info=*0x%x)", taskset, info);
+	if (!taskset || !info)
+		return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+	if (!taskset.aligned())
+		return CELL_SPURS_TASK_ERROR_ALIGN;
+
+	const u32 wid = taskset->wid;
+	if (wid >= CELL_SPURS_MAX_WORKLOAD2)
+		return CELL_SPURS_TASK_ERROR_INVAL;
+
+	const vm::ptr<CellSpurs> spurs = +taskset->spurs;
+	if (const s32 error = spurs_validate_workload_info(spurs, wid))
+	{
+		if (error + 0u == CELL_SPURS_POLICY_MODULE_ERROR_SRCH)
+			return CELL_SPURS_TASK_ERROR_INVAL;
+		return error;
+	}
+
+	struct
+	{
+		be_t<u64> argument;
+		be_t<u32> workload_id;
+		be_t<u32> last_scheduled_task;
+		vm::bcptr<char> name;
+		vm::bptr<CellSpursTasksetExceptionEventHandler> exception_handler;
+		vm::bptr<void> exception_handler_arg;
+		be_t<u32> size;
+	} metadata{};
+	static_assert(sizeof(metadata) == offsetof(CellSpursTasksetInfo, reserved) - offsetof(CellSpursTasksetInfo, argument));
+	metadata.argument = taskset->args;
+	metadata.workload_id = wid;
+	metadata.last_scheduled_task = taskset->last_scheduled_task;
+	metadata.name.set(static_cast<u32>(spurs->wklName(wid).nameInstance.addr()));
+	metadata.exception_handler.set(static_cast<u32>(taskset->exception_handler.addr()));
+	metadata.exception_handler_arg.set(static_cast<u32>(taskset->exception_handler_arg.addr()));
+	metadata.size = taskset->size;
+	if (!vm::try_access(info.addr() + offsetof(CellSpursTasksetInfo, argument), &metadata, sizeof(metadata), true))
+		return CELL_EFAULT;
+
+	const bool extended = metadata.size >= sizeof(CellSpursTaskset2);
+	const auto taskset2 = vm::unsafe_ptr_cast<CellSpursTaskset2>(taskset);
+	for (u32 id = 0; id < CELL_SPURS_MAX_TASK; ++id)
+	{
+		const auto& source = taskset->task_info[id];
+		CellSpursTaskInfo task{};
+		task.lsPattern = source.ls_pattern;
+		task.argument = source.args;
+		task.eaElf.set(static_cast<u32>(source.elf.addr()) & ~7u);
+		const u32 context = static_cast<u32>(source.context_save_storage_and_alloc_ls_blocks);
+		task.eaContext.set(context & ~0x7fu);
+		task.sizeContext = CELL_SPURS_TASK_EXECUTION_CONTEXT_SIZE + ((context & 0x7fu) << 11);
+		if (taskset->enabled.get_bit(id))
+		{
+			if (taskset->running.get_bit(id))
+				task.state = 1;
+			else
+				task.state = taskset->ready.get_bit(id) || taskset->pending_ready.get_bit(id) ? 3 : 2;
+		}
+		task.hasSignal = !!taskset->signalled.get_bit(id);
+		if (extended)
+			task.eaTaskExitCode.set(static_cast<u32>(taskset2->task_exit_code[id].container.addr()));
+		spurs_read_task_guid(task);
+
+		const u32 address = info.addr() + id * sizeof(CellSpursTaskInfo);
+		// Firmware leaves the context size untouched when the task has no context.
+		constexpr u32 state_offset = offsetof(CellSpursTaskInfo, state);
+		constexpr u32 padding_offset = offsetof(CellSpursTaskInfo, padding);
+		constexpr u32 exit_offset = offsetof(CellSpursTaskInfo, eaTaskExitCode);
+		constexpr u32 reserved_offset = offsetof(CellSpursTaskInfo, reserved);
+		const u32 prefix_size = context ? padding_offset : offsetof(CellSpursTaskInfo, sizeContext);
+		if (!vm::try_access(address, &task, prefix_size, true)
+			|| (!context && !vm::try_access(address + state_offset, &task.state, padding_offset - state_offset, true))
+			|| !vm::try_access(address + exit_offset, &task.eaTaskExitCode, reserved_offset - exit_offset, true))
+			return CELL_EFAULT;
+	}
 	return CELL_OK;
 }
 
 s32 _cellSpursTasksetAttributeInitialize(vm::ptr<CellSpursTasksetAttribute> attribute, u32 revision, u32 sdk_version, u64 args, vm::cptr<u8> priority, u32 max_contention)
 {
-	cellSpurs.warning("_cellSpursTasksetAttributeInitialize(attribute=*0x%x, revision=%d, skd_version=0x%x, args=0x%llx, priority=*0x%x, max_contention=%d)",
+	cellSpurs.trace("_cellSpursTasksetAttributeInitialize(attribute=*0x%x, revision=%d, sdk_version=0x%x, args=0x%llx, priority=*0x%x, max_contention=%d)",
 		attribute, revision, sdk_version, args, priority, max_contention);
 
 	if (!attribute)
@@ -4652,22 +5219,24 @@ s32 _cellSpursTasksetAttributeInitialize(vm::ptr<CellSpursTasksetAttribute> attr
 		return CELL_SPURS_TASK_ERROR_ALIGN;
 	}
 
-	for (u32 i = 0; i < 8; i++)
+	CellSpursTasksetAttribute initialized{};
+	if (!vm::try_access(priority.addr(), initialized.priority, sizeof(initialized.priority), false))
+		return CELL_EFAULT;
+
+	for (u8 value : initialized.priority)
 	{
-		if (priority[i] > 0xF)
+		if (value > 0xF)
 		{
 			return CELL_SPURS_TASK_ERROR_INVAL;
 		}
 	}
 
-	std::memset(attribute.get_ptr(), 0, attribute.size());
-	attribute->revision = revision;
-	attribute->sdk_version = sdk_version;
-	attribute->args = args;
-	std::memcpy(attribute->priority, priority.get_ptr(), 8);
-	attribute->taskset_size = 6400/*CellSpursTaskset::size*/;
-	attribute->max_contention = max_contention;
-	return CELL_OK;
+	initialized.revision = revision;
+	initialized.sdk_version = sdk_version;
+	initialized.args = args;
+	initialized.taskset_size = sizeof(CellSpursTaskset);
+	initialized.max_contention = max_contention;
+	return vm::try_access(attribute.addr(), &initialized, sizeof(initialized), true) ? CELL_OK : static_cast<s32>(CELL_EFAULT);
 }
 
 s32 _spurs::check_job_chain_attribute(u32 sdkVer, vm::cptr<u64> jcEntry, u16 sizeJobDescr, u16 maxGrabbedJob,
@@ -4691,10 +5260,10 @@ s32 _spurs::check_job_chain_attribute(u32 sdkVer, vm::cptr<u64> jcEntry, u16 siz
 	if (priorities & 0xf0f0f0f0f0f0f0f0)
 		return CELL_SPURS_JOB_ERROR_INVAL;
 
-	if (sizeJobDescr % 0x80 && sizeJobDescr != 64u)
+	if (sizeJobDescr > maxSizeJob || (sizeJobDescr != 64u && (!sizeJobDescr || sizeJobDescr % 0x80)))
 		return CELL_SPURS_JOB_ERROR_INVAL;
 
-	if (autoSpuCount && initSpuCount > 0xffu)
+	if (!autoSpuCount && (!initSpuCount || initSpuCount > 0xffu))
 		return CELL_SPURS_JOB_ERROR_INVAL;
 
 	if (maxSizeJob <= 0xffu || maxSizeJob > 0x400u || maxSizeJob % 0x80)
@@ -4703,9 +5272,13 @@ s32 _spurs::check_job_chain_attribute(u32 sdkVer, vm::cptr<u64> jcEntry, u16 siz
 	return CELL_OK;
 }
 
-s32 _spurs::create_job_chain(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<CellSpursJobChain> jobChain, vm::cptr<u64> jobChainEntry, u16 /*sizeJob*/,
-	u16 maxGrabbedJob, vm::cptr<u8[8]> prio, u32 maxContention, b8 /*autoReadyCount*/,
-	u32 tag1, u32 tag2, u32 /*HaltOnError*/, vm::cptr<char> name, u32 /*param_13*/, u32 /*param_14*/)
+#ifdef RPCS3_WEB
+std::atomic<u32> g_spurs_job_chain_hle_creations{0};
+#endif
+
+s32 _spurs::create_job_chain(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<CellSpursJobChain> jobChain, vm::cptr<u64> jobChainEntry, [[maybe_unused]] u16 sizeJob,
+	u16 maxGrabbedJob, vm::cptr<u8[8]> prio, u32 maxContention, [[maybe_unused]] b8 autoReadyCount,
+	u32 tag1, u32 tag2, [[maybe_unused]] u32 haltOnError, vm::cptr<char> name, [[maybe_unused]] bool withAttribute)
 {
 	const s32 sdkVer = _spurs::get_sdk_version();
 	jobChain->spurs = spurs;
@@ -4732,23 +5305,59 @@ s32 _spurs::create_job_chain(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<
 
 	vm::var<CellSpursWorkloadAttribute> attr_wkl;
 	vm::var<u32> wid;
+	u32 policy = 0;
+	u32 policy_size = 0;
+	vm::cptr<char> workload_class = vm::null;
+#ifdef RPCS3_WEB
+	const auto resources = withAttribute ? ppu_web_find_spurs_firmware_resources() : nullptr;
+	if (resources && resources->job_policy_module)
+	{
+		policy = resources->job_policy_module;
+		policy_size = resources->job_policy_size;
+		workload_class = vm::cptr<char>::make(resources->job_workload_class);
+		// The firmware constructor copies the two descriptor halfwords in
+		// attribute order into the fields at offsets 0x70 and 0x72.
+		jobChain->maxGrabbedJob = sizeJob;
+		jobChain->sizeJobDescriptor = maxGrabbedJob;
+		jobChain->autoReadyCount = autoReadyCount;
+		jobChain->val2C |= (haltOnError & 1) << 2;
+	}
+#endif
 
-	// TODO
-	if (auto err = _cellSpursWorkloadAttributeInitialize(ppu, +attr_wkl, 1, SYS_PROCESS_PARAM_VERSION_330_0, vm::null, 0, jobChain.addr(), prio, 1, maxContention))
+	if (auto err = _cellSpursWorkloadAttributeInitialize(ppu, +attr_wkl, 1, SYS_PROCESS_PARAM_VERSION_330_0,
+		vm::cptr<void>::make(policy), policy_size, jobChain.addr(), prio, 1, maxContention))
 	{
 		return as_job_error(err);
 	}
 
-	ppu_execute<&cellSpursWorkloadAttributeSetName>(ppu, +attr_wkl, +vm::make_str("JobChain"), name);
-
-	if (auto err = ppu_execute<&cellSpursAddWorkloadWithAttribute>(ppu, spurs, +wid, +attr_wkl))
+	if (workload_class)
 	{
-		return as_job_error(err);
+		attr_wkl->nameClass = workload_class;
+		attr_wkl->nameInstance = name;
+	}
+	else
+	{
+		ppu_execute<&cellSpursWorkloadAttributeSetName>(ppu, +attr_wkl, +vm::make_str("JobChain"), name);
+	}
+
+	const s32 add_result = policy ? cellSpursAddWorkloadWithAttribute(ppu, spurs, +wid, +attr_wkl)
+		: ppu_execute<&cellSpursAddWorkloadWithAttribute>(ppu, spurs, +wid, +attr_wkl);
+	if (add_result)
+	{
+		return as_job_error(add_result);
 	}
 
 	jobChain->cause = vm::null;
 	jobChain->error = 0;
 	jobChain->workloadId = *wid;
+#ifdef RPCS3_WEB
+	if (policy)
+	{
+		if (const s32 rc = cellSpursSetExceptionEventHandler(ppu, spurs, *wid, vm::ptr<void>::make(resources->job_exception_callback)))
+			return rc;
+		g_spurs_job_chain_hle_creations.fetch_add(1, std::memory_order_relaxed);
+	}
+#endif
 	return CELL_OK;
 }
 
@@ -4788,7 +5397,7 @@ s32 cellSpursCreateJobChainWithAttribute(ppu_thread& ppu, vm::ptr<CellSpurs> spu
 
 	if (auto err = _spurs::create_job_chain(ppu, spurs, jobChain, attr->jobChainEntry, attr->sizeJobDescriptor
 			, attr->maxGrabbedJob, attr.ptr(&CellSpursJobChainAttribute::priorities), attr->maxContention, attr->autoSpuCount
-			, attr->tag1, attr->tag2, attr->haltOnError, attr->name, 0, 0))
+			, attr->tag1, attr->tag2, attr->haltOnError, attr->name, true))
 	{
 		return err;
 	}
@@ -4817,12 +5426,32 @@ s32 cellSpursCreateJobChain(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<C
 	std::memset(jobChain.get_ptr(), 0, 0x110);
 
 	if (auto err = _spurs::create_job_chain(ppu, spurs, jobChain, jobChainEntry, sizeJobDescriptor, maxGrabbedJob, priorities
-			, maxContention, autoReadyCount, tag1, tag2, 0, vm::null, 0, 0))
+			, maxContention, autoReadyCount, tag1, tag2, 0, vm::null, false))
 	{
 		return err;
 	}
 
 	return CELL_OK;
+}
+
+template <auto* Function, typename... Args>
+static s32 spurs_call_job_chain_hle(ppu_thread& ppu, Args... args)
+{
+#ifdef RPCS3_WEB
+	extern atomic_t<bool> g_web_strict_aot;
+	if (g_web_strict_aot && !ppu.loaded_from_savestate && !ppu.syscall_history.count_debug_arguments)
+	{
+		const auto& binding = ppu_module_manager::find_static_function<Function>();
+		const u32 hle_opd = g_fxo->get<ppu_function_manager>().func_addr(binding.index);
+		if (hle_opd && *binding.export_addr == hle_opd)
+		{
+			const s32 result = Function(ppu, args...);
+			static_cast<void>(ppu.test_stopped());
+			return result;
+		}
+	}
+#endif
+	return ppu_execute<Function>(ppu, args...);
 }
 
 s32 cellSpursJoinJobChain(ppu_thread& ppu, vm::ptr<CellSpursJobChain> jobChain)
@@ -4840,28 +5469,26 @@ s32 cellSpursJoinJobChain(ppu_thread& ppu, vm::ptr<CellSpursJobChain> jobChain)
 	if (wid >= CELL_SPURS_MAX_WORKLOAD2)
 		return CELL_SPURS_JOB_ERROR_INVAL;
 
-	auto as_job_error = [](s32 error) -> s32
+	if (auto err = spurs_call_job_chain_hle<&cellSpursWaitForWorkloadShutdown>(ppu, +jobChain->spurs, wid))
 	{
-		switch (error + 0u)
+		switch (err + 0u)
 		{
+		case CELL_SPURS_POLICY_MODULE_ERROR_INVAL: return CELL_SPURS_JOB_ERROR_INVAL;
 		case CELL_SPURS_POLICY_MODULE_ERROR_STAT: return CELL_SPURS_JOB_ERROR_STAT;
-		default: return error;
+		default: return err;
 		}
-	};
-
-	if (auto err = ppu_execute<&cellSpursWaitForWorkloadShutdown>(ppu, +jobChain->spurs, wid))
-	{
-		return as_job_error(err);
 	}
 
-	if (auto err = ppu_execute<&cellSpursRemoveWorkload>(ppu, +jobChain->spurs, wid))
+	if (auto err = spurs_call_job_chain_hle<&cellSpursRemoveWorkload>(ppu, +jobChain->spurs, wid))
 	{
 		// Returned as is
 		return err;
 	}
 
-	jobChain->workloadId = CELL_SPURS_MAX_WORKLOAD2;
-	return jobChain->error;
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	const s32 error = jobChain->error;
+	vm::write32(jobChain.ptr(&CellSpursJobChain::workloadId).addr(), CELL_SPURS_MAX_WORKLOAD2);
+	return error;
 }
 
 s32 cellSpursKickJobChain(ppu_thread& ppu, vm::ptr<CellSpursJobChain> jobChain, u8 numReadyCount)
@@ -4911,31 +5538,44 @@ s32 _cellSpursJobChainAttributeInitialize(u32 jmRevsion, u32 sdkRevision, vm::pt
 	if (!attr.aligned())
 		return CELL_SPURS_JOB_ERROR_ALIGN;
 
-	const u64 prio = std::bit_cast<u64>(*priorityTable);
+	if (!jobChainEntry)
+		return CELL_SPURS_JOB_ERROR_NULL_POINTER;
 
-	if (auto err = _spurs::check_job_chain_attribute(sdkRevision, jobChainEntry, sizeJobDescriptor, maxGrabbedJob, prio, maxContention
+	if (!jobChainEntry.aligned())
+		return CELL_SPURS_JOB_ERROR_ALIGN;
+
+	std::array<u8, 8> priorities{};
+	if (!vm::try_access(priorityTable.addr(), priorities.data(), sizeof(priorities), false))
+		return CELL_EFAULT;
+
+	if (auto err = _spurs::check_job_chain_attribute(sdkRevision, jobChainEntry, sizeJobDescriptor, maxGrabbedJob, std::bit_cast<u64>(priorities), maxContention
 			, autoRequestSpuCount, tag1, tag2, isFixedMemAlloc, maxSizeJobDescriptor, initialRequestSpuCount))
 	{
 		return err;
 	}
 
-	attr->jmVer = jmRevsion;
-	attr->sdkVer = sdkRevision;
-	attr->jobChainEntry = jobChainEntry;
-	attr->sizeJobDescriptor = sizeJobDescriptor;
-	attr->maxGrabbedJob = maxGrabbedJob;
-	std::memcpy(&attr->priorities, &prio, 8);
-	attr->maxContention = maxContention;
-	attr->autoSpuCount = autoRequestSpuCount;
-	attr->tag1 = tag1;
-	attr->tag2 = tag2;
-	attr->isFixedMemAlloc = isFixedMemAlloc;
-	attr->maxSizeJobDescriptor = maxSizeJobDescriptor;
-	attr->initSpuCount = initialRequestSpuCount;
-	attr->haltOnError = 0;
-	attr->name = vm::null;
-	attr->jobMemoryCheck = false;
-	return CELL_OK;
+	// Firmware stores the attribute fields individually, preserving padding.
+	CellSpursJobChainAttribute initialized{};
+	if (!vm::try_access(attr.addr(), &initialized, sizeof(initialized), false))
+		return CELL_EFAULT;
+
+	initialized.jmVer = jmRevsion;
+	initialized.sdkVer = sdkRevision;
+	initialized.jobChainEntry = jobChainEntry;
+	initialized.sizeJobDescriptor = sizeJobDescriptor;
+	initialized.maxGrabbedJob = maxGrabbedJob;
+	std::copy(priorities.begin(), priorities.end(), initialized.priorities);
+	initialized.maxContention = maxContention;
+	initialized.autoSpuCount = autoRequestSpuCount;
+	initialized.tag1 = tag1;
+	initialized.tag2 = tag2;
+	initialized.isFixedMemAlloc = isFixedMemAlloc;
+	initialized.maxSizeJobDescriptor = maxSizeJobDescriptor;
+	initialized.initSpuCount = initialRequestSpuCount;
+	initialized.haltOnError = 0;
+	initialized.name = vm::null;
+	initialized.jobMemoryCheck = false;
+	return vm::try_access(attr.addr(), &initialized, sizeof(initialized), true) ? CELL_OK : static_cast<s32>(CELL_EFAULT);
 }
 
 s32 cellSpursGetJobChainId(vm::ptr<CellSpursJobChain> jobChain, vm::ptr<u32> id)
@@ -5053,7 +5693,10 @@ s32 cellSpursJobChainGetSpursAddress(vm::ptr<CellSpursJobChain> jobChain, vm::pp
 	if (!jobChain.aligned())
 		return CELL_SPURS_JOB_ERROR_ALIGN;
 
-	*spurs = +jobChain->spurs;
+	if (jobChain->workloadId >= CELL_SPURS_MAX_WORKLOAD2)
+		return CELL_SPURS_JOB_ERROR_INVAL;
+
+	*spurs = vm::ptr<CellSpurs>::make(static_cast<u32>(jobChain->spurs.addr()));
 	return CELL_OK;
 }
 
@@ -5083,7 +5726,7 @@ s32 cellSpursJobGuardInitialize(vm::ptr<CellSpursJobChain> jobChain, vm::ptr<Cel
 
 s32 cellSpursJobChainAttributeSetName(vm::ptr<CellSpursJobChainAttribute> attr, vm::cptr<char> name)
 {
-	cellSpurs.trace("cellSpursJobChainAttributeSetName(attr=*0x%x, name=*0x%x %s)", attr, name, name);
+	cellSpurs.trace("cellSpursJobChainAttributeSetName(attr=*0x%x, name=*0x%x)", attr, name);
 
 	if (!attr || !name)
 		return CELL_SPURS_JOB_ERROR_NULL_POINTER;
@@ -5091,7 +5734,7 @@ s32 cellSpursJobChainAttributeSetName(vm::ptr<CellSpursJobChainAttribute> attr, 
 	if (!attr.aligned())
 		return CELL_SPURS_JOB_ERROR_ALIGN;
 
-	attr->name = name;
+	vm::write32(attr.addr() + offsetof(CellSpursJobChainAttribute, name), name.addr());
 	return CELL_OK;
 }
 
@@ -5110,7 +5753,7 @@ s32 cellSpursShutdownJobChain(ppu_thread& ppu,vm::ptr<CellSpursJobChain> jobChai
 	if (wid >= CELL_SPURS_MAX_WORKLOAD2)
 		return CELL_SPURS_JOB_ERROR_INVAL;
 
-	const auto err = ppu_execute<&cellSpursShutdownWorkload>(ppu, +jobChain->spurs, wid);
+	const auto err = spurs_call_job_chain_hle<&cellSpursShutdownWorkload>(ppu, +jobChain->spurs, wid);
 
 	if (err + 0u == CELL_SPURS_POLICY_MODULE_ERROR_STAT)
 	{
@@ -5240,30 +5883,24 @@ s32 cellSpursRunJobChain(ppu_thread& ppu, vm::ptr<CellSpursJobChain> jobChain)
 		return CELL_SPURS_JOB_ERROR_PERM;
 
 	const auto spurs = +jobChain->spurs;
-	ppu_execute<&cellSpursSendWorkloadSignal>(ppu, spurs, wid);
+	spurs_call_job_chain_hle<&cellSpursSendWorkloadSignal>(ppu, spurs, wid);
 
-	const auto err = ppu_execute<&cellSpursWakeUp>(ppu, spurs);
-
-	if (err + 0u == CELL_SPURS_POLICY_MODULE_ERROR_STAT)
-	{
-		return CELL_SPURS_JOB_ERROR_STAT;
-	}
-
-	return err;
+	const auto err = spurs_call_job_chain_hle<&cellSpursWakeUp>(ppu, spurs);
+	return err + 0u == CELL_SPURS_POLICY_MODULE_ERROR_STAT ? static_cast<s32>(CELL_SPURS_JOB_ERROR_STAT) : CELL_OK;
 }
 
 s32 cellSpursJobChainGetError(vm::ptr<CellSpursJobChain> jobChain, vm::pptr<void> cause)
 {
 	cellSpurs.trace("cellSpursJobChainGetError(jobChain=*0x%x, cause=*0x%x)", jobChain, cause);
 
-	if (!jobChain)
+	if (!jobChain || !cause)
 		return CELL_SPURS_JOB_ERROR_NULL_POINTER;
 
 	if (!jobChain.aligned())
 		return CELL_SPURS_JOB_ERROR_ALIGN;
 
 	const s32 error = jobChain->error;
-	*cause = (error ? jobChain->cause : vm::null);
+	*cause = vm::ptr<void>::make(error ? static_cast<u32>(jobChain->cause.addr()) : 0);
 	return error;
 }
 
@@ -5327,11 +5964,9 @@ s32 cellSpursAddUrgentCommand(ppu_thread& ppu, vm::ptr<CellSpursJobChain> jobCha
 	if (jobChain->workloadId >= CELL_SPURS_MAX_WORKLOAD2)
 		return CELL_SPURS_JOB_ERROR_INVAL;
 
-	s32 result = CELL_OK;
-
 	ppu.state += cpu_flag::wait;
 
-	vm::reservation_op(ppu, vm::unsafe_ptr_cast<CellSpursJobChain_x00>(jobChain), [&](CellSpursJobChain_x00& jch)
+	const bool submitted = vm::reservation_op<true>(ppu, vm::unsafe_ptr_cast<CellSpursJobChain_x00>(jobChain), [&](CellSpursJobChain_x00& jch)
 	{
 		for (auto& cmd : jch.urgentCmds)
 		{
@@ -5342,12 +5977,10 @@ s32 cellSpursAddUrgentCommand(ppu_thread& ppu, vm::ptr<CellSpursJobChain> jobCha
 			}
 		}
 
-		// Considered unlikely so unoptimized
-		result = CELL_SPURS_JOB_ERROR_BUSY;
 		return false;
 	});
 
-	return result;
+	return submitted ? CELL_OK : static_cast<s32>(CELL_SPURS_JOB_ERROR_BUSY);
 }
 
 s32 cellSpursAddUrgentCall(ppu_thread& ppu, vm::ptr<CellSpursJobChain> jobChain, vm::ptr<u64> commandList)
@@ -5379,10 +6012,13 @@ s32 cellSpursBarrierInitialize(vm::ptr<CellSpursTaskset> taskset, vm::ptr<CellSp
 	if (taskset->wid >= CELL_SPURS_MAX_WORKLOAD2)
 		return CELL_SPURS_TASK_ERROR_INVAL;
 
-	std::memset(barrier.get_ptr(), 0, barrier.size());
-	barrier->zero = 0;
-	barrier->remained = total;
-	barrier->taskset = taskset;
+	CellSpursBarrier initialized{};
+	initialized.remained = total;
+	initialized.taskset = taskset;
+	if (!vm::try_access(barrier.addr(), &initialized, sizeof(initialized), true))
+		return CELL_EFAULT;
+
+	atomic_fence_seq_cst();
 	return CELL_OK;
 }
 
@@ -5390,11 +6026,14 @@ s32 cellSpursBarrierGetTasksetAddress(vm::ptr<CellSpursBarrier> barrier, vm::ppt
 {
 	cellSpurs.trace("cellSpursBarrierGetTasksetAddress(barrier=*0x%x, taskset=*0x%x)", barrier, taskset);
 
-	if (!taskset || !barrier)
+	if (!barrier)
 		return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 
 	if (!barrier.aligned())
 		return CELL_SPURS_TASK_ERROR_ALIGN;
+
+	if (!taskset)
+		return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 
 	*taskset = barrier->taskset;
 	return CELL_OK;
@@ -5417,57 +6056,57 @@ DECLARE(ppu_module_manager::cellSpurs)("cellSpurs", [](ppu_static_module* _this)
 	// Core
 	REG_FUNC(cellSpurs, cellSpursInitialize);
 	REG_FUNC(cellSpurs, cellSpursInitializeWithAttribute);
-	REG_FUNC(cellSpurs, cellSpursInitializeWithAttribute2);
+	REG_FUNC(cellSpurs, cellSpursInitializeWithAttribute2).flag(MFF_SPURS_INITIALIZE);
 	REG_FUNC(cellSpurs, cellSpursInitializeForSpuSharing);
-	REG_FUNC(cellSpurs, cellSpursFinalize);
-	REG_FUNC(cellSpurs, _cellSpursAttributeInitialize);
-	REG_FUNC(cellSpurs, cellSpursAttributeSetMemoryContainerForSpuThread);
-	REG_FUNC(cellSpurs, cellSpursAttributeSetNamePrefix);
-	REG_FUNC(cellSpurs, cellSpursAttributeEnableSpuPrintfIfAvailable);
-	REG_FUNC(cellSpurs, cellSpursAttributeSetSpuThreadGroupType);
-	REG_FUNC(cellSpurs, cellSpursAttributeEnableSystemWorkload);
-	REG_FUNC(cellSpurs, cellSpursGetSpuThreadGroupId);
-	REG_FUNC(cellSpurs, cellSpursGetNumSpuThread);
-	REG_FUNC(cellSpurs, cellSpursGetSpuThreadId);
-	REG_FUNC(cellSpurs, cellSpursGetInfo);
+	REG_FUNC(cellSpurs, cellSpursFinalize).flag(MFF_SPURS_FINALIZE);
+	REG_FUNC(cellSpurs, _cellSpursAttributeInitialize).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursAttributeSetMemoryContainerForSpuThread).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursAttributeSetNamePrefix).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursAttributeEnableSpuPrintfIfAvailable).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursAttributeSetSpuThreadGroupType).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursAttributeEnableSystemWorkload).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursGetSpuThreadGroupId).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursGetNumSpuThread).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursGetSpuThreadId).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursGetInfo).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, cellSpursSetMaxContention);
 	REG_FUNC(cellSpurs, cellSpursSetPriorities);
 	REG_FUNC(cellSpurs, cellSpursSetPriority);
 	REG_FUNC(cellSpurs, cellSpursSetPreemptionVictimHints);
-	REG_FUNC(cellSpurs, cellSpursAttachLv2EventQueue);
-	REG_FUNC(cellSpurs, cellSpursDetachLv2EventQueue);
+	REG_FUNC(cellSpurs, cellSpursAttachLv2EventQueue).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursDetachLv2EventQueue).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, cellSpursEnableExceptionEventHandler);
 	REG_FUNC(cellSpurs, cellSpursSetGlobalExceptionEventHandler);
 	REG_FUNC(cellSpurs, cellSpursUnsetGlobalExceptionEventHandler);
-	REG_FUNC(cellSpurs, cellSpursSetExceptionEventHandler);
-	REG_FUNC(cellSpurs, cellSpursUnsetExceptionEventHandler);
+	REG_FUNC(cellSpurs, cellSpursSetExceptionEventHandler).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursUnsetExceptionEventHandler).flag(MFF_PERFECT);
 
 	// Event flag
-	REG_FUNC(cellSpurs, _cellSpursEventFlagInitialize);
-	REG_FUNC(cellSpurs, cellSpursEventFlagAttachLv2EventQueue);
-	REG_FUNC(cellSpurs, cellSpursEventFlagDetachLv2EventQueue);
-	REG_FUNC(cellSpurs, cellSpursEventFlagWait);
-	REG_FUNC(cellSpurs, cellSpursEventFlagClear);
-	REG_FUNC(cellSpurs, cellSpursEventFlagSet);
-	REG_FUNC(cellSpurs, cellSpursEventFlagTryWait);
-	REG_FUNC(cellSpurs, cellSpursEventFlagGetDirection);
-	REG_FUNC(cellSpurs, cellSpursEventFlagGetClearMode);
-	REG_FUNC(cellSpurs, cellSpursEventFlagGetTasksetAddress);
+	REG_FUNC(cellSpurs, _cellSpursEventFlagInitialize).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursEventFlagAttachLv2EventQueue).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursEventFlagDetachLv2EventQueue).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursEventFlagWait).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursEventFlagClear).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursEventFlagSet).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursEventFlagTryWait).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursEventFlagGetDirection).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursEventFlagGetClearMode).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursEventFlagGetTasksetAddress).flag(MFF_PERFECT);
 
 	// Taskset
-	REG_FUNC(cellSpurs, cellSpursCreateTaskset);
-	REG_FUNC(cellSpurs, cellSpursCreateTasksetWithAttribute);
-	REG_FUNC(cellSpurs, _cellSpursTasksetAttributeInitialize);
+	REG_FUNC(cellSpurs, cellSpursCreateTaskset).flag(MFF_SPURS_TASKSET);
+	REG_FUNC(cellSpurs, cellSpursCreateTasksetWithAttribute).flag(MFF_SPURS_TASKSET_EXIT_CODE);
+	REG_FUNC(cellSpurs, _cellSpursTasksetAttributeInitialize).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, _cellSpursTasksetAttribute2Initialize);
-	REG_FUNC(cellSpurs, cellSpursTasksetAttributeSetName);
-	REG_FUNC(cellSpurs, cellSpursTasksetAttributeSetTasksetSize);
+	REG_FUNC(cellSpurs, cellSpursTasksetAttributeSetName).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursTasksetAttributeSetTasksetSize).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, cellSpursTasksetAttributeEnableClearLS);
-	REG_FUNC(cellSpurs, cellSpursJoinTaskset);
-	REG_FUNC(cellSpurs, cellSpursGetTasksetId);
-	REG_FUNC(cellSpurs, cellSpursShutdownTaskset);
-	REG_FUNC(cellSpurs, cellSpursCreateTask);
-	REG_FUNC(cellSpurs, cellSpursCreateTaskWithAttribute);
-	REG_FUNC(cellSpurs, _cellSpursTaskAttributeInitialize);
+	REG_FUNC(cellSpurs, cellSpursJoinTaskset).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursGetTasksetId).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursShutdownTaskset).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursCreateTask).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursCreateTaskWithAttribute).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, _cellSpursTaskAttributeInitialize).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, _cellSpursTaskAttribute2Initialize);
 	REG_FUNC(cellSpurs, cellSpursTaskAttributeSetExitCodeContainer);
 	REG_FUNC(cellSpurs, cellSpursTaskExitCodeGet);
@@ -5476,8 +6115,8 @@ DECLARE(ppu_module_manager::cellSpurs)("cellSpurs", [](ppu_static_module* _this)
 	REG_FUNC(cellSpurs, cellSpursTaskGetLoadableSegmentPattern);
 	REG_FUNC(cellSpurs, cellSpursTaskGetReadOnlyAreaPattern);
 	REG_FUNC(cellSpurs, cellSpursTaskGenerateLsPattern);
-	REG_FUNC(cellSpurs, cellSpursTaskGetContextSaveAreaSize);
-	REG_FUNC(cellSpurs, _cellSpursSendSignal);
+	REG_FUNC(cellSpurs, cellSpursTaskGetContextSaveAreaSize).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, _cellSpursSendSignal).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, cellSpursCreateTaskset2);
 	REG_FUNC(cellSpurs, cellSpursCreateTask2);
 	REG_FUNC(cellSpurs, cellSpursJoinTask2);
@@ -5485,28 +6124,28 @@ DECLARE(ppu_module_manager::cellSpurs)("cellSpurs", [](ppu_static_module* _this)
 	REG_FUNC(cellSpurs, cellSpursDestroyTaskset2);
 	REG_FUNC(cellSpurs, cellSpursCreateTask2WithBinInfo);
 	REG_FUNC(cellSpurs, cellSpursLookUpTasksetAddress);
-	REG_FUNC(cellSpurs, cellSpursTasksetGetSpursAddress);
-	REG_FUNC(cellSpurs, cellSpursGetTasksetInfo);
+	REG_FUNC(cellSpurs, cellSpursTasksetGetSpursAddress).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursGetTasksetInfo).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, cellSpursTasksetSetExceptionEventHandler);
 	REG_FUNC(cellSpurs, cellSpursTasksetUnsetExceptionEventHandler);
 
 	// Job Chain
 	REG_FUNC(cellSpurs, cellSpursCreateJobChain);
-	REG_FUNC(cellSpurs, cellSpursCreateJobChainWithAttribute);
-	REG_FUNC(cellSpurs, cellSpursShutdownJobChain);
-	REG_FUNC(cellSpurs, cellSpursJoinJobChain);
+	REG_FUNC(cellSpurs, cellSpursCreateJobChainWithAttribute).flag(MFF_SPURS_JOB_CHAIN);
+	REG_FUNC(cellSpurs, cellSpursShutdownJobChain).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursJoinJobChain).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, cellSpursKickJobChain);
-	REG_FUNC(cellSpurs, cellSpursRunJobChain);
-	REG_FUNC(cellSpurs, cellSpursJobChainGetError);
-	REG_FUNC(cellSpurs, _cellSpursJobChainAttributeInitialize);
-	REG_FUNC(cellSpurs, cellSpursJobChainAttributeSetName);
+	REG_FUNC(cellSpurs, cellSpursRunJobChain).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursJobChainGetError).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, _cellSpursJobChainAttributeInitialize).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursJobChainAttributeSetName).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, cellSpursJobChainAttributeSetHaltOnError);
 	REG_FUNC(cellSpurs, cellSpursJobChainAttributeSetJobTypeMemoryCheck);
-	REG_FUNC(cellSpurs, cellSpursGetJobChainId);
+	REG_FUNC(cellSpurs, cellSpursGetJobChainId).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, cellSpursJobChainSetExceptionEventHandler);
 	REG_FUNC(cellSpurs, cellSpursJobChainUnsetExceptionEventHandler);
 	REG_FUNC(cellSpurs, cellSpursGetJobChainInfo);
-	REG_FUNC(cellSpurs, cellSpursJobChainGetSpursAddress);
+	REG_FUNC(cellSpurs, cellSpursJobChainGetSpursAddress).flag(MFF_PERFECT);
 
 	// Job Guard
 	REG_FUNC(cellSpurs, cellSpursJobGuardInitialize);
@@ -5522,20 +6161,20 @@ DECLARE(ppu_module_manager::cellSpurs)("cellSpurs", [](ppu_static_module* _this)
 	REG_FUNC(cellSpurs, cellSpursLFQueueGetTasksetAddress);
 
 	// Queue
-	REG_FUNC(cellSpurs, _cellSpursQueueInitialize);
+	REG_FUNC(cellSpurs, _cellSpursQueueInitialize).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, cellSpursQueuePopBody);
 	REG_FUNC(cellSpurs, cellSpursQueuePushBody);
 	REG_FUNC(cellSpurs, cellSpursQueueAttachLv2EventQueue);
 	REG_FUNC(cellSpurs, cellSpursQueueDetachLv2EventQueue);
 	REG_FUNC(cellSpurs, cellSpursQueueGetTasksetAddress);
-	REG_FUNC(cellSpurs, cellSpursQueueClear);
+	REG_FUNC(cellSpurs, cellSpursQueueClear).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, cellSpursQueueDepth);
 	REG_FUNC(cellSpurs, cellSpursQueueGetEntrySize);
 	REG_FUNC(cellSpurs, cellSpursQueueSize);
 	REG_FUNC(cellSpurs, cellSpursQueueGetDirection);
 
 	// Workload
-	REG_FUNC(cellSpurs, cellSpursWorkloadAttributeSetName);
+	REG_FUNC(cellSpurs, cellSpursWorkloadAttributeSetName).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, cellSpursWorkloadAttributeSetShutdownCompletionEventHook);
 	REG_FUNC(cellSpurs, cellSpursAddWorkloadWithAttribute);
 	REG_FUNC(cellSpurs, cellSpursAddWorkload);
@@ -5544,28 +6183,28 @@ DECLARE(ppu_module_manager::cellSpurs)("cellSpurs", [](ppu_static_module* _this)
 	REG_FUNC(cellSpurs, cellSpursRemoveSystemWorkloadForUtility);
 	REG_FUNC(cellSpurs, cellSpursRemoveWorkload);
 	REG_FUNC(cellSpurs, cellSpursReadyCountStore);
-	REG_FUNC(cellSpurs, cellSpursGetWorkloadFlag);
+	REG_FUNC(cellSpurs, cellSpursGetWorkloadFlag).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, _cellSpursWorkloadFlagReceiver);
-	REG_FUNC(cellSpurs, _cellSpursWorkloadAttributeInitialize);
-	REG_FUNC(cellSpurs, cellSpursSendWorkloadSignal);
-	REG_FUNC(cellSpurs, cellSpursGetWorkloadData);
+	REG_FUNC(cellSpurs, _cellSpursWorkloadAttributeInitialize).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursSendWorkloadSignal).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursGetWorkloadData).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, cellSpursReadyCountAdd);
 	REG_FUNC(cellSpurs, cellSpursReadyCountCompareAndSwap);
 	REG_FUNC(cellSpurs, cellSpursReadyCountSwap);
 	REG_FUNC(cellSpurs, cellSpursRequestIdleSpu);
-	REG_FUNC(cellSpurs, cellSpursGetWorkloadInfo);
+	REG_FUNC(cellSpurs, cellSpursGetWorkloadInfo).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, cellSpursGetSpuGuid);
 	REG_FUNC(cellSpurs, _cellSpursWorkloadFlagReceiver2);
 	REG_FUNC(cellSpurs, cellSpursGetJobPipelineInfo);
 	REG_FUNC(cellSpurs, cellSpursJobSetMaxGrab);
 	REG_FUNC(cellSpurs, cellSpursJobHeaderSetJobbin2Param);
 
-	REG_FUNC(cellSpurs, cellSpursWakeUp);
-	REG_FUNC(cellSpurs, cellSpursAddUrgentCommand);
+	REG_FUNC(cellSpurs, cellSpursWakeUp).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursAddUrgentCommand).flag(MFF_PERFECT);
 	REG_FUNC(cellSpurs, cellSpursAddUrgentCall);
 
-	REG_FUNC(cellSpurs, cellSpursBarrierInitialize);
-	REG_FUNC(cellSpurs, cellSpursBarrierGetTasksetAddress);
+	REG_FUNC(cellSpurs, cellSpursBarrierInitialize).flag(MFF_PERFECT);
+	REG_FUNC(cellSpurs, cellSpursBarrierGetTasksetAddress).flag(MFF_PERFECT);
 
 	REG_FUNC(cellSpurs, _cellSpursSemaphoreInitialize);
 	REG_FUNC(cellSpurs, cellSpursSemaphoreGetTasksetAddress);

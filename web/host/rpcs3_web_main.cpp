@@ -7,12 +7,15 @@
 #include "Emu/Cell/PPUFunction.h"
 #include "Emu/Cell/PPUDisAsm.h"
 #include "Emu/Cell/PPUThread.h"
+#include "Emu/Cell/PPUModule.h"
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/SPUWasmAbi.h"
+#include "Emu/Cell/lv2/sys_rsx.h"
 #include "Emu/Cell/lv2/sys_sync.h"
 #include "Emu/Cell/timers.hpp"
 #include "Emu/RSX/GSFrameBase.h"
 #include "Emu/RSX/Null/NullGSRender.h"
+#include "Emu/RSX/RSXOffload.h"
 #include "Emu/RSX/WG/WebGPUGSRender.h"
 #include "Emu/RSX/WG/WebGPUDirectGSRender.h"
 
@@ -20,6 +23,7 @@ extern volatile u32 g_rpcs3_web_spawn_pending[3];
 void initialize_timebased_time(u64 timebased_init, bool reset = false);
 #include "Emu/RSX/WG/WebGPUHost.h"
 #include "Emu/Memory/vm.h"
+#include "Utilities/PPUCodegenPolicy.h"
 #include "Emu/Memory/vm_locking.h"
 #include "Emu/Audio/Null/NullAudioBackend.h"
 #include "Emu/Audio/Null/null_enumerator.h"
@@ -83,6 +87,12 @@ extern atomic_t<u32> g_ppu_web_trace_delay_pc;
 extern atomic_t<u32> g_ppu_web_trace_delay_hits;
 extern atomic_t<u32> g_ppu_web_trace_delay_ms;
 extern atomic_t<u32> g_ppu_web_watch_address;
+extern atomic_t<u64> g_ppu_web_watch_access_sequence;
+extern atomic_t<u32> g_spu_web_watch_ls_address;
+extern atomic_t<u32> g_spu_web_watch_dma_size;
+extern void spu_web_set_dma_capture(u32 opcode, u32 mode);
+extern u32 spu_web_dma_capture_address();
+extern u32 spu_web_dma_capture_gpr_address();
 extern std::vector<std::string> g_ppu_function_names;
 extern atomic_t<u64> g_spu_web_instruction_count;
 extern atomic_t<u32> g_spu_web_last_pc[6];
@@ -103,9 +113,11 @@ extern u32 spu_web_hot_index(u32 i);
 extern const u8* spu_web_hot_bytes(u32 i);
 extern u32 spu_web_hot_size(u32 i);
 extern u64 ppu_web_blocks_used();
+extern void ppu_web_profile_blocks(bool enabled);
 extern u32 ppu_web_copy_used(u32* out, u32 max);
 extern void ppu_web_set_block_base(u32 base);
 extern atomic_t<u32> g_spu_web_hot_threshold;
+extern atomic_t<bool> g_web_strict_aot;
 extern void spu_web_hot_info(u32 i, u32* out);
 extern void spu_web_llvm_set_enabled(bool enabled);
 extern s32 spu_web_llvm_poll();
@@ -127,9 +139,20 @@ extern "C" int rpcs3_web_spu_aot_worker_ready();
 extern u32 g_rpcs3_web_clocks_scale;
 extern spu_decoder_type g_rpcs3_web_spu_decoder;
 extern spu_block_size_type g_rpcs3_web_spu_block_size;
+extern bool g_rpcs3_web_spu_accurate_dma;
 extern void spu_web_aot_register(const u32* pairs, u32 count);
+extern bool spu_web_aot_register_overlay(const u32* words, u32 count);
+extern u32 spu_web_aot_overlays_linked();
+#ifdef RPCS3_WEB_JSPI
+extern void spu_web_wgsl_register(const u32* pairs, u32 count);
+extern u32 spu_web_wgsl_dispatch_count();
+extern u32 spu_web_wgsl_region_count();
+extern u64 spu_web_wgsl_instruction_count();
+#endif
 extern bool spu_web_register_chain_span(u32 begin, u32 end, u32 runner);
 extern bool spu_web_register_chain_span_v3(u32 begin, u32 end, u32 runner, u32 profile_runner, const u32* region_runners);
+extern bool spu_web_register_chain_span_v5(u32 begin, u32 end, u32 runner, u32 profile_runner, const u32* region_runners);
+extern bool spu_web_register_chain_span_wgsl(u32 begin, u32 end, u32 runner, u32 profile_runner, const u32* region_runners, bool region_handoff, u32 wgsl_runner);
 extern bool spu_web_register_chain_span_v2(u32 begin, u32 end, u32 runner, u32 profile_runner);
 extern std::string spu_web_chain_edge_report();
 extern u32 g_spu_web_trace_lo;
@@ -139,6 +162,7 @@ extern void spu_web_dispatch_profile_enable();
 extern void spu_web_dispatch_cache_enable(bool enabled);
 extern void spu_web_execution_slices_enable(bool enabled);
 extern void ppu_web_batched_diagnostics_enable(bool enabled);
+extern void ppu_web_boundary_history_enable(bool enabled);
 extern void ppu_web_register_instance_span(u32 begin, u32 end);
 extern std::string spu_web_dispatch_profile_report();
 extern u64 spu_web_aot_fallback_count();
@@ -177,7 +201,24 @@ extern u32 ppu_web_recomp_slot_seg0();
 extern u32 ppu_web_recomp_slot_is_firmware();
 extern u32 ppu_web_recomp_register_shard(const u8* wasm_bytes, u32 wasm_size, u32 memory_size, u32 memory_align, u32 table_size, u32 imports_table, const u32* guest_rel_pairs, u32 pair_count, u32 shard_seg0);
 extern void ppu_web_recomp_slot_finish(u32 ok);
+extern u32 ppu_web_recomp_slot_stage_spurs_init(u32 size, u32 system_segment, u32 system_offset,
+	u32 kernel1_segment, u32 kernel1_offset, u32 kernel2_segment, u32 kernel2_offset,
+	u32 handler_segment, u32 handler_offset, u32 helper_segment, u32 helper_offset,
+	u32 default_segment, u32 default_offset, u32 system_id_segment, u32 system_id_offset, u32 stop_segment, u32 stop_offset);
+extern u32 ppu_web_recomp_slot_finish_spurs(u32 size, u32 policy_segment, u32 policy_offset,
+	u32 class_segment, u32 class_offset, u32 shutdown_segment, u32 shutdown_offset, u32 exception_segment, u32 exception_offset,
+	u32 exit_code_size, u32 exit_code_segment, u32 exit_code_offset,
+	u32 job_size, u32 job_segment, u32 job_offset, u32 job_class_segment, u32 job_class_offset,
+	u32 job_exception_segment, u32 job_exception_offset);
 extern atomic_t<u64> g_ppu_web_hle_hook_count;
+extern u64 ppu_web_direct_hle_call_count();
+extern std::atomic<u64> g_ppu_web_unregistered_hle_calls;
+extern std::atomic<u64> g_ppu_web_firmware_hle_call_count;
+extern std::atomic<u32> g_spurs_taskset_hle_creations;
+extern std::atomic<u32> g_spurs_taskset_attribute_hle_creations;
+extern std::atomic<u32> g_spurs_job_chain_hle_creations;
+extern std::atomic<u32> g_spurs_hle_initializations;
+extern std::atomic<u32> g_spurs_hle_finalizations;
 extern void* ppu_web_aot_exec_base();
 extern u32 ppu_web_aot_registered(u32 addr);
 extern u32 ppu_web_direct_hle_bridge(ppu_thread& ppu, const void* base_ptr);
@@ -279,58 +320,79 @@ namespace
 		if ((addr & 0xfff) + size <= 0x1000)
 		{
 			std::memcpy(vm::web_ptr(addr), &value, size);
-			vm::web_note_write_addr(addr);
+			vm::web_note_write(addr, size);
 			return;
 		}
 		vm::web_copy_range(addr, &value, size, true);
 	}
 
 	std::atomic<u32> s_ppu_web_watch_write_hits{0};
+	atomic_t<u32> s_ppu_web_watch_toc_thread{0};
 
-	[[gnu::noinline]] void trace_guest_watch_write(u32 addr, u64 value, u32 size) noexcept
+	[[gnu::noinline]] void trace_guest_watch_write(u32 addr, u64 value, u32 size, u32 instruction_pc = 0) noexcept
 	{
-		const u32 watch = g_ppu_web_watch_address;
+		u32 watch = g_ppu_web_watch_address;
+		const u32 watch_toc_thread = s_ppu_web_watch_toc_thread;
+		const ppu_thread* ppu = nullptr;
+		if (watch_toc_thread && size == sizeof(u64))
+		{
+			ppu = get_current_cpu_thread<ppu_thread>();
+			if (ppu && ppu->id == watch_toc_thread && ppu->gpr[1] + 40 == addr)
+			{
+				watch = addr;
+			}
+		}
 		if (!watch || addr >= watch + 4u || addr + size <= watch)
 		{
 			return;
 		}
 
+		u64 old_raw = 0;
+		if (size <= sizeof(old_raw) && vm::try_access(addr, &old_raw, size, false) && old_raw == value)
+		{
+			return;
+		}
+
 		const u32 hit = s_ppu_web_watch_write_hits.fetch_add(1, std::memory_order_relaxed);
-		if (hit >= 64)
+		if (hit >= (watch_toc_thread ? 256u : 1024u))
 		{
 			return;
 		}
 
 		const u32 old_value = vm::check_addr<4>(watch) ? static_cast<u32>(vm::read32(watch)) : 0;
+		if (!ppu) ppu = get_current_cpu_thread<ppu_thread>();
 		std::fprintf(stderr,
-			"RPCS3 Web PPU memory watch write: hit=%u address=0x%08x old=0x%08x pc=0x%08x write_addr=0x%08x size=%u value=0x%llx\n",
-			hit, watch, old_value, g_ppu_web_last_pc.load(), addr, size,
-			static_cast<unsigned long long>(value));
+			"RPCS3 Web PPU memory watch write: access=%llu hit=%u address=0x%08x old=0x%08x thread=0x%x pc=0x%08x instruction=0x%08x lr=0x%08x r1=0x%08x r2=0x%08x stack=0x%08x+0x%x write_addr=0x%08x size=%u value=0x%llx\n",
+			static_cast<unsigned long long>(g_ppu_web_watch_access_sequence.fetch_add(1)),
+			hit, watch, old_value, ppu ? ppu->id : 0, ppu ? ppu->cia : g_ppu_web_last_pc.load(),
+			instruction_pc, ppu ? static_cast<u32>(ppu->lr) : 0, ppu ? static_cast<u32>(ppu->gpr[1]) : 0,
+			ppu ? static_cast<u32>(ppu->gpr[2]) : 0, ppu ? ppu->stack_addr : 0, ppu ? ppu->stack_size : 0,
+			addr, size, static_cast<unsigned long long>(value));
 	}
 
 	template <typename T>
-	[[gnu::always_inline]] inline void write_guest_raw(u32 addr, T value) noexcept
+	[[gnu::always_inline]] inline void write_guest_raw(u32 addr, T value, u32 instruction_pc = 0) noexcept
 	{
-		if constexpr (sizeof(T) == 1)
+		if (g_ppu_web_watch_address.load() ||
+			(sizeof(T) == sizeof(u64) && s_ppu_web_watch_toc_thread.load())) [[unlikely]]
 		{
-			const u32 page_idx = addr >> 12;
-			if (u8* page = vm::g_web_pages[page_idx]) [[likely]]
-			{
-				*reinterpret_cast<T*>(page + (addr & 0xfff)) = value;
-				vm::web_note_write_addr(addr);
-				return;
-			}
-			write_guest_raw_slow(addr, static_cast<u64>(value), 1);
+			if constexpr (sizeof(T) <= sizeof(u64))
+				trace_guest_watch_write(addr, static_cast<u64>(value), sizeof(T), instruction_pc);
+			else
+				trace_guest_watch_write(addr, 0, sizeof(T), instruction_pc);
 		}
-		else if constexpr (sizeof(T) <= 8)
+
+		if constexpr (sizeof(T) <= sizeof(u64))
 		{
-			if ((addr & 0xfff) <= 0x1000 - sizeof(T)) [[likely]]
+			// A reservation line cannot cross a page. One check keeps both
+			// the store and its write notification on their single-line paths.
+			if ((addr & 127) <= 128 - sizeof(T)) [[likely]]
 			{
 				const u32 page_idx = addr >> 12;
 				if (u8* page = vm::g_web_pages[page_idx]) [[likely]]
 				{
 					std::memcpy(page + (addr & 0xfff), &value, sizeof(T));
-					vm::web_note_write_addr(addr);
+					vm::web_note_write_addr(addr, sizeof(T));
 					return;
 				}
 			}
@@ -344,11 +406,11 @@ namespace
 				if (u8* page = vm::g_web_pages[page_idx]) [[likely]]
 				{
 					std::memcpy(page + (addr & 0xfff), &value, sizeof(T));
-					vm::web_note_write_addr(addr);
+					vm::web_note_write(addr, sizeof(T));
 					return;
 				}
 				std::memcpy(vm::web_ptr(addr), &value, sizeof(T));
-				vm::web_note_write_addr(addr);
+				vm::web_note_write(addr, sizeof(T));
 				return;
 			}
 			vm::web_copy_range(addr, &value, sizeof(value), true);
@@ -809,8 +871,8 @@ extern "C"
 		if (auto* render = dynamic_cast<WebGPUDirectGSRender*>(g_fxo->try_get<rsx::thread>()))
 		{
 			const auto& s = render->m_stats;
-			buffer = fmt::format("{\"draws\":%llu,\"drawsSkipped\":%llu,\"clears\":%llu,\"programs\":%llu,\"pipelines\":%llu,\"textureUploads\":%llu,\"textureInvalidations\":%llu,\"textureHits\":%llu,\"surfaceHits\":%llu,\"surfaceOps\":%llu,\"translationFailures\":%llu,\"unsupported\":%llu,\"unnormalizedTextureSlots\":%u,\"remappedColorPrograms\":%llu,\"bindGroupHits\":%llu,\"bindGroupCreates\":%llu,\"textureBindGroupHits\":%llu,\"textureBindGroupCreates\":%llu,\"preambleStateNs\":%llu,\"preambleHashNs\":%llu,\"preambleKeymapNs\":%llu}",
-				s.draws, s.draws_skipped, s.clears, s.programs, s.pipelines, s.texture_uploads, s.texture_invalidations, s.texture_hits, s.surface_hits, s.surface_ops, s.translation_failures, s.unsupported, s.unnormalized_texture_slots, s.remapped_color_programs, s.bind_group_hits, s.bind_group_creates, s.texture_bind_group_hits, s.texture_bind_group_creates, s.preamble_state_ns, s.preamble_hash_ns, s.preamble_keymap_ns);
+			buffer = fmt::format("{\"draws\":%llu,\"drawAttempts\":%llu,\"drawsSkipped\":%llu,\"drawsIncompleteTarget\":%llu,\"drawsConditionallyDisabled\":%llu,\"clears\":%llu,\"programs\":%llu,\"pipelines\":%llu,\"textureUploads\":%llu,\"textureInvalidations\":%llu,\"textureHits\":%llu,\"surfaceHits\":%llu,\"surfaceOps\":%llu,\"translationFailures\":%llu,\"unsupported\":%llu,\"unnormalizedTextureSlots\":%u,\"remappedColorPrograms\":%llu,\"bindGroupHits\":%llu,\"bindGroupCreates\":%llu,\"textureBindGroupHits\":%llu,\"textureBindGroupCreates\":%llu,\"preambleStateNs\":%llu,\"preambleHashNs\":%llu,\"preambleKeymapNs\":%llu,\"ringUploadBytes\":%llu,\"streamUploadBytes\":%llu,\"streamReuseHits\":%llu,\"indexUploadBytes\":%llu,\"uniformRingGrows\":%llu}",
+				s.draws, s.draw_attempts, s.draws_skipped, s.draws_incomplete_target, s.draws_conditionally_disabled, s.clears, s.programs, s.pipelines, s.texture_uploads, s.texture_invalidations, s.texture_hits, s.surface_hits, s.surface_ops, s.translation_failures, s.unsupported, s.unnormalized_texture_slots, s.remapped_color_programs, s.bind_group_hits, s.bind_group_creates, s.texture_bind_group_hits, s.texture_bind_group_creates, s.preamble_state_ns, s.preamble_hash_ns, s.preamble_keymap_ns, s.ring_upload_bytes, s.stream_upload_bytes, s.stream_reuse_hits, s.index_upload_bytes, s.uniform_ring_grows);
 		}
 		return buffer.c_str();
 	}
@@ -992,6 +1054,8 @@ extern "C"
 		u8* const lower = higher == first ? second : first;
 		vm::web_map(base, page_size, higher);
 		vm::web_map(base + page_size, page_size, lower);
+		const u64 first_version = vm::web_page_version_sum(base, page_size);
+		const u64 second_version = vm::web_page_version_sum(base + page_size, page_size);
 
 		std::array<u8, transfer_size> input{};
 		std::array<u8, transfer_size> output{};
@@ -1000,9 +1064,15 @@ extern "C"
 			input[index] = static_cast<u8>((index * 37 + 11) & 0xff);
 		}
 
-		const u32 result = !vm::web_is_contiguous(transfer_address, transfer_size) &&
-			vm::web_copy_range(transfer_address, input.data(), transfer_size, true) &&
-			vm::web_copy_range(transfer_address, output.data(), transfer_size, false) &&
+		const bool fragmented = !vm::web_is_contiguous(transfer_address, transfer_size);
+		const bool wrote = vm::web_copy_range(transfer_address, input.data(), transfer_size, true);
+		if (fragmented && wrote)
+		{
+			rsx::dma_manager{}.copy_from_guest(output.data(), transfer_address, transfer_size);
+		}
+		const u32 result = fragmented && wrote &&
+			vm::web_page_version_sum(base, page_size) == first_version + 1 &&
+			vm::web_page_version_sum(base + page_size, page_size) == second_version + 1 &&
 			input == output;
 		vm::web_unmap(base, page_size * 2);
 		std::free(first);
@@ -1018,6 +1088,29 @@ extern "C"
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_versions_address()
 	{
 		return static_cast<u32>(reinterpret_cast<uptr>(vm::g_web_page_versions.data()));
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_vm_store_metadata_address()
+	{
+		static_assert(sizeof(vm::g_pages[0]) == 1 && sizeof(vm::g_web_spu_waiter_addr[0]) == 4);
+		static const ppu_wasm_store_metadata data{
+			static_cast<u32>(reinterpret_cast<uptr>(vm::g_pages.data())),
+			static_cast<u32>(reinterpret_cast<uptr>(vm::g_web_spu_waiter_addr.data())),
+			static_cast<u32>(reinterpret_cast<uptr>(&vm::g_web_rsx_wait_raddr)),
+			static_cast<u32>(reinterpret_cast<uptr>(&g_ppu_web_watch_address)),
+			static_cast<u32>(reinterpret_cast<uptr>(&s_ppu_web_watch_toc_thread)),
+		};
+		return static_cast<u32>(reinterpret_cast<uptr>(&data));
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_commit_executable_store(u32 addr, u32 size)
+	{
+		vm::web_note_write_addr(addr, size);
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_notify_store_line(u32 line)
+	{
+		vm::web_notify_spu_waiter(line);
 	}
 
 
@@ -1052,34 +1145,72 @@ extern "C"
 
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write8_raw(u32 addr, u8 value)
 	{
-		trace_guest_watch_write(addr, value, sizeof(value));
 		write_guest_raw(addr, value);
 	}
 
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write16_raw(u32 addr, u16 value)
 	{
-		trace_guest_watch_write(addr, value, sizeof(value));
 		write_guest_raw(addr, value);
 	}
 
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write32_raw(u32 addr, u32 value)
 	{
-		trace_guest_watch_write(addr, value, sizeof(value));
 		write_guest_raw(addr, value);
 	}
 
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write64_raw(u32 addr, u64 value)
 	{
-		trace_guest_watch_write(addr, value, sizeof(value));
 		write_guest_raw(addr, value);
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write64_with_pc(u32 addr, u64 value, u32 instruction_pc)
+	{
+		write_guest_raw(addr, value, instruction_pc);
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write128_parts(u32 addr, u64 first, u64 second)
+	{
+		if ((addr & 127) <= 112 && !g_ppu_web_watch_address.load() && !s_ppu_web_watch_toc_thread.load()) [[likely]]
+		{
+			if (u8* page = vm::g_web_pages[addr >> 12]) [[likely]]
+			{
+				const std::array words{first, second};
+				std::memcpy(page + (addr & 0xfff), words.data(), sizeof(words));
+				vm::web_note_write_addr(addr, sizeof(words));
+				return;
+			}
+		}
+		// Keep each original write visible to diagnostics, and retain the
+		// split-store behavior for accesses across reservation lines.
+		write_guest_raw(addr, first);
+		write_guest_raw(addr + 8, second);
 	}
 
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write128_raw(u32 addr, const web_v128* value)
 	{
 		if (value)
 		{
-			trace_guest_watch_write(addr, 0, sizeof(*value));
 			write_guest_raw(addr, *value);
+		}
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_zero_cache_line(u32 addr)
+	{
+		constexpr u32 line_size = 128;
+		addr &= -line_size;
+		if (!g_ppu_web_watch_address.load() && !s_ppu_web_watch_toc_thread.load()) [[likely]]
+		{
+			if (u8* page = vm::g_web_pages[addr >> 12]) [[likely]]
+			{
+				std::memset(page + (addr & 0xfff), 0, line_size);
+				vm::web_note_write_addr(addr, line_size);
+				return;
+			}
+		}
+
+		for (u32 offset = 0; offset < line_size; offset += sizeof(u64))
+		{
+			write_guest_raw(addr + offset, u64{0});
 		}
 	}
 
@@ -1209,6 +1340,11 @@ extern "C"
 		return static_cast<u32>(ppu_web_blocks_used());
 	}
 
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_profile_blocks(u32 enabled)
+	{
+		ppu_web_profile_blocks(enabled != 0);
+	}
+
 	// The guest addresses this run entered, as a bitmap over 4-byte slots (build-ppu-aot-profile.mjs)
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_used_blocks(u32* out, u32 max)
 	{
@@ -1324,22 +1460,40 @@ extern "C"
 	// LLVM recompiler binds (SPULLVMRecompiler.cpp exec_*), running on the owning SPU pthread.
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_aot_register_many(u32 pairs, u32 count)
 	{
-		const auto* src = reinterpret_cast<const u32*>(static_cast<uptr>(pairs));
-		std::vector<u32> filtered;
-		filtered.reserve(count * 2);
-		for (u32 i = 0; i < count; ++i)
-		{
-			const u32 addr = src[i * 2] & 0x3fffc;
-			// Skip offline SPU AOT functions that call spu_read_events without compatible_mode GPR flushes
-			if (addr == 0x00cc8 || addr == 0x02310)
-			{
-				continue;
-			}
-			filtered.push_back(src[i * 2]);
-			filtered.push_back(src[i * 2 + 1]);
-		}
-		spu_web_aot_register(filtered.data(), ::size32(filtered) / 2);
+		spu_web_aot_register(reinterpret_cast<const u32*>(static_cast<uptr>(pairs)), count);
 	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_aot_register_overlay(u32 words, u32 count)
+	{
+		return spu_web_aot_register_overlay(reinterpret_cast<const u32*>(static_cast<uptr>(words)), count);
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_aot_overlays_linked()
+	{
+		return spu_web_aot_overlays_linked();
+	}
+
+#ifdef RPCS3_WEB_JSPI
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_wgsl_register(u32 pairs, u32 count)
+	{
+		spu_web_wgsl_register(reinterpret_cast<const u32*>(static_cast<uptr>(pairs)), count);
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_wgsl_dispatches()
+	{
+		return spu_web_wgsl_dispatch_count();
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_wgsl_regions()
+	{
+		return spu_web_wgsl_region_count();
+	}
+
+	EMSCRIPTEN_KEEPALIVE u64 rpcs3_web_spu_wgsl_instructions()
+	{
+		return spu_web_wgsl_instruction_count();
+	}
+#endif
 
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_register_chain_span(u32 begin, u32 end, u32 runner)
 	{
@@ -1358,6 +1512,21 @@ extern "C"
 		return spu_web_register_chain_span_v3(begin, end, runner, profile_runner, region_runners);
 	}
 
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_register_chain_span_v4(u32 begin, u32 end, u32 runner, u32 profile_runner, const u32* region_runners)
+	{
+		return spu_web_register_chain_span_v3(begin, end, runner, profile_runner, region_runners);
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_register_chain_span_v5(u32 begin, u32 end, u32 runner, u32 profile_runner, const u32* region_runners)
+	{
+		return spu_web_register_chain_span_v5(begin, end, runner, profile_runner, region_runners);
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_register_chain_span_wgsl(u32 begin, u32 end, u32 runner, u32 profile_runner, const u32* region_runners, u32 region_handoff, u32 wgsl_runner)
+	{
+		return spu_web_register_chain_span_wgsl(begin, end, runner, profile_runner, region_runners, region_handoff != 0, wgsl_runner);
+	}
+
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_register_chain_span_v2(u32 begin, u32 end, u32 runner, u32 profile_runner)
 	{
 		return spu_web_register_chain_span_v2(begin, end, runner, profile_runner);
@@ -1370,6 +1539,16 @@ extern "C"
 		return report.c_str();
 	}
 
+	EMSCRIPTEN_KEEPALIVE const char* rpcs3_web_ppu_hle_catalog()
+	{
+		static const std::string catalog = []
+		{
+			ppu_module_manager::initialize_modules();
+			return ppu_module_manager::aot_hle_catalog();
+		}();
+		return catalog.c_str();
+	}
+
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_register_instance_span(u32 begin, u32 end)
 	{
 		ppu_web_register_instance_span(begin, end);
@@ -1378,6 +1557,11 @@ extern "C"
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_batched_diagnostics_enable(u32 enabled)
 	{
 		ppu_web_batched_diagnostics_enable(enabled != 0);
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_boundary_history_enable(u32 enabled)
+	{
+		ppu_web_boundary_history_enable(enabled != 0);
 	}
 
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_dispatch_cache_enable(u32 enabled)
@@ -1426,6 +1610,11 @@ extern "C"
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_set_hot_threshold(u32 misses)
 	{
 		g_spu_web_hot_threshold = misses ? misses : 256;
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_strict_aot(s32 enabled)
+	{
+		g_web_strict_aot = enabled != 0;
 	}
 
 	// Hot module registry (rpcs3_web_spu_hot_sync places entries [placed, count) in a worker's table)
@@ -1619,6 +1808,21 @@ extern "C"
 		return g_ppu_web_hle_hook_count.load();
 	}
 
+	EMSCRIPTEN_KEEPALIVE u64 rpcs3_web_ppu_direct_hle_calls()
+	{
+		return ppu_web_direct_hle_call_count();
+	}
+
+	EMSCRIPTEN_KEEPALIVE u64 rpcs3_web_ppu_unregistered_hle_calls()
+	{
+		return g_ppu_web_unregistered_hle_calls.load(std::memory_order_relaxed);
+	}
+
+	EMSCRIPTEN_KEEPALIVE u64 rpcs3_web_ppu_firmware_hle_calls()
+	{
+		return g_ppu_web_firmware_hle_call_count.load(std::memory_order_relaxed);
+	}
+
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_recomp_set_enabled(s32 enabled)
 	{
 		ppu_web_auto_recomp_set_enabled(enabled != 0);
@@ -1657,6 +1861,57 @@ extern "C"
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_recomp_slot_is_firmware()
 	{
 		return ppu_web_recomp_slot_is_firmware();
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spurs_taskset_hle_creations(u32 with_attribute)
+	{
+		return (with_attribute ? g_spurs_taskset_attribute_hle_creations : g_spurs_taskset_hle_creations).load(std::memory_order_relaxed);
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spurs_job_chain_hle_creations()
+	{
+		return g_spurs_job_chain_hle_creations.load(std::memory_order_relaxed);
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spurs_hle_initializations()
+	{
+		return g_spurs_hle_initializations.load(std::memory_order_relaxed);
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spurs_hle_finalizations()
+	{
+		return g_spurs_hle_finalizations.load(std::memory_order_relaxed);
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_recomp_slot_stage_spurs_init(u32 size, u32 system_segment, u32 system_offset,
+		u32 kernel1_segment, u32 kernel1_offset, u32 kernel2_segment, u32 kernel2_offset,
+		u32 handler_segment, u32 handler_offset, u32 helper_segment, u32 helper_offset,
+		u32 default_segment, u32 default_offset, u32 system_id_segment, u32 system_id_offset, u32 stop_segment, u32 stop_offset)
+	{
+		return ppu_web_recomp_slot_stage_spurs_init(size, system_segment, system_offset,
+			kernel1_segment, kernel1_offset, kernel2_segment, kernel2_offset, handler_segment, handler_offset,
+			helper_segment, helper_offset, default_segment, default_offset, system_id_segment, system_id_offset, stop_segment, stop_offset);
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_recomp_slot_finish_spurs(u32 size, u32 policy_segment, u32 policy_offset,
+		u32 class_segment, u32 class_offset, u32 shutdown_segment, u32 shutdown_offset, u32 exception_segment, u32 exception_offset,
+		u32 exit_code_size, u32 exit_code_segment, u32 exit_code_offset,
+		u32 job_size, u32 job_segment, u32 job_offset, u32 job_class_segment, u32 job_class_offset,
+		u32 job_exception_segment, u32 job_exception_offset)
+	{
+		return ppu_web_recomp_slot_finish_spurs(size, policy_segment, policy_offset, class_segment, class_offset,
+			shutdown_segment, shutdown_offset, exception_segment, exception_offset, exit_code_size, exit_code_segment,
+			exit_code_offset, job_size, job_segment, job_offset, job_class_segment, job_class_offset,
+			job_exception_segment, job_exception_offset);
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_recomp_slot_finish_spurs_taskset(u32 size, u32 policy_segment, u32 policy_offset,
+		u32 class_segment, u32 class_offset, u32 shutdown_segment, u32 shutdown_offset, u32 exception_segment, u32 exception_offset,
+		u32 exit_code_size, u32 exit_code_segment, u32 exit_code_offset)
+	{
+		return ppu_web_recomp_slot_finish_spurs(size, policy_segment, policy_offset, class_segment, class_offset,
+			shutdown_segment, shutdown_offset, exception_segment, exception_offset, exit_code_size, exit_code_segment,
+			exit_code_offset, 0, 0, 0, 0, 0, 0, 0);
 	}
 
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_recomp_register_shard(
@@ -2374,7 +2629,8 @@ extern "C"
 
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_accurate_spu_dma(s32 enabled)
 	{
-		g_cfg.core.spu_accurate_dma.set(enabled != 0);
+		g_rpcs3_web_spu_accurate_dma = enabled != 0;
+		g_cfg.core.spu_accurate_dma.set(g_rpcs3_web_spu_accurate_dma);
 	}
 
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_trace_pc(u32 pc)
@@ -2420,6 +2676,32 @@ extern "C"
 		g_ppu_web_watch_address = address;
 	}
 
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_watch_toc_thread(u32 thread_id)
+	{
+		s_ppu_web_watch_toc_thread = thread_id;
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_watch_spu_ls(u32 address, u32 dma_size)
+	{
+		g_spu_web_watch_dma_size = dma_size;
+		g_spu_web_watch_ls_address = address;
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_dma_capture(u32 opcode, u32 mode)
+	{
+		spu_web_set_dma_capture(opcode, mode);
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_dma_capture_address()
+	{
+		return spu_web_dma_capture_address();
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_dma_capture_gpr_address()
+	{
+		return spu_web_dma_capture_gpr_address();
+	}
+
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_debug_read32(u32 addr)
 	{
 		return vm::check_addr<4>(addr) ? static_cast<u32>(vm::read32(addr)) : 0u;
@@ -2445,13 +2727,18 @@ extern "C"
 		{
 			if (comma) result += ',';
 			comma = true;
-			result += fmt::format("{\"emuFlipId\":%u,\"timeUs\":%.3f,\"phasesUs\":{", sample.frame, sample.time_us);
+			result += fmt::format("{\"emuFlipId\":%u,\"timeUs\":%.3f,\"vblankCount\":%u,\"phasesUs\":{",
+				sample.frame, sample.time_us, sample.vblank_count);
 			for (usz i = 0; i < sample.phases_us.size(); ++i)
 			{
 				if (i) result += ',';
 				result += fmt::format("\"%s\":%.3f", utils::frame_timing::phase_names[i], sample.phases_us[i]);
 			}
-			result += "}}";
+			result += '}';
+			if (sample.longest_semaphore.duration_us > 0)
+				fmt::append(result, ",\"longestSemaphore\":{\"address\":%u,\"durationUs\":%.3f}",
+					sample.longest_semaphore.address, sample.longest_semaphore.duration_us);
+			result += '}';
 		}
 		result += fmt::format("],\"dropped\":%u,\"nowUs\":%.3f}", batch.dropped, utils::frame_timing::now_us());
 		return result.c_str();
@@ -2564,16 +2851,21 @@ extern "C"
 	{
 		static std::string snapshot;
 		snapshot.clear();
+		lv2_obj::append_web_scheduler_snapshot(snapshot);
 		if (const auto render = rsx::get_current_renderer())
 		{
 			const u64 get_put = render->new_get_put;
+			const bool initialized = render->is_initialized.load();
+			const auto* dma = initialized ? render->ctrl : nullptr;
 			fmt::append(snapshot,
-				"RSX running=%u initialized=%u state=0x%x pause-lock=%u pause-ack=%u interrupts=0x%x new-get=0x%08x new-put=0x%08x fifo=%u\n",
-				static_cast<u32>(render->rsx_thread_running.load()), render->is_initialized.load(),
+				"RSX running=%u initialized=%u state=0x%x pause-lock=%u pause-ack=%u interrupts=0x%x new-get=0x%08x new-put=0x%08x fifo=%u dma-get=0x%08x dma-put=0x%08x wait-line=0x%08x\n",
+				static_cast<u32>(render->rsx_thread_running.load()), initialized,
 				static_cast<u32>(+render->state), render->external_interrupt_lock.load(),
 				static_cast<u32>(render->external_interrupt_ack.load()),
 				static_cast<u32>(render->m_eng_interrupt_mask.load()), static_cast<u32>(get_put),
-				static_cast<u32>(get_put >> 32), static_cast<u32>(render->fifo_ctrl != nullptr));
+				static_cast<u32>(get_put >> 32), static_cast<u32>(render->fifo_ctrl != nullptr),
+				dma ? static_cast<u32>(dma->get.load()) : umax, dma ? static_cast<u32>(dma->put.load()) : umax,
+				vm::g_web_rsx_wait_raddr.load(std::memory_order_relaxed));
 		}
 		idm::select<named_thread<ppu_thread>>([&](u32 id, ppu_thread& ppu)
 		{
@@ -2617,9 +2909,10 @@ extern "C"
 		idm::select<named_thread<spu_thread>>([&](u32, spu_thread& spu)
 		{
 			const auto name = spu.spu_tname.load();
-			fmt::append(snapshot, "SPU id=0x%08x name=%s pc=0x%05x state=0x%x current=%s\n",
+			const auto events = spu.ch_events.load();
+			fmt::append(snapshot, "SPU id=0x%08x name=%s pc=0x%05x state=0x%x current=%s reservation=0x%08x event-mask=0x%x pending-events=0x%x\n",
 				spu.lv2_id, name ? name->c_str() : "", spu.pc, static_cast<u32>(+spu.state),
-				spu.current_func ? spu.current_func : "");
+				spu.current_func ? spu.current_func : "", spu.raddr, events.mask, events.events);
 		});
 		return snapshot.c_str();
 	}

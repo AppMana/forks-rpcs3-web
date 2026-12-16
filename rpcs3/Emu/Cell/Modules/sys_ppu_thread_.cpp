@@ -41,6 +41,8 @@ static u32 ppu_alloc_tls()
 	{
 		// Alternative (big) TLS allocation
 		addr = vm::alloc(s_tls_size, vm::main);
+		if (!addr)
+			return 0;
 	}
 
 	std::memset(vm::base(addr), 0, 0x30); // Clear system area (TODO)
@@ -75,17 +77,19 @@ void sys_initialize_tls(ppu_thread& ppu, u64 main_thread_id, u32 tls_seg_addr, u
 	// Uninitialized TLS expected.
 	if (ppu.gpr[13] != 0) return;
 
+	ppu.state += cpu_flag::wait;
+
 	// Initialize TLS memory
 	s_tls_addr = tls_seg_addr;
 	s_tls_file = tls_seg_size;
 	s_tls_zero = tls_mem_size - tls_seg_size;
 	s_tls_size = tls_mem_size + 0x30; // 0x30 is system area size
-	s_tls_area = vm::alloc(0x40000, vm::main) + 0x30;
+	s_tls_area = ensure(vm::alloc(0x40000, vm::main)) + 0x30;
 	s_tls_max  = (0x40000 - 0x30) / s_tls_size;
 	s_tls_map  = std::make_unique<atomic_t<bool>[]>(s_tls_max);
 
 	// Allocate TLS for main thread
-	ppu.gpr[13] = ppu_alloc_tls() + 0x7000 + 0x30;
+	ppu.gpr[13] = ensure(ppu_alloc_tls()) + 0x7000 + 0x30;
 
 	sysPrxForUser.notice("TLS initialized (addr=0x%x, size=0x%x, max=0x%x)", s_tls_area - 0x30, s_tls_size, s_tls_max);
 
@@ -136,6 +140,11 @@ error_code sys_ppu_thread_create(ppu_thread& ppu, vm::ptr<u64> thread_id, u32 en
 	sysPrxForUser.warning("sys_ppu_thread_create(thread_id=*0x%x, entry=0x%x, arg=0x%llx, prio=%d, stacksize=0x%x, flags=0x%llx, threadname=%s)",
 		thread_id, entry, arg, prio, stacksize, flags, threadname);
 
+	if (!thread_id)
+	{
+		return CELL_ENOMEM;
+	}
+
 	// Allocate TLS
 	const u32 tls_addr = ppu_alloc_tls();
 
@@ -147,6 +156,7 @@ error_code sys_ppu_thread_create(ppu_thread& ppu, vm::ptr<u64> thread_id, u32 en
 	// Call the syscall
 	if (error_code res = _sys_ppu_thread_create(ppu, thread_id, vm::make_var(ppu_thread_param_t{ vm::cast(entry), tls_addr + 0x7030 }), arg, 0, prio, stacksize, flags, threadname))
 	{
+		ppu_free_tls(tls_addr);
 		return res;
 	}
 
@@ -320,14 +330,14 @@ void sysPrxForUser_sys_ppu_thread_init()
 	REG_VAR(sysPrxForUser, g_ppu_prx_lwm).flag(MFF_HIDDEN);
 	REG_VAR(sysPrxForUser, g_ppu_exit_mutex).flag(MFF_HIDDEN);
 
-	REG_FUNC(sysPrxForUser, sys_initialize_tls).args = {"main_thread_id", "tls_seg_addr", "tls_seg_size", "tls_mem_size"}; // Test
-	REG_FUNC(sysPrxForUser, sys_ppu_thread_create);
+	REG_FUNC(sysPrxForUser, sys_initialize_tls).flag(MFF_WEB_AOT_HLE).args = {"main_thread_id", "tls_seg_addr", "tls_seg_size", "tls_mem_size"};
+	REG_FUNC(sysPrxForUser, sys_ppu_thread_create).flag(MFF_WEB_AOT_HLE);
 #ifdef RPCS3_WEB
 	REG_FUNC(sysPrxForUser, sys_ppu_thread_get_id).flag(MFF_FORCED_HLE);
 #else
-	REG_FUNC(sysPrxForUser, sys_ppu_thread_get_id);
+	REG_FUNC(sysPrxForUser, sys_ppu_thread_get_id).flag(MFF_WEB_AOT_HLE);
 #endif
-	REG_FUNC(sysPrxForUser, sys_ppu_thread_exit);
+	REG_FUNC(sysPrxForUser, sys_ppu_thread_exit).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sysPrxForUser, sys_ppu_thread_once);
 	REG_FUNC(sysPrxForUser, sys_ppu_thread_register_atexit);
 	REG_FUNC(sysPrxForUser, sys_ppu_thread_unregister_atexit);

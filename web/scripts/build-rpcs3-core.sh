@@ -166,7 +166,7 @@ fi
 ls -l "${stage_dir}/rpcs3-web.wasm"
 
 compiler_llvm_dir="${RPCS3_WEB_LLVM_DIR:-${HOME}/llvm-wasm/build-wasm}"
-if [[ "${jspi_flag}" == "ON" && -f "${compiler_llvm_dir}/lib/cmake/llvm/LLVMConfig.cmake" ]]; then
+if [[ "${jspi_flag}" == "ON" && -z "${RPCS3_WEB_TARGETS:-}" && -f "${compiler_llvm_dir}/lib/cmake/llvm/LLVMConfig.cmake" ]]; then
   echo "Refreshing the non-JSPI compiler worker used by the JSPI runtime" >&2
   RPCS3_WEB_PROFILE=0 \
   RPCS3_WEB_JSPI=0 \

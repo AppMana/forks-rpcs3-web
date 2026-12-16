@@ -26,11 +26,27 @@ const extern spu_decoder<spu_itype> g_spu_itype;
 const extern spu_decoder<spu_iname> g_spu_iname;
 const extern spu_decoder<spu_iflag> g_spu_iflag;
 
+static thread_local const u8* s_wasm_literal_image = nullptr;
+static thread_local unsigned s_wasm_guarded_shuffles = 0;
+
+void spu_llvm_set_wasm_literal_image(const unsigned char* image) noexcept
+{
+	s_wasm_literal_image = image;
+	s_wasm_guarded_shuffles = 0;
+}
+
+unsigned spu_llvm_guarded_shuffle_count() noexcept
+{
+	return s_wasm_guarded_shuffles;
+}
+
 #ifdef LLVM_AVAILABLE
 
 #include "Utilities/WasmCallPolicy.h"
 
 #include "Emu/CPU/CPUTranslator.h"
+
+#include <llvm/IR/IntrinsicsWebAssembly.h>
 
 #ifdef _MSC_VER
 #pragma warning(push, 0)
@@ -134,6 +150,7 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 
 	// Pointers to registers in the thread context
 	std::array<llvm::Value*, s_reg_max> m_reg_addr{};
+	std::unordered_map<llvm::Value*, v128> m_wasm_lqr_literals;
 
 	// Global variable (function table)
 	llvm::GlobalVariable* m_function_table{};
@@ -266,7 +283,10 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 		// Set parameters
 		result->setLinkage(llvm::GlobalValue::InternalLinkage);
 		result->addParamAttr(0, llvm::Attribute::NoAlias);
-		result->addParamAttr(1, llvm::Attribute::NoAlias);
+		// Wasm DMA/channel helpers can read or write this same local store via
+		// the thread context. Those accesses are not based on argument 1.
+		if (!m_wasm_aot)
+			result->addParamAttr(1, llvm::Attribute::NoAlias);
 #if 1
 		result->setCallingConv(m_wasm_aot ? llvm::CallingConv::C : llvm::CallingConv::GHC);
 #endif
@@ -290,7 +310,8 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 
 				fn->setLinkage(llvm::GlobalValue::InternalLinkage);
 				fn->addParamAttr(0, llvm::Attribute::NoAlias);
-				fn->addParamAttr(1, llvm::Attribute::NoAlias);
+				if (!m_wasm_aot)
+					fn->addParamAttr(1, llvm::Attribute::NoAlias);
 #if 1
 				fn->setCallingConv(m_wasm_aot ? llvm::CallingConv::C : llvm::CallingConv::GHC);
 #endif
@@ -1712,6 +1733,7 @@ public:
 
 	virtual spu_function_t compile(spu_program&& _func) override
 	{
+		m_wasm_lqr_literals.clear();
 		if (_func.data.empty() && m_interp_magn)
 		{
 			return compile_interpreter();
@@ -1878,8 +1900,52 @@ public:
 		else if (func.data.size() == 2)
 		{
 			const auto pu64 = _ptr(m_lsptr, m_base_pc);
-			const auto cond = m_ir->CreateICmpNE(m_ir->CreateLoad(get_type<u64>(), pu64), m_ir->getInt64(static_cast<u64>(func.data[1]) << 32 | func.data[0]));
+			const auto cond = m_ir->CreateICmpNE(m_ir->CreateAlignedLoad(get_type<u64>(), pu64, llvm::Align{4}), m_ir->getInt64(static_cast<u64>(func.data[1]) << 32 | func.data[0]));
 			m_ir->CreateCondBr(cond, label_diff, label_body, m_md_unlikely);
+		}
+		else if (m_wasm_aot)
+		{
+			// Several verified programs can share one entry PC. XOR their words and
+			// OR the differences so mismatches in different chunks cannot cancel.
+			const auto type = get_type<u32[4]>();
+			const auto zero = ConstantAggregateZero::get(type);
+			const auto code = _ptr(m_lsptr, m_ir->CreateAnd(get_pc(start), 0x3fffc));
+			llvm::Value* differences = zero;
+			for (u32 pos = start; pos < end; pos += 16)
+			{
+				std::array<u32, 4> expected{}, mask{};
+				for (u32 lane = 0; lane < 4 && pos + lane * 4 < end; ++lane)
+				{
+					expected[lane] = func.data[(pos - start) / 4 + lane];
+					mask[lane] = expected[lane] ? u32{umax} : 0u;
+				}
+				if (std::ranges::all_of(mask, [](u32 word) { return !word; })) continue;
+
+				const auto address = _ptr(code, pos - start);
+				llvm::Value* actual = zero;
+				if (pos + 16 <= end)
+				{
+					actual = m_ir->CreateAlignedLoad(type, address, llvm::Align{4});
+					if (std::ranges::find(mask, 0u) != mask.end())
+						actual = m_ir->CreateAnd(actual, ConstantDataVector::get(m_context, mask));
+				}
+				else
+				{
+					for (u32 lane = 0; lane < 4; ++lane)
+					{
+						if (!mask[lane]) continue;
+						const auto word = m_ir->CreateAlignedLoad(get_type<u32>(), _ptr(address, lane * 4), llvm::Align{4});
+						actual = m_ir->CreateInsertElement(actual, word, lane);
+					}
+				}
+				const auto chunk = m_ir->CreateXor(actual, ConstantDataVector::get(m_context, expected));
+				differences = m_ir->CreateOr(differences, chunk);
+				++check_iterations;
+			}
+			const auto byte_vector = get_type<u8[16]>();
+			const auto any_true = llvm::Intrinsic::getOrInsertDeclaration(m_module, llvm::Intrinsic::wasm_anytrue, {byte_vector});
+			const auto mismatch = m_ir->CreateIsNotNull(m_ir->CreateCall(any_true, {m_ir->CreateBitCast(differences, byte_vector)}));
+			m_ir->CreateCondBr(mismatch, label_diff, label_body, m_md_unlikely);
 		}
 		else
 		{
@@ -1934,7 +2000,9 @@ public:
 			// Use a 512bit simple checksum to verify integrity if size is atleast 512b * 3
 			// This code uses a 512bit vector for all hardware to ensure behavior matches.
 			// The checksum path is still faster even on narrow hardware.
-			if ((end - starta) >= 192 && !g_cfg.core.precise_spu_verification)
+			// An AOT bundle can contain several code images for the same entry.
+			// Select the candidate by its exact code, including sparse blocks.
+			if (!m_wasm_aot && (end - starta) >= 192 && !g_cfg.core.precise_spu_verification)
 			{
 #ifdef ARCH_ARM64
 				// Loop if there is at least 288 bytes of data to checksum on ARM.
@@ -4009,7 +4077,11 @@ public:
 					output_path = directory + m_hash + ".wasm.ll";
 				}
 			}
-			fs::write_file(output_path, fs::rewrite, ir_out.str());
+			if (!fs::write_file(output_path, fs::rewrite, ir_out.str()))
+			{
+				spu_log.error("LLVM: Failed to write SPU Wasm AOT IR to %s", output_path);
+				return nullptr;
+			}
 
 			// The x64 LLVM decoder initially installs the fast recompiler body and
 			// later patches its eight-byte entry sled to the LLVM result. Keep that
@@ -4740,6 +4812,21 @@ public:
 
 	llvm::Value* get_rdch(spu_opcode_t op, u32 off, bool atomic)
 	{
+		const auto done = llvm::BasicBlock::Create(m_context, "", m_function);
+		const auto wait = llvm::BasicBlock::Create(m_context, "", m_function);
+		// A blocked read can escape to the dispatcher and resume at this instruction.
+		ensure_gpr_stores();
+		if (m_wasm_aot && op.ra == MFC_RdTagStat)
+		{
+			// Match get_ch_value: service pending DMA before consuming a ready tag status.
+			const auto ready = llvm::BasicBlock::Create(m_context, "", m_function);
+			const auto state = m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::state));
+			state->setAtomic(llvm::AtomicOrdering::Acquire);
+			const auto pending = m_ir->CreateAnd(state, m_ir->getInt32(bs_t<cpu_flag>::shift(cpu_flag::pending)));
+			m_ir->CreateCondBr(m_ir->CreateIsNull(pending), ready, wait, m_md_likely);
+			m_ir->SetInsertPoint(ready);
+		}
+
 		const auto ptr = _ptr(m_thread, off);
 		llvm::Value* val0;
 
@@ -4757,8 +4844,6 @@ public:
 		}
 
 		const auto _cur = m_ir->GetInsertBlock();
-		const auto done = llvm::BasicBlock::Create(m_context, "", m_function);
-		const auto wait = llvm::BasicBlock::Create(m_context, "", m_function);
 		const auto cond = m_ir->CreateICmpSLT(val0, m_ir->getInt64(0));
 		val0 = m_ir->CreateTrunc(val0, get_type<u32>());
 		m_ir->CreateCondBr(cond, done, wait);
@@ -4811,14 +4896,12 @@ public:
 		case SPU_RdSigNotify1:
 		{
 			update_pc();
-			ensure_gpr_stores();
 			res.value = get_rdch(op, spu_offset(&spu_thread::ch_snr1), true);
 			break;
 		}
 		case SPU_RdSigNotify2:
 		{
 			update_pc();
-			ensure_gpr_stores();
 			res.value = get_rdch(op, spu_offset(&spu_thread::ch_snr2), true);
 			break;
 		}
@@ -4868,7 +4951,9 @@ public:
 		{
 			update_pc();
 
-			if (g_cfg.savestate.compatible_mode)
+			// The Wasm host helper can suspend or escape this block while waiting.
+			const bool commit_registers = m_wasm_aot || g_cfg.savestate.compatible_mode;
+			if (commit_registers)
 			{
 				ensure_gpr_stores();
 			}
@@ -4877,9 +4962,9 @@ public:
 				m_ir->CreateStore(m_ir->getInt8(1), spu_ptr(&spu_thread::unsavable));
 			}
 
-			res.value = call("spu_read_events", &exec_read_events, m_thread);
+			res.value = call(m_wasm_aot ? "spu_read_events_committed" : "spu_read_events", &exec_read_events, m_thread);
 
-			if (!g_cfg.savestate.compatible_mode)
+			if (!commit_registers)
 			{
 				m_ir->CreateStore(m_ir->getInt8(0), spu_ptr(&spu_thread::unsavable));
 			}
@@ -4973,7 +5058,7 @@ public:
 				}
 			}
 
-			if (loop_is_likely || g_cfg.savestate.compatible_mode)
+			if (loop_is_likely || (m_wasm_aot && op.ra == SPU_RdEventStat) || g_cfg.savestate.compatible_mode)
 			{
 				ensure_gpr_stores();
 				check_state(m_pos, false);
@@ -5274,6 +5359,12 @@ public:
 		}
 		case MFC_EAH:
 		{
+			if (m_wasm_aot)
+			{
+				m_ir->CreateStore(val.value, spu_ptr(&spu_thread::ch_mfc_cmd, &spu_mfc_cmd::eah));
+				return;
+			}
+
 			if (auto ci = llvm::dyn_cast<llvm::ConstantInt>(val.value))
 			{
 				if (ci->getZExtValue() == 0)
@@ -5293,7 +5384,9 @@ public:
 		}
 		case MFC_Size:
 		{
-			set_reg_fixed(s_reg_mfc_size, trunc<u16>(val).eval(m_ir));
+			const auto limit = m_ir->getInt32(0xffff);
+			const auto size = m_ir->CreateSelect(m_ir->CreateICmpUGT(val.value, limit), limit, val.value);
+			set_reg_fixed(s_reg_mfc_size, m_ir->CreateTrunc(size, get_type<u16>()));
 			return;
 		}
 		case MFC_TagID:
@@ -5316,7 +5409,15 @@ public:
 					break;
 				}
 
-				bool must_use_cpp_functions = !!g_cfg.core.spu_accurate_dma || m_wasm_aot;
+				const u64 command = ci->getZExtValue();
+				// Let the Wasm DMA device handle waits and restartable commands.
+				// Barrier commands keep their inline fence and queue fast paths.
+				if (m_wasm_aot && command != MFC_BARRIER_CMD && command != MFC_EIEIO_CMD && command != MFC_SYNC_CMD)
+				{
+					break;
+				}
+
+				bool must_use_cpp_functions = !!g_cfg.core.spu_accurate_dma;
 
 				if (u64 cmdh = ci->getZExtValue() & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK | MFC_RESULT_MASK); g_cfg.core.rsx_fifo_accuracy || g_cfg.video.strict_rendering_mode || /*!g_use_rtm*/ true)
 				{
@@ -5574,8 +5675,10 @@ public:
 					const auto slot_bad = llvm::BasicBlock::Create(m_context, "", m_function);
 					m_ir->CreateCondBr(m_ir->CreateICmpULT(slot, m_ir->getInt32(16)), slot_ok, slot_bad, m_md_likely);
 					m_ir->SetInsertPoint(slot_bad);
-					call("spu_web_fatal", &exec_web_fatal, m_thread, m_ir->getInt32("MFCQ"_u32));
-					m_ir->CreateUnreachable();
+					update_pc();
+					ensure_gpr_stores();
+					call("spu_write_channel", &exec_wrch, m_thread, m_ir->getInt32(op.ra), val.value);
+					m_ir->CreateBr(next);
 					m_ir->SetInsertPoint(slot_ok);
 				}
 				else
@@ -5636,6 +5739,7 @@ public:
 				case MFC_EIEIO_CMD:
 				case MFC_SYNC_CMD:
 				{
+					m_ir->CreateStore(tag.value, _ptr(pmfc, &spu_mfc_cmd::tag));
 					m_ir->CreateStore(m_ir->getInt32(-1), pb);
 					m_ir->CreateStore(m_ir->CreateOr(m_ir->CreateLoad(get_type<u32>(), pf), mask), pf);
 					break;
@@ -7554,6 +7658,48 @@ public:
 		}
 
 		const auto c = get_vr<u8[16]>(op.rc);
+
+		if (const auto literal = m_wasm_lqr_literals.find(peek_through_bitcasts(c.value)); literal != m_wasm_lqr_literals.end()
+			&& !(literal->second._u64[0] & 0x8080808080808080) && !(literal->second._u64[1] & 0x8080808080808080))
+		{
+			// The literal is a candidate for the value already loaded by LQR.
+			// A code match alone says nothing about mutable local-store data.
+			const auto a = get_vr<u8[16]>(op.ra);
+			const auto b = get_vr<u8[16]>(op.rb);
+			const auto type = get_type<u8[16]>();
+			const auto expected = make_const_vector(literal->second, type);
+			const auto any_true = llvm::Intrinsic::getOrInsertDeclaration(m_module, llvm::Intrinsic::wasm_anytrue, {type});
+			const auto different = m_ir->CreateIsNotNull(m_ir->CreateCall(any_true, {m_ir->CreateXor(c.value, expected)}));
+			const auto constant = llvm::BasicBlock::Create(m_context, "", m_function);
+			const auto dynamic = llvm::BasicBlock::Create(m_context, "", m_function);
+			const auto merge = llvm::BasicBlock::Create(m_context, "", m_function);
+			m_ir->CreateCondBr(different, dynamic, constant, m_md_unlikely);
+
+			m_ir->SetInsertPoint(constant);
+			std::array<int, 16> lanes{};
+			for (u32 lane = 0; lane < lanes.size(); ++lane)
+				lanes[lane] = 31 - (literal->second._u8[lane] & 31);
+			const auto fixed = m_ir->CreateShuffleVector(b.value, a.value, lanes);
+			m_ir->CreateBr(merge);
+
+			m_ir->SetInsertPoint(dynamic);
+			const auto swizzle = get_intrinsic(llvm::Intrinsic::wasm_swizzle);
+			const auto index = eval((c ^ 15) & 0x9f);
+			const auto first = m_ir->CreateCall(swizzle, {a.value, index.value});
+			const auto second = m_ir->CreateCall(swizzle, {b.value, eval(index - 16).value});
+			const auto constants = eval(build<u8[16]>(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0x80, 0x80));
+			const auto special = m_ir->CreateCall(swizzle, {constants.value, eval(c >> 4).value});
+			const auto generic = m_ir->CreateOr(m_ir->CreateOr(first, second), special);
+			m_ir->CreateBr(merge);
+
+			m_ir->SetInsertPoint(merge);
+			const auto result = m_ir->CreatePHI(type, 2);
+			result->addIncoming(fixed, constant);
+			result->addIncoming(generic, dynamic);
+			set_reg_fixed(op.rt4, result);
+			++s_wasm_guarded_shuffles;
+			return;
+		}
 
 		if (auto [ok, mask] = get_const_vector(c.value, m_pos); ok)
 		{
@@ -9577,7 +9723,19 @@ public:
 		value_t<u64> addr;
 		addr.value = m_interp_magn ? m_ir->CreateZExt(m_interp_pc, get_type<u64>()) : get_pc_as_u64(m_pos);
 		addr = eval(((get_imm<u64>(op.i16, false) << 2) + addr) & (m_interp_magn ? 0x3fff0 : ~0xf));
-		set_vr(op.rt, make_load_ls(addr));
+		const auto data = make_load_ls(addr);
+		if (!m_wasm_aot || !s_wasm_literal_image)
+		{
+			set_vr(op.rt, data);
+			return;
+		}
+
+		const auto loaded = eval(data);
+		const u32 offset = (m_pos + op.i16 * 4) & 0x3fff0;
+		v128 literal;
+		std::reverse_copy(s_wasm_literal_image + offset, s_wasm_literal_image + offset + 16, literal._bytes);
+		m_wasm_lqr_literals.emplace(peek_through_bitcasts(loaded.value), literal);
+		set_vr(op.rt, loaded);
 	}
 
 	void STQD(spu_opcode_t op)

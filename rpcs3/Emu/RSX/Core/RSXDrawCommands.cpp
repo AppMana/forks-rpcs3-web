@@ -207,8 +207,33 @@ namespace rsx
 		const u32 first = draw_indexed_clause.min_index();
 		const u32 count = draw_indexed_clause.get_elements_count();
 
+#ifdef RPCS3_WEB
+		if (!count) return {};
+
+		const u64 begin = u64{address} + u64{first} * type_size;
+		const u64 length = u64{count} * type_size;
+		if (begin + length > (u64{1} << 32) || length > u32{umax}) [[unlikely]]
+		{
+			fmt::throw_exception("RSX index stream exceeds guest address space (address=0x%x, first=%u, count=%u)", address, first, count);
+		}
+		const u32 src = static_cast<u32>(begin);
+		const u32 bytes = static_cast<u32>(length);
+		if (vm::web_is_contiguous(src, bytes))
+		{
+			return { vm::_ptr<const std::byte>(src), bytes };
+		}
+
+		// The index decoder consumes the returned span synchronously.
+		m_index_staging.resize(bytes);
+		if (!vm::web_copy_range(src, m_index_staging.data(), bytes, false)) [[unlikely]]
+		{
+			fmt::throw_exception("RSX index stream reads unmapped guest memory (address=0x%x, length=0x%x)", src, bytes);
+		}
+		return { m_index_staging.data(), bytes };
+#else
 		const auto ptr = vm::_ptr<const std::byte>(address);
 		return { ptr + first * type_size, count * type_size };
+#endif
 	}
 
 	std::variant<draw_array_command, draw_indexed_array_command, draw_inlined_array>
@@ -554,7 +579,11 @@ namespace rsx
 				const u32 data_size = range.second * block->attribute_stride;
 				const u32 vertex_base = range.first * block->attribute_stride;
 
+#ifdef RPCS3_WEB
+				g_fxo->get<rsx::dma_manager>().copy_from_guest(persistent, block->real_offset_address + vertex_base, data_size);
+#else
 				g_fxo->get<rsx::dma_manager>().copy(persistent, vm::_ptr<char>(block->real_offset_address) + vertex_base, data_size);
+#endif
 				persistent += data_size;
 			}
 		}

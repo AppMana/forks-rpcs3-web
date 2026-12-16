@@ -20,9 +20,11 @@ test("applies RPCS3's resolved RSX scissor to WebGPU draws", async ({ page }, te
     }).__rpcs3Runtime;
     if (!runtime) return { ok: false, detail: "runtime acceptance API is unavailable" };
     const full = await runtime.run("fixtures/gs_gcm_basic_triangle.elf", {
+      coreUrl: "./core/jspi/rpcs3-web.mjs", suspending: true,
       render: true, width: 320, height: 180, compareVertexBackends: true,
     });
     const clipped = await runtime.run("fixtures/gs_gcm_basic_triangle.elf", {
+      coreUrl: "./core/jspi/rpcs3-web.mjs", suspending: true,
       render: true,
       width: 320,
       height: 180,

@@ -6,6 +6,10 @@
 #include "PPUModule.h"
 #include "PPUInterpreter.h"
 
+#include <array>
+#include <atomic>
+#include <cstdio>
+
 // Get function name by FNID
 extern std::string ppu_get_function_name(const std::string& _module, u32 fnid)
 {
@@ -1970,6 +1974,30 @@ std::vector<ppu_intrp_func_t>& ppu_function_manager::access(bool ghc)
 		[](ppu_thread& ppu, ppu_opcode_t, be_t<u32>* this_op, ppu_intrp_func*)
 		{
 			ppu.cia = vm::get_addr(this_op);
+#ifdef RPCS3_WEB
+			extern std::atomic<u64> g_ppu_web_unregistered_hle_calls;
+			g_ppu_web_unregistered_hle_calls.fetch_add(1, std::memory_order_relaxed);
+			// Report a bounded set of call sites so the title's unresolved
+			// runtime bindings can be associated with the offline import audit.
+			static std::array<std::atomic<u64>, 64> sites{};
+			const u32 lr = static_cast<u32>(ppu.lr);
+			const u64 key = (u64{ppu.cia} << 32) | lr;
+			if (key)
+			{
+				u32 slot = ((ppu.cia >> 2) ^ (lr >> 2)) % sites.size();
+				for (u32 probe = 0; probe < sites.size(); ++probe)
+				{
+					u64 previous = 0;
+					if (sites[slot].compare_exchange_strong(previous, key, std::memory_order_relaxed))
+					{
+						std::fprintf(stderr, "RPCS3 Web unregistered PPU HLE: pc=0x%08x lr=0x%08x\n", ppu.cia, lr);
+						break;
+					}
+					if (previous == key) break;
+					slot = (slot + 1) % sites.size();
+				}
+			}
+#endif
 			ppu_log.error("Unregistered function called (LR=0x%x)", ppu.lr);
 			ppu.gpr[3] = 0;
 			ppu.cia = static_cast<u32>(ppu.lr) & ~3;

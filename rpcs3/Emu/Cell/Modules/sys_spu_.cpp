@@ -490,8 +490,8 @@ void sysPrxForUser_sys_spu_init()
 {
 	REG_FUNC(sysPrxForUser, sys_spu_elf_get_information);
 	REG_FUNC(sysPrxForUser, sys_spu_elf_get_segments);
-	REG_FUNC(sysPrxForUser, sys_spu_image_import);
-	REG_FUNC(sysPrxForUser, sys_spu_image_close);
+	REG_FUNC(sysPrxForUser, sys_spu_image_import).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(sysPrxForUser, sys_spu_image_close).flag(MFF_WEB_AOT_HLE);
 
 	REG_FUNC(sysPrxForUser, sys_raw_spu_load);
 	REG_FUNC(sysPrxForUser, sys_raw_spu_image_load);

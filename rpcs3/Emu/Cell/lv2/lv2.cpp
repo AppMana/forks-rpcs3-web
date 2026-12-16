@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include <shared_mutex>
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/Memory/vm_ptr.h"
@@ -1799,7 +1800,12 @@ bool lv2_obj::awake_unlocked(cpu_thread* cpu, s32 prio)
 			g_pending++;
 			ensure(!target->state.test_and_set(cpu_flag::suspend));
 
-			if (is_paused(target->state - cpu_flag::suspend))
+			const auto state = target->state.load();
+			if (is_paused(state - cpu_flag::suspend)
+#ifdef RPCS3_WEB
+				|| (state & cpu_flag::wait)
+#endif
+			)
 			{
 				target->state.notify_one();
 			}
@@ -1811,7 +1817,7 @@ bool lv2_obj::awake_unlocked(cpu_thread* cpu, s32 prio)
 	// Remove pending if necessary
 	if (current_ppu)
 	{
-		if (std::exchange(current_ppu->ack_suspend, false))
+		if (current_ppu->ack_suspend.exchange(false))
 		{
 			ensure(g_pending)--;
 		}
@@ -2058,6 +2064,49 @@ bool lv2_obj::is_scheduler_ready()
 	reader_lock lock(g_mutex);
 	return g_to_sleep.empty();
 }
+
+#ifdef RPCS3_WEB
+void lv2_obj::append_web_scheduler_snapshot(std::string& snapshot)
+{
+	const std::shared_lock lock(g_mutex, std::try_to_lock);
+	if (!lock.owns_lock())
+	{
+		snapshot += "LV2 scheduler lock held\n";
+		return;
+	}
+
+	fmt::append(snapshot, "LV2 ready=%u pending-suspend=%u timed-waits=%u",
+		static_cast<u32>(g_scheduler_ready.load()), g_pending, static_cast<u32>(g_waiting.size()));
+	if (!g_waiting.empty())
+	{
+		const auto& [deadline, waiter] = g_waiting.front();
+		const u64 now = get_guest_system_time();
+		fmt::append(snapshot, " first-timed-thread=0x%08x deadline-us=%u guest-now-us=%u", waiter->id, deadline, now);
+	}
+	snapshot += " running-queue=";
+	auto* thread = g_ppu;
+	for (u32 i = 0; thread && i < 4; ++i, thread = thread->next_ppu)
+	{
+		fmt::append(snapshot, "%s0x%08x/0x%x/ack=%u", i ? "," : "", thread->id,
+			static_cast<u32>(+thread->state), static_cast<u32>(thread->ack_suspend.load()));
+	}
+	snapshot += '\n';
+	if (g_pending)
+	{
+		snapshot += "LV2 suspend-ack owners=";
+		u32 owners = 0;
+		for (auto* pending = g_ppu; pending; pending = pending->next_ppu)
+		{
+			if (!pending->ack_suspend) continue;
+			if (owners++ < 4)
+			{
+				fmt::append(snapshot, "%s0x%08x/0x%x", owners > 1 ? "," : "", pending->id, static_cast<u32>(+pending->state));
+			}
+		}
+		fmt::append(snapshot, " queue-owners=%u\n", owners);
+	}
+}
+#endif
 
 ppu_non_sleeping_count_t lv2_obj::count_non_sleeping_threads()
 {

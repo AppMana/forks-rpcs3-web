@@ -615,7 +615,8 @@ function compileFragmentProgram(packet) {
   const bytes = packet.sections[SectionKind.fragmentProgram].bytes;
   if (bytes.byteLength < 16 || bytes.byteLength % 16 !== 0) throw new Error("invalid RSX fragment program");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const lines = ["var r16: array<vec4f, 48>;", "var r32: array<vec4f, 48>;", "var cc: array<vec4f, 2>;", "var rsxDiscard = false;"];
+  // Fragment source and destination temporary register indices are six bits.
+  const lines = ["var r16: array<vec4f, 64>;", "var r32: array<vec4f, 64>;", "var cc: array<vec4f, 2>;", "var rsxDiscard = false;"];
   const opcodes = [];
   const textureSlots = new Set();
   const textureDimensions = new Map();

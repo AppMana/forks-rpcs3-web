@@ -1,22 +1,106 @@
 // Gameplay-sequence runner: boots LBP2 via the hardware-acceptance lane, replays a
-// deterministic intro-skip trace, and reports the steady-state heavy-draw gameplay fps.
+// deterministic intro-skip trace, and reports the gameplay FPS from the first heavy draw interval.
+// Capture with RPCS3_SAVE_STATE=1, then run with --resume <gameplay-summary.json>.
+// Resume uses 50 warmup flips followed by 600 measured flips unless overridden.
+// --quick <gameplay-summary.json> samples 30 flips after 12 warmup flips without PNG capture.
+// The summary may come from either a new save or a previous checkpoint replay.
+// Set RPCS3_QUICK_WARMUP and RPCS3_QUICK_FLIPS to change the sample.
+// --probe <gameplay-summary.json> checks three 3D intervals after the initial
+// flip. This includes renderer startup, so it intentionally has no FPS verdict.
 import { spawn } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { percentile } from "./performance-metrics.mjs";
 import { fileURLToPath } from "node:url";
+import { replayCheckpoint } from "./replay-checkpoint.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
+const startedAt = performance.now();
 const runId = `gameplay-${new Date().toISOString().replace(/[:.]/g, "-")}`;
 const out = path.resolve(process.env.RPCS3_OUT || path.join(root, "test-results", "gameplay-sequence", runId));
-await mkdir(out, { recursive: true });
-
+const replayKeys = [
+  "WEB_URL", "CHROME_PROFILE", "CORE", "STRICT_AOT", "PPU_AOT_BUNDLE", "PRX_AOT_INDEX",
+  "PPU_RETURN_DISPATCH", "PPU_INLINE_WRITES",
+  "SPU_AOT_BUNDLE", "SPU_AOT_REGIONS", "SPU_DISPATCH_CACHE", "SPU_EXECUTION_SLICES", "SPU_WGSL", "SPU_WGSL_MIN_PREFIX",
+  "ACCURATE_SPU_DMA", "SPU_MLAA_MODE", "DIRECT_RENDERER",
+  "DIRECT_BIND_CACHE", "DIRECT_SUBMIT_DRAWS", "PRESENTATION_YIELD", "CLOCK_SCALE", "RESOLUTION_SCALE",
+].map((key) => `RPCS3_${key}`);
+const probe = process.argv.includes("--probe");
+const quick = process.argv.includes("--quick");
+const resumeIndex = process.argv.indexOf(probe ? "--probe" : quick ? "--quick" : "--resume");
+let checkpointFlip;
+let checkpointInput;
+if (resumeIndex >= 0) {
+  const filename = process.argv[resumeIndex + 1];
+  if (!filename) throw new Error("Expected a gameplay-summary.json after --resume, --quick or --probe");
+  const saved = JSON.parse(await readFile(filename, "utf8"));
+  const checkpoint = await replayCheckpoint(saved, process.env.RPCS3_INPUT_TRACE);
+  for (const key of replayKeys) {
+    if (typeof saved.replayOptions?.[key] === "string") process.env[key] ??= saved.replayOptions[key];
+  }
+  process.env.RPCS3_GAME = checkpoint.game;
+  checkpointFlip = checkpoint.flip;
+  checkpointInput = checkpoint.entries;
+  if (probe) {
+    if (Number(process.env.RPCS3_GAMEPLAY_MIN_FPS) > 0) {
+      throw new Error("Use --quick or --resume to measure an FPS target");
+    }
+    Object.assign(process.env, {
+      RPCS3_FRAMES: "4", RPCS3_GAMEPLAY_START_FLIP: "2", RPCS3_GAMEPLAY_END_FLIP: "4",
+      RPCS3_GAMEPLAY_MIN_FLIPS: "3", RPCS3_STRICT_AOT: "1",
+    });
+    process.env.RPCS3_CAPTURE_RGBA ??= "0";
+  } else if (quick) {
+    const warmup = Number(process.env.RPCS3_QUICK_WARMUP ?? 12);
+    const sample = Number(process.env.RPCS3_QUICK_FLIPS ?? 30);
+    if (!Number.isSafeInteger(warmup) || warmup < 1 || !Number.isSafeInteger(sample) || sample < 1) {
+      throw new Error("Quick replay needs positive warmup and sample flip counts");
+    }
+    process.env.RPCS3_GAMEPLAY_START_FLIP ??= String(warmup + 1);
+    const start = Number(process.env.RPCS3_GAMEPLAY_START_FLIP);
+    process.env.RPCS3_FRAMES ??= process.env.RPCS3_GAMEPLAY_END_FLIP ?? String(start + sample - 1);
+    const end = Number(process.env.RPCS3_GAMEPLAY_END_FLIP ?? process.env.RPCS3_FRAMES);
+    if (start < 2 || end < start || !Number.isSafeInteger(end) || end > 20_000) {
+      throw new Error("Quick replay needs a warmup flip and a nonempty window within the 20,000 flip capture limit");
+    }
+    process.env.RPCS3_GAMEPLAY_MIN_FLIPS ??= String(end - start + 1);
+    process.env.RPCS3_CAPTURE_RGBA ??= "0";
+    process.env.RPCS3_STRICT_AOT ??= "1";
+  } else if (process.env.RPCS3_FRAMES === undefined && process.env.RPCS3_GAMEPLAY_START_FLIP === undefined &&
+      process.env.RPCS3_GAMEPLAY_END_FLIP === undefined) {
+    process.env.RPCS3_GAMEPLAY_START_FLIP ??= "51";
+    process.env.RPCS3_GAMEPLAY_END_FLIP ??= "650";
+    process.env.RPCS3_GAMEPLAY_MIN_FLIPS ??= "600";
+  }
+}
 const game = process.env.RPCS3_GAME
   || "/opfs/games/LittleBigPlanet 2 - Special Edition (USA) (En,Fr,Es,Pt).iso";
-const frames = Number(process.env.RPCS3_FRAMES || 5300);
+const restoring = /\.SAVESTAT(?:\.zst)?$/i.test(game);
+const frames = Number(process.env.RPCS3_FRAMES || (restoring ? 650 : 5300));
 const anchorDpf = Number(process.env.RPCS3_GAMEPLAY_ANCHOR_DPF); // defaults below
-const captureEvery = Number(process.env.RPCS3_CAPTURE_EVERY || 60);
+const gameplayStartFlip = Number(process.env.RPCS3_GAMEPLAY_START_FLIP ?? 0);
+const gameplayEndFlip = process.env.RPCS3_GAMEPLAY_END_FLIP === undefined ? Infinity : Number(process.env.RPCS3_GAMEPLAY_END_FLIP);
+const menuRetryUntil = Number(process.env.RPCS3_GAMEPLAY_MENU_RETRY_UNTIL ?? 3340);
+const minimumFps = Number(process.env.RPCS3_GAMEPLAY_MIN_FPS ?? 0);
+const minimumGameplayFlips = Number(process.env.RPCS3_GAMEPLAY_MIN_FLIPS ?? 1);
+if (!Number.isSafeInteger(gameplayStartFlip) || gameplayStartFlip < 0) {
+  throw new Error("Expected a nonnegative gameplay start flip");
+}
+if (gameplayEndFlip !== Infinity && (!Number.isSafeInteger(gameplayEndFlip) || gameplayEndFlip <= gameplayStartFlip || gameplayEndFlip > frames)) {
+  throw new Error("Expected the gameplay end flip to follow the start flip and fit in the replay");
+}
+if (!Number.isSafeInteger(menuRetryUntil) || menuRetryUntil < 3340 || menuRetryUntil > Math.max(frames, 3340)) {
+  throw new Error("Expected menu retries to end between flip 3340 and the end of the replay");
+}
+if (!Number.isFinite(minimumFps) || minimumFps < 0 ||
+    !Number.isSafeInteger(minimumGameplayFlips) || minimumGameplayFlips < 1) {
+  throw new Error("Expected a nonnegative minimum FPS and a positive integer minimum gameplay flip count");
+}
+// GPU readback and PNG capture perturb the frame time measured by the FPS gate.
+const captureRgba = process.env.RPCS3_CAPTURE_RGBA ?? (minimumFps > 0 ? "0" : "1");
+const captureEvery = Number(process.env.RPCS3_CAPTURE_EVERY ?? (captureRgba === "1" ? 60 : 0));
 const url = process.env.RPCS3_WEB_URL || "https://rpcs3.appmana.com";
 const profile = process.env.RPCS3_CHROME_PROFILE || path.join(homedir(), ".cache", "rpcs3-web-chrome-profile");
 
@@ -27,85 +111,199 @@ const entries = [];
 const cross = 0x40;
 const start = 0x08;
 const neutral = 128;
+const padAt = (frame, digital1 = 0, digital2 = 0) =>
+  ({ frame, digital1, digital2, leftX: neutral, leftY: neutral, rightX: neutral, rightY: neutral });
 for (let frame = 20; frame < 3000; frame += 90) {
-  entries.push({ frame, digital1: 0, digital2: cross, leftX: neutral, leftY: neutral, rightX: neutral, rightY: neutral });
-  entries.push({ frame: frame + 8, digital1: 0, digital2: 0, leftX: neutral, leftY: neutral, rightX: neutral, rightY: neutral });
+  entries.push(padAt(frame, 0, cross), padAt(frame + 8));
 }
-entries.push({ frame: 3300, digital1: start, digital2: 0, leftX: neutral, leftY: neutral, rightX: neutral, rightY: neutral });
-entries.push({ frame: 3340, digital1: 0, digital2: 0, leftX: neutral, leftY: neutral, rightX: neutral, rightY: neutral });
+entries.push(padAt(3300, start), padAt(3340));
+for (let frame = 3380; frame + 48 <= menuRetryUntil; frame += 90) {
+  entries.push(padAt(frame, start), padAt(frame + 8), padAt(frame + 40, 0, cross), padAt(frame + 48));
+}
 
 const tracePath = path.join(out, "trace.json");
-await writeFile(tracePath, JSON.stringify({ schema: 1, target: "LittleBigPlanet 2 - Special Edition", entries }) + "\n");
+const explicitTrace = process.env.RPCS3_INPUT_TRACE;
+const replayInputs = explicitTrace ? JSON.parse(await readFile(explicitTrace, "utf8")).entries
+  : restoring ? (checkpointInput ?? []) : entries;
+await mkdir(out, { recursive: true });
+await writeFile(tracePath, JSON.stringify({ schema: 1, target: "LittleBigPlanet 2 - Special Edition", entries: replayInputs }) + "\n");
 
 const env = {
   ...process.env,
+  RPCS3_REPLAY_MODE: probe ? "probe" : quick ? "quick" : restoring ? "restore" : "full",
   RPCS3_WEB_URL: url,
   RPCS3_CHROME_PROFILE: profile,
   RPCS3_FRAMES: String(frames),
-  RPCS3_CAPTURE_RGBA: "1",
+  RPCS3_CAPTURE_RGBA: captureRgba,
   RPCS3_CAPTURE_EVERY: String(captureEvery),
   RPCS3_CORE: process.env.RPCS3_CORE || "jspi",
+  RPCS3_SPU_EXECUTION_SLICES: process.env.RPCS3_SPU_EXECUTION_SLICES ?? "1",
   RPCS3_CLOCK_SCALE: process.env.RPCS3_CLOCK_SCALE || "100",
   RPCS3_READBACK: process.env.RPCS3_READBACK || "0",
   RPCS3_INPUT_TRACE: tracePath,
   ...(process.env.RPCS3_CPU_PROFILE ? { RPCS3_CPU_PROFILE: process.env.RPCS3_CPU_PROFILE } : {}),
   RPCS3_TIMEOUT_MS: String(process.env.RPCS3_TIMEOUT_MS || 1_500_000),
+  RPCS3_PACKET_TIMEOUT_MS: String(process.env.RPCS3_PACKET_TIMEOUT_MS || (restoring ? 10_000 : 25_000)),
+  RPCS3_STALL_TIMEOUT_MS: process.env.RPCS3_STALL_TIMEOUT_MS ?? "40000",
+  RPCS3_PROGRESS_EVERY: process.env.RPCS3_PROGRESS_EVERY || (probe || quick ? "2" : "30"),
 };
 
 const reportPath = path.join(out, "report.json");
 const runner = path.join(here, "run-hardware-acceptance.mjs");
-console.log(`booting ${game} (${frames} frames, trace ${entries.length} entries) -> ${reportPath}`);
+console.log(`booting ${game} (${frames} frames, trace ${env.RPCS3_INPUT_TRACE}) -> ${reportPath}`);
 const child = spawn(process.execPath, [runner, game, reportPath], { env, stdio: "inherit" });
-const code = await new Promise((resolve) => child.on("exit", resolve));
+const { code, signal } = await new Promise((resolve, reject) => {
+  child.once("exit", (code, signal) => resolve({ code, signal }));
+  child.once("error", reject);
+});
 
-// Analyse heavy-draw (>= gameplay) frames. Movie/menu is ~573 dpf; 3D gameplay is >= ~700 dpf.
+// Use draw density to locate gameplay, then count every elapsed interval through the end.
 const gameplayAnchor = Number.isFinite(anchorDpf) && anchorDpf > 0 ? anchorDpf : 300;
-const report = JSON.parse(await readFile(reportPath, "utf8"));
-const list = [...(report?.frames ?? []), ...(report?.result?.frames ?? [])]
+const report = await readFile(reportPath, "utf8").then(JSON.parse, (error) => {
+  if (error.code !== "ENOENT" || code === 0) throw error;
+  return { result: { detail: `Hardware runner ${signal ? `stopped by ${signal}` : `exited with code ${code}`} before writing a report` } };
+});
+const list = [...(report?.result?.frames ?? report?.frames ?? [])]
   .filter((f) => Number.isFinite(f?.emuFlipId) && Number.isFinite(f?.hostTimeMs))
   .sort((a, b) => a.emuFlipId - b.emuFlipId);
 
 const gameplay = [];
+let gameplayDraws = 0;
 const intervals = [];
+let beforeGameplay;
+let firstDraw;
 let maxDpf = 0;
 for (let i = 1; i < list.length; i++) {
   const a = list[i - 1];
   const b = list[i];
+  if (b.emuFlipId > gameplayEndFlip) break;
   const de = b.emuFlipId - a.emuFlipId;
   const dt = b.hostTimeMs - a.hostTimeMs;
   if (de <= 0 || dt <= 0) continue;
   const dpf = ((b.directStats?.draws ?? 0) - (a.directStats?.draws ?? 0)) / de;
+  if (dpf >= gameplayAnchor) firstDraw ??= b;
   if (dpf > maxDpf) maxDpf = dpf;
-  if (dpf >= gameplayAnchor) {
+  if (gameplay.length || (b.emuFlipId >= gameplayStartFlip && dpf >= gameplayAnchor)) {
+    beforeGameplay ??= a;
+    gameplayDraws += dpf * de;
     gameplay.push({ emuFlipId: b.emuFlipId, hostTimeMs: b.hostTimeMs, dpf });
-    intervals.push(dt / de);
+    if (de === 1) intervals.push(dt);
   }
 }
 
-const sorted = intervals.slice().sort((x, y) => x - y);
-const pct = (q) => sorted.length ? sorted[Math.floor(q * sorted.length)] : null;
-const mean = intervals.length ? intervals.reduce((a, b) => a + b, 0) / intervals.length : null;
+const lastGameplay = gameplay.at(-1);
+const gameplayFlips = lastGameplay ? lastGameplay.emuFlipId - beforeGameplay.emuFlipId : 0;
+const gameplayElapsedMs = lastGameplay ? lastGameplay.hostTimeMs - beforeGameplay.hostTimeMs : 0;
+const pct = q => percentile(intervals, q);
+const mean = gameplayFlips ? gameplayElapsedMs / gameplayFlips : null;
+const fps = probe || mean === null ? null : 1000 / mean;
+const meetsGameplayTarget = gameplayFlips >= minimumGameplayFlips && (probe
+  ? beforeGameplay?.emuFlipId === 1 && gameplay.length === 3 &&
+    gameplay.every(({ emuFlipId, dpf }, index) => emuFlipId === index + 2 && dpf >= gameplayAnchor)
+  : fps !== null && fps >= minimumFps);
+const ppuInstructions = report.summary?.lastPpuInstructions ?? null;
+const ppuUnregisteredHleCalls = report.summary?.ppuUnregisteredHleCalls ?? null;
+const spuInstructions = report.summary?.lastSpuInstructions ?? null;
+const droppedPackets = report.summary?.droppedPackets ?? null;
+const stoppedCleanly = report.summary?.shutdown?.stoppedCleanly === true;
+const strictAotVerified = ppuInstructions === 0 && spuInstructions === 0 && ppuUnregisteredHleCalls === 0 &&
+  droppedPackets === 0 && stoppedCleanly;
+const saved = typeof report.result?.shutdown?.savestatePath === "string" &&
+  report.result.shutdown.savestatePath.length > 0 && report.result.shutdown.savestateBytes > 0;
+const lastProgress = report.result?.events?.findLast((event) => event.type === "runtime-progress");
+const runtimeOk = code === 0 && (env.RPCS3_STRICT_AOT !== "1" || strictAotVerified) && (env.RPCS3_SAVE_STATE !== "1" || saved);
+const wallMs = Math.round(performance.now() - startedAt);
+const sampleReadyMs = lastGameplay ? Math.round(lastGameplay.hostTimeMs - performance.timeOrigin - startedAt) : undefined;
 const summary = {
-  ok: code === 0,
+  ok: runtimeOk && meetsGameplayTarget,
+  runtimeOk,
   runId,
   out,
   report: reportPath,
-  traceEntries: entries.length,
+  wallMs,
+  mode: env.RPCS3_REPLAY_MODE,
+  checkpointDiagnostic: restoring,
+  checkpointPath: restoring ? game : undefined,
+  checkpointFlip,
+  startup: report.acceptance?.startup,
+  firstFlipMs: list.length ? Math.round(list[0].hostTimeMs - performance.timeOrigin - startedAt) : undefined,
+  firstHeavyDrawMs: firstDraw ? Math.round(firstDraw.hostTimeMs - performance.timeOrigin - startedAt) : undefined,
+  firstHeavyDrawFlip: firstDraw?.emuFlipId,
+  firstEstimateMs: report.acceptance?.firstEstimateTimeMs === undefined ? undefined
+    : Math.round(report.acceptance.firstEstimateTimeMs - performance.timeOrigin - startedAt),
+  warmupMs: beforeGameplay ? Math.round(beforeGameplay.hostTimeMs - list[0].hostTimeMs) : undefined,
+  sampleReadyMs,
+  afterSampleMs: sampleReadyMs === undefined ? undefined : wallMs - sampleReadyMs,
+  finalFlip: list.at(-1)?.emuFlipId,
+  elapsedMs: report.acceptance?.elapsedMs,
+  stopMs: report.summary?.shutdown?.stopMs,
+  detail: report.result?.detail?.split("; events=", 1)[0].slice(0, 320),
+  stall: report.result?.stall,
+  lastProgress: code !== 0 && lastProgress ? {
+    flip: lastProgress.workingSet?.flipCounter,
+    ppuAot: lastProgress.ppuAotDispatches,
+    threads: lastProgress.threads?.split("\n").filter((line) => /^(RSX |PPU .*name=main_thread )/.test(line))
+      .map((line) => line.slice(0, 190)),
+  } : undefined,
+  traceEntries: replayInputs?.length,
+  inputTrace: tracePath,
   gameplayFrames: gameplay.length,
+  gameplayFlips,
+  gameplayDraws: Math.round(gameplayDraws),
+  captureErrors: report.summary?.captureErrors,
+  mlaaVerification: report.summary?.mlaaVerification,
+  presentationHash: report.summary?.presentationHash,
+  probeFrames: probe ? gameplay.map(({ emuFlipId, dpf }) => ({ emuFlipId, drawsPerFlip: dpf })) : undefined,
+  drawsPerFlip: gameplayFlips ? gameplayDraws / gameplayFlips : null,
+  gameplayElapsedMs,
+  hostCpuPressure: report.acceptance?.hostCpuPressure,
+  hostCpuAffinity: report.acceptance?.hostCpuAffinity,
   stretchFrames: intervals.length,
   anchorFlip: gameplay[0]?.emuFlipId ?? null,
+  lastGameplayFlip: lastGameplay?.emuFlipId ?? null,
   dpfMax: Math.round(maxDpf * 10) / 10,
   drawsTotal: list.at(-1)?.directStats?.draws ?? report.summary?.lastGpu?.draws ?? 0,
-  ppuInstructions: report.summary?.lastPpuInstructions ?? null,
-  spuInstructions: report.summary?.lastSpuInstructions ?? null,
+  ppuInstructions,
+  ppuUnregisteredHleCalls,
+  spuInstructions,
+  strictAotVerified,
+  droppedPackets,
+  stoppedCleanly,
+  spuDispatchProfile: report.result?.spuDispatchProfile ?? null,
+  descriptorTimeline: report.result?.shutdown?.descriptorTimeline,
+  accurateSpuDma: env.RPCS3_ACCURATE_SPU_DMA === undefined ? null : env.RPCS3_ACCURATE_SPU_DMA === "1",
+  spuAotRegions: env.RPCS3_SPU_AOT_REGIONS !== "0",
+  requestedResolutionScale: env.RPCS3_RESOLUTION_SCALE ? Number(env.RPCS3_RESOLUTION_SCALE) : null,
   recomp: report.result?.spuLlvm?.recomp ?? null,
   spuWgsl: report.result?.spuLlvm?.spuWgsl ?? null,
+  spuWgslDispatches: list.at(-1)?.spuAotTable?.wgslDispatches ?? null,
+  spuMlaaMode: list.at(-1)?.spuAotTable?.mlaaMode ?? null,
+  spuMlaaVerified: list.at(-1)?.spuAotTable?.mlaaVerified ?? null,
+  spuMlaaMismatches: list.at(-1)?.spuAotTable?.mlaaMismatches ?? null,
+  spuMlaaDispatches: list.at(-1)?.spuAotTable?.mlaaDispatches ?? null,
+  spuWgslRegions: list.at(-1)?.spuAotTable?.wgslRegions ?? null,
+  spuWgslInstructions: list.at(-1)?.spuAotTable?.wgslInstructions ?? null,
   lastGpu: report.summary?.lastGpu ?? null,
-  framePng: reportPath.replace(/\.json$/, "") + ".frame.png",
+  presentationYield: report.result?.directGpu?.presentationYield ?? null,
+  bindGroupCache: report.result?.directGpu?.bindGroupCache ?? null,
+  framePng: captureRgba === "1" ? reportPath.replace(/\.json$/, "") + ".frame.png" : undefined,
   workerErrors: report.workerErrors ?? [],
-  msPerFrame: { p50: pct(0.5), p95: pct(0.95), mean },
-  fps: mean ? 1000 / mean : null,
+  savestatePath: report.result?.shutdown?.savestatePath,
+  savestateBytes: report.result?.shutdown?.savestateBytes,
+  replayOptions: Object.fromEntries(replayKeys.map((key) => [key, env[key]])),
+  msPerFrame: probe ? undefined : {
+    samples: intervals.length, unobserved: gameplayFlips - intervals.length,
+    p50: pct(0.5), p95: pct(0.95), p99: pct(0.99), mean,
+  },
+  fps,
+  target: { minimumFps: probe ? undefined : minimumFps, minimumGameplayFlips,
+    minimumDrawsPerFlip: probe ? gameplayAnchor : undefined, met: meetsGameplayTarget },
 };
 await writeFile(path.join(out, "gameplay-summary.json"), JSON.stringify(summary, null, 2) + "\n");
 process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
-process.exit(summary.ok && summary.stretchFrames > 0 ? 0 : 1);
+if (quick || probe) {
+  const result = summary.ok ? "PASS" : "FAIL";
+  const rate = !probe && fps !== null ? `, ${fps.toFixed(2)} FPS` : "";
+  console.error(`[checkpoint diagnostic] ${result} ${gameplayFlips} flips, ${summary.gameplayDraws} draws${rate}, ${wallMs} ms total. ${out}/gameplay-summary.json`);
+}
+process.exit(summary.ok ? 0 : 1);

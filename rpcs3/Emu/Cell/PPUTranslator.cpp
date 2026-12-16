@@ -7,6 +7,7 @@
 #include "PPUWasmDispatch.h"
 #include "PPUThread.h"
 #include "SPUThread.h"
+#include "Utilities/PPUCodegenPolicy.h"
 
 #include "util/types.hpp"
 #include "util/endian.hpp"
@@ -342,8 +343,16 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 		// Raise wait flag as soon as possible
 		m_ir->CreateAtomicRMW(llvm::AtomicRMWInst::Or, ptr, m_ir->getInt32((+cpu_flag::wait).operator u32()), llvm::MaybeAlign{4}, llvm::AtomicOrdering::AcquireRelease);
 
-		// Create tail call to the check function
-		Call(GetType<void>(), "__check", m_thread, GetAddr())->setTailCall();
+		// The dispatcher can call this function to resume an interior block.
+		// Keep its guest CIA across the scheduler check to avoid replaying the
+		// function prologue and overwriting the caller's saved registers.
+		Value* check_addr = GetAddr();
+		if (dispatch != entry_body)
+		{
+			const auto cia_ptr = m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals));
+			check_addr = m_ir->CreateZExt(m_ir->CreateLoad(GetType<u32>(), cia_ptr), GetType<u64>());
+		}
+		Call(GetType<void>(), "__check", m_thread, check_addr)->setTailCall();
 		m_ir->CreateRetVoid();
 	}
 	else
@@ -357,8 +366,9 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 		Value* cia = m_ir->CreateLoad(GetType<u32>(), m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals)));
 		if (m_reloc)
 		{
-			const auto image_base = m_ir->CreateSub(m_seg0, m_ir->getInt64(base));
-			cia = Trunc(m_ir->CreateSub(ZExt(cia, GetType<u64>()), image_base), GetType<u32>());
+			// The block table uses offsets from segment zero. Convert the
+			// live CIA to the same offsets at the module's actual load base.
+			cia = m_ir->CreateSub(cia, Trunc(m_seg0, GetType<u32>()));
 		}
 
 		auto* sw = m_ir->CreateSwitch(cia, entry_body, ::size32(m_wasm_local_blocks) - 1);
@@ -384,7 +394,10 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 		const auto local = m_wasm_local_blocks.find(block_addr);
 		ensure(local != m_wasm_local_blocks.end());
 
-		if (!first_block)
+		// A Wasm block can be reached by a local back edge as well as by
+		// the function prologue. Reload its committed registers even at
+		// the function's first block.
+		if (m_wasm_aot || !first_block)
 		{
 			ResetLocalRegisters();
 		}
@@ -681,7 +694,7 @@ Value* PPUTranslator::RotateLeft(Value* arg, Value* n)
 	return m_ir->CreateOr(m_ir->CreateShl(arg, m_ir->CreateAnd(n, mask)), m_ir->CreateLShr(arg, m_ir->CreateAnd(m_ir->CreateNeg(n), mask)));
 }
 
-void PPUTranslator::CallFunction(u64 target, Value* indirect)
+void PPUTranslator::CallFunction(u64 target, Value* indirect, bool link)
 {
 	const auto type = m_function->getFunctionType();
 	const auto block = m_ir->GetInsertBlock();
@@ -705,6 +718,31 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect)
 		}
 		else if (_target >= caddr && _target <= cend)
 		{
+			if (const auto symbol = m_wasm_hle_exports.find(static_cast<u32>(_target)); symbol != m_wasm_hle_exports.end())
+			{
+				const auto exec_pc = Trunc(m_ir->CreateAdd(seg0, m_ir->getInt64(_target - caddr)), GetType<u32>());
+				RegStore(exec_pc, m_cia);
+				FlushRegisters();
+				ResetLocalRegisters();
+				// The bridge uses the live LR for both calls and tail branches. CIA
+				// already holds the prebuilt guest target if the hook is unavailable.
+				const auto result = Call(GetType<u32>(), "__hle_call_fnid", m_thread, exec_pc, m_ir->getInt32(symbol->second), m_ir->getInt32(0));
+				const auto continuation_pc = static_cast<u32>(m_addr + base + 4);
+				if (link && !m_wasm_hle_exports.contains(continuation_pc) &&
+					(m_wasm_local_blocks.contains(continuation_pc) || m_wasm_part_blocks.contains(continuation_pc)))
+				{
+					const auto expected = Trunc(GetAddr(4), GetType<u32>());
+					const auto resume = BasicBlock::Create(m_context, "hle_export_resume", m_function);
+					const auto unwind = BasicBlock::Create(m_context, "hle_export_unwind", m_function);
+					m_ir->CreateCondBr(m_ir->CreateICmpEQ(result, expected), resume, unwind, m_md_likely);
+					m_ir->SetInsertPoint(resume);
+					CallFunction(m_addr + 4);
+					m_ir->SetInsertPoint(unwind);
+				}
+				m_ir->CreateRetVoid();
+				return;
+			}
+
 			u32 target_last = static_cast<u32>(_target);
 			std::unordered_set<u32> passed_targets{target_last};
 
@@ -756,7 +794,23 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect)
 					// avoiding a guest-address table lookup and call boundary.
 					FlushRegisters();
 					ResetLocalRegisters();
-					m_ir->CreateBr(local->second);
+					if (target <= m_addr)
+					{
+						// A local loop can run indefinitely without entering the
+						// function prologue or returning to the dispatcher.
+						const auto state_ptr = m_ir->CreateStructGEP(m_thread_type, m_thread, 1);
+						const auto state = m_ir->CreateLoad(GetType<u32>(), state_ptr);
+						state->setAtomic(llvm::AtomicOrdering::Monotonic);
+						const auto check = BasicBlock::Create(m_context, "__loop_check", m_function);
+						m_ir->CreateCondBr(m_ir->CreateIsNull(state), local->second, check, m_md_likely);
+						m_ir->SetInsertPoint(check);
+						Call(GetType<void>(), "__check", m_thread, GetAddr(target - m_addr));
+						m_ir->CreateRetVoid();
+					}
+					else
+					{
+						m_ir->CreateBr(local->second);
+					}
 					return;
 				}
 			}
@@ -1365,39 +1419,92 @@ void PPUTranslator::WriteMemory(Value* addr, Value* value, bool is_be, u32 align
 		const auto guest_addr = Trunc(addr, GetType<u32>());
 		const auto slow_write = [&]()
 		{
+			static const bool trace_writes = std::getenv("RPCS3_PPU_WASM_TRACE_WRITE_PC") != nullptr;
 			if (size == 128)
 			{
 				const auto i128 = m_ir->getIntNTy(128);
 				const auto bits = bitcast(value, i128);
-				Call(GetType<void>(), "rpcs3_web_vm_write64_raw", guest_addr, m_ir->CreateTrunc(bits, GetType<u64>()));
-				Call(GetType<void>(), "rpcs3_web_vm_write64_raw", m_ir->CreateAdd(guest_addr, m_ir->getInt32(8)), m_ir->CreateTrunc(m_ir->CreateLShr(bits, 64), GetType<u64>()));
+				Call(GetType<void>(), "rpcs3_web_vm_write128_parts", guest_addr,
+					m_ir->CreateTrunc(bits, GetType<u64>()), m_ir->CreateTrunc(m_ir->CreateLShr(bits, 64), GetType<u64>()));
 			}
 			else
 			{
 				const auto int_type = m_ir->getIntNTy(size);
-				Call(GetType<void>(), fmt::format("rpcs3_web_vm_write%u_raw", size), guest_addr, bitcast(value, int_type));
+				if (trace_writes && size == 64)
+				{
+					Call(GetType<void>(), "rpcs3_web_vm_write64_with_pc", guest_addr, bitcast(value, int_type), Trunc(GetAddr(), GetType<u32>()));
+				}
+				else
+				{
+					Call(GetType<void>(), fmt::format("rpcs3_web_vm_write%u_raw", size), guest_addr, bitcast(value, int_type));
+				}
 			}
 		};
-		if (m_wasm_inline_writes)
+		if (m_wasm_inline_writes && size <= 64)
 		{
 			const auto pages = m_module->getOrInsertGlobal("__rpcs3_guest_pages", ArrayType::get(GetType<u32>(), 0x100000));
 			const auto versions = m_module->getOrInsertGlobal("__rpcs3_web_page_versions", ArrayType::get(GetType<u32>(), 0x100000));
+			const auto metadata = m_module->getOrInsertGlobal("__rpcs3_web_store_metadata",
+				ArrayType::get(GetType<u32>(), sizeof(ppu_wasm_store_metadata) / sizeof(u32)));
+			const auto field = [&](usz offset)
+			{
+				const auto address = m_ir->CreateGEP(GetType<u32>(), metadata, m_ir->getInt32(offset / sizeof(u32)));
+				const auto load = m_ir->CreateLoad(GetType<u32>(), address);
+				// The runtime publishes an immutable table of addresses. The pointed-to
+				// values still require atomic loads at each guest store.
+				load->setMetadata(LLVMContext::MD_invariant_load, MDNode::get(m_context, {}));
+				return load;
+			};
+			const auto atomic_load = [&](Type* type, Value* address, u32 alignment)
+			{
+				const auto pointer = m_ir->CreateIntToPtr(address, GetType<u8*>());
+				const auto load = m_ir->CreateAlignedLoad(type, pointer, llvm::Align(alignment));
+				load->setAtomic(llvm::AtomicOrdering::Monotonic);
+				return load;
+			};
 			const auto page_index = m_ir->CreateLShr(guest_addr, 12);
 			const auto page = m_ir->CreateLoad(GetType<u32>(), m_ir->CreateGEP(GetType<u32>(), pages, page_index), true);
 			const auto offset = m_ir->CreateAnd(guest_addr, 0xfff);
-			const auto in_page = m_ir->CreateICmpULE(offset, m_ir->getInt32(0x1000 - size / 8));
+			const auto in_line = m_ir->CreateICmpULE(m_ir->CreateAnd(offset, 127), m_ir->getInt32(128 - size / 8));
 			const auto mapped = m_ir->CreateIsNotNull(page);
+			Value* watched = atomic_load(GetType<u32>(), field(offsetof(ppu_wasm_store_metadata, watch_address)), 4);
+			if (size == 64)
+			{
+				watched = m_ir->CreateOr(watched, atomic_load(GetType<u32>(), field(offsetof(ppu_wasm_store_metadata, watch_toc_thread)), 4));
+			}
 			const auto direct = BasicBlock::Create(m_context, "vm_write_direct", m_function);
+			const auto executable = BasicBlock::Create(m_context, "vm_write_executable", m_function);
+			const auto publish = BasicBlock::Create(m_context, "vm_write_publish", m_function);
+			const auto notify = BasicBlock::Create(m_context, "vm_write_notify", m_function);
 			const auto fallback = BasicBlock::Create(m_context, "vm_write_fallback", m_function);
 			const auto done = BasicBlock::Create(m_context, "vm_write_done", m_function);
 			const auto int_type = m_ir->getIntNTy(size);
-			m_ir->CreateCondBr(m_ir->CreateAnd(in_page, mapped), direct, fallback, m_md_likely);
+			const auto can_store = m_ir->CreateAnd(m_ir->CreateAnd(in_line, mapped), m_ir->CreateIsNull(watched));
+			m_ir->CreateCondBr(can_store, direct, fallback, m_md_likely);
 			m_ir->SetInsertPoint(direct);
 			const auto pointer = m_ir->CreateIntToPtr(m_ir->CreateAdd(page, offset), GetType<u8*>());
 			m_ir->CreateAlignedStore(bitcast(value, int_type), pointer, llvm::Align(1))->setVolatile(true);
+			m_ir->CreateFence(llvm::AtomicOrdering::AcquireRelease, llvm::SyncScope::SingleThread);
+			const auto flags_address = m_ir->CreateAdd(field(offsetof(ppu_wasm_store_metadata, page_flags)), page_index);
+			const auto flags = atomic_load(GetType<u8>(), flags_address, 1);
+			const auto is_executable = m_ir->CreateIsNotNull(m_ir->CreateAnd(flags, vm::page_executable));
+			m_ir->CreateCondBr(is_executable, executable, publish, m_md_unlikely);
+			m_ir->SetInsertPoint(executable);
+			Call(GetType<void>(), "rpcs3_web_vm_commit_executable_store", guest_addr, m_ir->getInt32(size / 8));
+			m_ir->CreateBr(done);
+			m_ir->SetInsertPoint(publish);
+			// Match web_note_write_addr: publish the page version before checking for waiters.
 			const auto ver_ptr = m_ir->CreateGEP(GetType<u32>(), versions, page_index);
-			const auto old_ver = m_ir->CreateLoad(GetType<u32>(), ver_ptr, true);
-			m_ir->CreateStore(m_ir->CreateAdd(old_ver, m_ir->getInt32(1)), ver_ptr)->setVolatile(true);
+			m_ir->CreateAtomicRMW(llvm::AtomicRMWInst::Add, ver_ptr, m_ir->getInt32(1), llvm::Align(4), llvm::AtomicOrdering::Monotonic);
+			const auto line = m_ir->CreateAnd(guest_addr, -128u);
+			const auto slot = m_ir->CreateAnd(m_ir->CreateXor(m_ir->CreateLShr(guest_addr, 7),
+				m_ir->CreateXor(m_ir->CreateLShr(guest_addr, 16), m_ir->CreateLShr(guest_addr, 24))), 0xfff);
+			const auto spu_waiter = m_ir->CreateAdd(field(offsetof(ppu_wasm_store_metadata, spu_waiters)), m_ir->CreateShl(slot, 2));
+			const auto spu_waiting = m_ir->CreateIsNotNull(atomic_load(GetType<u32>(), spu_waiter, 4));
+			const auto rsx_waiting = m_ir->CreateICmpEQ(atomic_load(GetType<u32>(), field(offsetof(ppu_wasm_store_metadata, rsx_wait_address)), 4), line);
+			m_ir->CreateCondBr(m_ir->CreateOr(spu_waiting, rsx_waiting), notify, done, m_md_unlikely);
+			m_ir->SetInsertPoint(notify);
+			Call(GetType<void>(), "rpcs3_web_vm_notify_store_line", line);
 			m_ir->CreateBr(done);
 			m_ir->SetInsertPoint(fallback);
 			slow_write();
@@ -2775,7 +2882,7 @@ void PPUTranslator::BC(ppu_opcode_t op)
 
 	UseCondition(CheckBranchProbability(op.bo), CheckBranchCondition(op.bo, op.bi));
 
-	CallFunction(target);
+	CallFunction(target, nullptr, op.lk);
 }
 
 void PPUTranslator::SC(ppu_opcode_t op)
@@ -2832,7 +2939,7 @@ void PPUTranslator::B(ppu_opcode_t op)
 	}
 
 	FlushRegisters();
-	CallFunction(target);
+	CallFunction(target, nullptr, op.lk);
 }
 
 void PPUTranslator::MCRF(ppu_opcode_t op)
@@ -4410,12 +4517,7 @@ void PPUTranslator::DCBZ(ppu_opcode_t op)
 	}
 	else if (m_wasm_aot)
 	{
-		// The cache line is zeroed through the checked accessors, 16 aligned 64-bit stores
-		const auto guest_addr = Trunc(addr, GetType<u32>());
-		for (u32 offset = 0; offset < 128; offset += 8)
-		{
-			Call(GetType<void>(), "rpcs3_web_vm_write64_raw", m_ir->CreateAdd(guest_addr, m_ir->getInt32(offset)), m_ir->getInt64(0));
-		}
+		Call(GetType<void>(), "rpcs3_web_vm_zero_cache_line", Trunc(addr, GetType<u32>()));
 	}
 	else
 	{

@@ -602,7 +602,7 @@ DECLARE(ppu_module_manager::cellAvconfExt)("cellSysutilAvconfExt", []()
 	REG_FUNC(cellSysutilAvconfExt, cellVideoOutGetGamma);
 	REG_FUNC(cellSysutilAvconfExt, cellAudioInGetAvailableDeviceInfo);
 	REG_FUNC(cellSysutilAvconfExt, cellAudioOutGetAvailableDeviceInfo);
-	REG_FUNC(cellSysutilAvconfExt, cellVideoOutSetGamma);
+	REG_FUNC(cellSysutilAvconfExt, cellVideoOutSetGamma).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellSysutilAvconfExt, cellAudioOutRegisterDevice);
 	REG_FUNC(cellSysutilAvconfExt, cellAudioOutSetDeviceMode);
 	REG_FUNC(cellSysutilAvconfExt, cellAudioInSetDeviceMode);

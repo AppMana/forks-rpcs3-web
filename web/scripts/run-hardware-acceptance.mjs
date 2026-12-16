@@ -1,4 +1,4 @@
-import { createWorkerProfiler, writeCpuProfiles } from "./worker-profiler.mjs";
+import { calibrateCpuProfileClock, createWorkerProfiler, writeCpuProfiles } from "./worker-profiler.mjs";
 // Hardware (physical-adapter) acceptance runner. Drives the same page API
 // (`__rpcs3Runtime.run`) as the Playwright lanes and the hosted-origin iPad
 // runner, from a persistent Chrome profile whose origin-private storage holds
@@ -12,25 +12,71 @@ import { createWorkerProfiler, writeCpuProfiles } from "./worker-profiler.mjs";
 //   RPCS3_WEB_URL=http://127.0.0.1:4175   origin (keep it stable: OPFS is per origin)
 //   RPCS3_CHROME_PROFILE=~/.cache/rpcs3-web-chrome-profile
 //   RPCS3_CHROME_PATH=/usr/bin/google-chrome   RPCS3_HEADED=1
+//   RPCS3_CHROME_SHM=0   Keep Playwright defaults (1 forces Linux /dev/shm even on small mounts)
 //   RPCS3_FRAMES=1 (max 3600)   RPCS3_UNTIL_DRAW=1   RPCS3_RENDER_EVERY=1
 //   RPCS3_TIMEOUT_MS=120000   RPCS3_WIDTH=1280 RPCS3_HEIGHT=720   RPCS3_READBACK=0|1
 //   RPCS3_CLOCK_SCALE=<percent>   RPCS3_ACCURATE_SPU_DMA=1   RPCS3_RENDERER=webgpu|null
 //   RPCS3_PACKET_CAPTURE_LEVEL=0..5   RPCS3_POOL_SIZE=12   RPCS3_CORE=release|profile|jspi
 //   RPCS3_PACKET_FIXTURE=/path/frame.wgpf.gz   RPCS3_CAPTURE_RGBA=1   RPCS3_CAPTURE_SHADERS=1
+//   RPCS3_PRESENTATION_HASH_FRAME=N   Hash raw BGRA output at presented frame N
 //   RPCS3_CPU_PROFILE=/path/run.cpuprofile   RPCS3_CPU_INTERVAL_US=10000   RPCS3_TRACE=/path/trace.json
+//   RPCS3_CPU_PROFILE_START_FLIP=4800   Begin CPU sampling after the first progress report at or beyond this flip
+//   RPCS3_FRAME_TIMING=1   Collect per-flip RSX phase timings (waits skips per-draw and per-retry timers)
+//   RPCS3_DIRECT_SUBMIT_DRAWS=256   Submit pending direct-renderer commands after this many draws
+//   RPCS3_PACKET_TIMEOUT_MS=60000   Maximum time to wait for an individual frame
+//   RPCS3_SPU_PROFILE_START_FLIP=3340   Collect SPU dispatch counters from this flip onward
+//   RPCS3_DIRECT_BIND_CACHE=1   Reuse direct-renderer WebGPU bind groups
+//   RPCS3_SPU_WGSL_MIN_PREFIX=32   Minimum guaranteed GPU instructions per dispatch (0 disables filtering)
+//   RPCS3_SPU_MLAA_MODE=verify|hle|edges|runs|compact|verify-compact|transpose|verify-transpose   Verify or select native MLAA stages
+//   RPCS3_SPU_MLAA_MODE=hle-no-transpose   Compare combined HLE with the transpose left in AOT
 //   RPCS3_PPU_JIT=1   RPCS3_PPU_JIT_THRESHOLD=64   RPCS3_PPU_JIT_CAPACITY=65536
 //   RPCS3_WATCH_ADDRESS / RPCS3_TRACE_PC / RPCS3_TRACE_DELAY_PC / RPCS3_TRACE_DELAY_MS / RPCS3_DEBUG_ADDRESSES=a,b
+//   RPCS3_WATCH_START_FLIP=4601   Begin memory-write diagnostics at the requested flip
+//   RPCS3_WATCH_SPU_DMA_EA=0x13200000   Watch SPU DMA independently of PPU tracing
+//   RPCS3_WATCH_SPU_DMA_LSA=0x3bf20   Resolve transfers covering a local-store word
+//   RPCS3_CAPTURE_SPU_FAULT=1 RPCS3_CAPTURE_SPU_DMA=/tmp/fault.ls   Dump local store only on a DMA mapping fault
+//   RPCS3_WATCH_SPU_FAULT_EA=0x135d0a18,0x135d0b98   Report completed SPU DMA accesses to selected words on a fault
+//   RPCS3_CAPTURE_SPU_PUT_TRANSITION=BEFORE:AFTER   Capture the writer when a watched word changes across a PUT
+//   RPCS3_CAPTURE_SPU_PUT_PC=PC   Capture a watched DMA PUT only at the supplied SPU instruction
+//   RPCS3_CAPTURE_SPU_PUT_WORD=WORD   Also require the value written at the watched address
+//   RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH=PC:GPR:OFFSET[:SOURCE_STACK_OFFSET]   Sample the destination and optional copy source
+//   RPCS3_TRACE_SPU_DMA_RANGE=START:END[:SIZE[:LR]]   With live SPU capture, log the first 256 matching transfers
+//   RPCS3_CAPTURE_SPU_ENTRY=1 with RPCS3_CAPTURE_SPU_DMA, RPCS3_WATCH_SPU_LS and RPCS3_CAPTURE_SPU_DMA_OPCODE
+//   RPCS3_CAPTURE_SPU_CALL=1 uses the same selectors and saves the entry and return snapshots in that order
+//   RPCS3_CAPTURE_SPU_CALL_SKIP=N skips N matching call entries after the watch is armed
+//   RPCS3_CAPTURE_SPU_CALL_GPR=8:1280   Require the preferred lane of r8 to equal 1280
+//   RPCS3_CAPTURE_SPU_CALL_GPR=10:0x200:0x200   Match only the specified register bits
+//   RPCS3_CAPTURE_SPU_CALL_GPR=10:32:0xffffff,11:5120   Require both filters to match
+//   RPCS3_CAPTURE_SPU_CALL_LS=3:-32:0x0ab00af4   Match a local-store word addressed by a GPR plus offset
+//   RPCS3_CAPTURE_SPU_CALL_LS=5:2768:0x001d1c30:0x00ffffff   Match masked bits of a local-store word
+//   RPCS3_CAPTURE_SPU_CALL_LS=3:-20:0x0009ff0d:0x00ffffff:2800   Follow a local-store pointer and match masked bits
+//   RPCS3_CAPTURE_SPU_CALL_RETURN=0x3bf20:0x211f34:0xffffff   Match a local-store word at return
+//   RPCS3_CAPTURE_MLAA_FRAMEBUFFER=/tmp/frame.bgra  Capture paired 1280×720 download and upload pixels
+//   RPCS3_MLAA_SYNC_SPU_CAPTURE=1  Keep the framebuffer containing the matching SPU call or watched PUT
+//   RPCS3_MLAA_VERIFY_BUNDLE=/local-aot/mlaa.json   Compare the live framebuffer with the offline WebGPU pass
+//   RPCS3_MLAA_CAPTURE_START=N  Start looking for the paired transfers after N rendered frames
 //   RPCS3_INPUT_TRACE=/path/trace.json   frame-indexed pad states recorded on play.html
-import { readFileSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+//   RPCS3_SAVE_STATE=1   Save the guest state at the end of a successful replay
+//   RPCS3_EXPORT_REPLAY_STATE=/path/checkpoint.SAVESTAT.zst   Export the input checkpoint from browser storage for desktop replay
+//   RPCS3_EXPORT_REPLAY_SOURCE=/opfs/path   Export a checkpoint dependency in place of the input checkpoint
+//   RPCS3_EXPORT_REPLAY_TROPHIES=/path/trophy   Export trophy metadata referenced by the checkpoint
+//   RPCS3_RESET_OPFS_INSTALL_DATA=1   Remove installed trophy and temporary game data before a fresh boot
+//   RPCS3_STALL_TIMEOUT_MS=30000   Stop if the guest flip counter stops increasing
+//   RPCS3_STARTUP_TIMEOUT_MS=90000   Allow extra time before the first flip
+import { createWriteStream, readFileSync } from "node:fs";
+import { mkdir, open, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import { gzipSync } from "node:zlib";
-import { hardwareChromeArgs } from "./chrome-gpu.mjs";
+import { hardwareChromeArgs, useChromeShm } from "./chrome-gpu.mjs";
+import { checkpointPreview } from "./replay-checkpoint.mjs";
 import { chromium } from "playwright";
 import { PNG } from "pngjs";
 
-const target = process.argv[2];
+// Local AOT fixtures are fetched from the web server, even when supplied as
+// origin-relative URLs. Other absolute paths refer to the emulator filesystem.
+const target = process.argv[2]?.replace(/^\/(?=local-aot\/)/, "");
 if (!target) {
   process.stderr.write("usage: run-hardware-acceptance.mjs <fixtures/x.elf | /opfs/games/x.iso> [report.json]\n");
   process.exit(2);
@@ -46,6 +92,10 @@ const untilDraw = env.RPCS3_UNTIL_DRAW === "1";
 // gameplay — LittleBigPlanet 2's first heavy frame is around flip 3500 — so a performance run needs
 // a budget well past that to have a gameplay window at all.
 const frames = Math.max(1, Math.min(20_000, Number(env.RPCS3_FRAMES) || (untilDraw ? 3600 : 1)));
+const presentationHashFrame = env.RPCS3_PRESENTATION_HASH_FRAME === undefined ? undefined : Number(env.RPCS3_PRESENTATION_HASH_FRAME);
+if (presentationHashFrame !== undefined && (!Number.isInteger(presentationHashFrame) || presentationHashFrame < 1 || presentationHashFrame > frames)) {
+  throw new Error("RPCS3_PRESENTATION_HASH_FRAME must be within the replay window");
+}
 const renderEvery = Math.max(1, Number(env.RPCS3_RENDER_EVERY) || 1);
 const timeoutMs = Math.max(5_000, Number(env.RPCS3_TIMEOUT_MS) || 120_000);
 const width = Number(env.RPCS3_WIDTH) || 1280;
@@ -56,13 +106,133 @@ const captureShaders = env.RPCS3_CAPTURE_SHADERS === "1";
 const readback = env.RPCS3_READBACK ? env.RPCS3_READBACK === "1" : Boolean(packetFixturePath || captureRgba);
 const cpuProfilePath = env.RPCS3_CPU_PROFILE ? path.resolve(env.RPCS3_CPU_PROFILE) : undefined;
 const cpuSamplingIntervalUs = Math.max(1_000, Math.min(100_000, Number(env.RPCS3_CPU_INTERVAL_US) || 10_000));
+const cpuProfileStartFlip = Number(env.RPCS3_CPU_PROFILE_START_FLIP ?? 0);
+if (!Number.isSafeInteger(cpuProfileStartFlip) || cpuProfileStartFlip < 0) throw new Error("Invalid CPU profile start flip");
 const tracePath = env.RPCS3_TRACE ? path.resolve(env.RPCS3_TRACE) : undefined;
 const coreVariant = ["release", "profile", "jspi", "profile-jspi"].includes(env.RPCS3_CORE) ? env.RPCS3_CORE : "auto";
 const inputTrace = env.RPCS3_INPUT_TRACE ? JSON.parse(await readFile(path.resolve(env.RPCS3_INPUT_TRACE), "utf8")).entries : undefined;
+const spuDmaCapturePath = env.RPCS3_CAPTURE_SPU_DMA;
+const mlaaFramebufferCapturePath = env.RPCS3_CAPTURE_MLAA_FRAMEBUFFER;
+const mlaaSyncSpuCapture = env.RPCS3_MLAA_SYNC_SPU_CAPTURE === "1";
+const mlaaVerifyBundle = env.RPCS3_MLAA_VERIFY_BUNDLE;
+const directSubmitDraws = Number(env.RPCS3_DIRECT_SUBMIT_DRAWS ?? 0);
+if (!Number.isInteger(directSubmitDraws) || directSubmitDraws < 0 || directSubmitDraws > 0xffffffff) {
+  throw new RangeError("RPCS3_DIRECT_SUBMIT_DRAWS must be an unsigned draw count");
+}
+if (mlaaVerifyBundle && !mlaaFramebufferCapturePath) throw new Error("MLAA verification requires a paired framebuffer capture");
+const captureSpuLive = env.RPCS3_CAPTURE_SPU_LIVE === "1";
+// Match a write of CAPTURE_SPU_DMA_OPCODE to WATCH_SPU_LS at an AOT block boundary.
+const captureSpuLsWrite = env.RPCS3_CAPTURE_SPU_LS_WRITE === "1";
+if (captureSpuLsWrite) {
+  const address = Number(env.RPCS3_WATCH_SPU_LS);
+  const value = Number(env.RPCS3_CAPTURE_SPU_DMA_OPCODE);
+  if (!spuDmaCapturePath || !Number.isInteger(address) || address < 0 || address >= 0x40000 || address % 4 ||
+      !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new Error("RPCS3_CAPTURE_SPU_LS_WRITE requires a capture path, aligned RPCS3_WATCH_SPU_LS and unsigned RPCS3_CAPTURE_SPU_DMA_OPCODE");
+  }
+}
+const spuDmaTraceRange = env.RPCS3_TRACE_SPU_DMA_RANGE?.split(":").map(Number);
+if (spuDmaTraceRange) {
+  const [start, end, size = 0, lr = 0] = spuDmaTraceRange;
+  if (!captureSpuLive || ![2, 3, 4].includes(spuDmaTraceRange.length) || !spuDmaTraceRange.every(Number.isInteger) ||
+    start < 0 || end <= start || end > 0xffffffff || size < 0 || size > 0x4000 || lr < 0 || lr >= 0x40000 || lr % 4) {
+    throw new Error("RPCS3_TRACE_SPU_DMA_RANGE requires live capture and a valid START:END[:SIZE[:LR]] range");
+  }
+}
+const captureSpuEntry = env.RPCS3_CAPTURE_SPU_ENTRY === "1";
+const captureSpuCall = env.RPCS3_CAPTURE_SPU_CALL === "1";
+if (mlaaSyncSpuCapture && (!mlaaFramebufferCapturePath || (!captureSpuCall && env.RPCS3_CAPTURE_SPU_PUT_PC === undefined))) {
+  throw new Error("RPCS3_MLAA_SYNC_SPU_CAPTURE requires framebuffer capture and an SPU call or watched PUT selector");
+}
+const captureSpuCallSkip = Number(env.RPCS3_CAPTURE_SPU_CALL_SKIP ?? 0);
+const captureSpuCallRegisters = env.RPCS3_CAPTURE_SPU_CALL_GPR?.split(",").map(filter => filter.split(":").map(Number));
+const captureSpuCallLs = env.RPCS3_CAPTURE_SPU_CALL_LS?.split(":").map(Number);
+const captureSpuCallReturns = env.RPCS3_CAPTURE_SPU_CALL_RETURN?.split(",").map(filter => filter.split(":").map(Number));
+for (const filter of captureSpuCallReturns ?? []) {
+  const [address, word, mask = 0xffffffff] = filter;
+  if (!captureSpuCall || captureSpuCallReturns.length > 2 || ![2, 3].includes(filter.length) || !filter.every(Number.isInteger) ||
+    address < 0 || address >= 0x40000 || address % 4 || word < 0 || word > 0xffffffff || mask <= 0 || mask > 0xffffffff) {
+    throw new Error("SPU call return capture accepts up to two ADDRESS:WORD[:MASK] filters separated by a comma");
+  }
+}
+if (captureSpuCallLs) {
+  const [register, offset, word, mask = 0xffffffff, indirectOffset = 0] = captureSpuCallLs;
+  if (!captureSpuCall || ![3, 4, 5].includes(captureSpuCallLs.length) || !captureSpuCallLs.every(Number.isInteger) ||
+    register < 0 || register > 127 || Math.abs(offset) >= 0x40000 || offset % 4 || word < 0 || word > 0xffffffff ||
+    mask <= 0 || mask > 0xffffffff || Math.abs(indirectOffset) >= 0x40000 || indirectOffset % 4) {
+    throw new Error("SPU local-store call filter requires REGISTER:OFFSET:WORD[:MASK[:INDIRECT_OFFSET]]");
+  }
+}
+if (captureSpuCallRegisters && (!captureSpuCall || captureSpuCallRegisters.length > 2 ||
+  captureSpuCallRegisters.some(filter => ![2, 3].includes(filter.length) ||
+    !filter.every(word => Number.isInteger(word) && word >= 0 && word <= 0xffffffff) ||
+    filter[0] > 127 || filter[2] === 0))) {
+  throw new Error("SPU call capture accepts up to two REGISTER:VALUE[:MASK] filters separated by a comma");
+}
+if (!Number.isInteger(captureSpuCallSkip) || captureSpuCallSkip < 0 || captureSpuCallSkip > 0xffffff) {
+  throw new Error("RPCS3_CAPTURE_SPU_CALL_SKIP must be an integer from 0 through 16777215");
+}
+if ((captureSpuEntry || captureSpuCall) && (!spuDmaCapturePath || !env.RPCS3_WATCH_SPU_LS || !env.RPCS3_CAPTURE_SPU_DMA_OPCODE)) {
+  throw new Error("SPU entry and call capture require RPCS3_CAPTURE_SPU_DMA, RPCS3_WATCH_SPU_LS and RPCS3_CAPTURE_SPU_DMA_OPCODE");
+}
+const captureSpuFault = env.RPCS3_CAPTURE_SPU_FAULT === "1";
+const watchSpuDmaAddress = env.RPCS3_WATCH_SPU_DMA_EA === undefined ? undefined : Number(env.RPCS3_WATCH_SPU_DMA_EA);
+const captureSpuPutPc = env.RPCS3_CAPTURE_SPU_PUT_PC === undefined ? undefined : Number(env.RPCS3_CAPTURE_SPU_PUT_PC);
+const captureSpuPutWord = env.RPCS3_CAPTURE_SPU_PUT_WORD === undefined ? undefined : Number(env.RPCS3_CAPTURE_SPU_PUT_WORD);
+if (captureSpuPutWord !== undefined && (captureSpuPutPc === undefined || !Number.isInteger(captureSpuPutWord) ||
+  captureSpuPutWord < 0 || captureSpuPutWord > 0xffffffff)) {
+  throw new Error("RPCS3_CAPTURE_SPU_PUT_WORD requires an unsigned 32-bit word and RPCS3_CAPTURE_SPU_PUT_PC");
+}
+if (captureSpuPutPc !== undefined && (!spuDmaCapturePath || !captureSpuLive || watchSpuDmaAddress === undefined ||
+  !Number.isInteger(captureSpuPutPc) || captureSpuPutPc < 0 || captureSpuPutPc >= 0x40000 || captureSpuPutPc % 4)) {
+  throw new Error("RPCS3_CAPTURE_SPU_PUT_PC requires an aligned SPU PC, RPCS3_CAPTURE_SPU_DMA, RPCS3_CAPTURE_SPU_LIVE and RPCS3_WATCH_SPU_DMA_EA");
+}
+if (captureSpuPutPc !== undefined && (captureSpuEntry || captureSpuCall || captureSpuFault ||
+  env.RPCS3_WATCH_SPU_LS !== undefined || env.RPCS3_CAPTURE_SPU_DMA_OPCODE !== undefined || env.RPCS3_CAPTURE_SPU_PUT_TRANSITION !== undefined)) {
+  throw new Error("RPCS3_CAPTURE_SPU_PUT_PC requires a live DMA address watch without another SPU capture selector");
+}
+const watchSpuDmaLs = env.RPCS3_WATCH_SPU_DMA_LSA === undefined ? undefined : Number(env.RPCS3_WATCH_SPU_DMA_LSA);
+if (watchSpuDmaLs !== undefined &&
+    (watchSpuDmaAddress !== undefined || !Number.isInteger(watchSpuDmaLs) || watchSpuDmaLs < 0 || watchSpuDmaLs >= 0x40000 || watchSpuDmaLs % 4)) {
+  throw new Error("RPCS3_WATCH_SPU_DMA_LSA requires an aligned local-store address and excludes RPCS3_WATCH_SPU_DMA_EA");
+}
+if (watchSpuDmaAddress !== undefined &&
+    (!Number.isInteger(watchSpuDmaAddress) || watchSpuDmaAddress <= 0 || watchSpuDmaAddress > 0xfffffffc || watchSpuDmaAddress % 4)) {
+  throw new Error("RPCS3_WATCH_SPU_DMA_EA requires an aligned guest address");
+}
+const watchSpuFaultEas = env.RPCS3_WATCH_SPU_FAULT_EA?.split(",").map(Number) ?? [];
+const watchPpuDescriptorPublish = env.RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH?.split(":").map(Number);
+if (watchPpuDescriptorPublish) {
+  const [pc, register, offset, slot] = watchPpuDescriptorPublish;
+  if (!captureSpuFault || !watchSpuFaultEas.length || ![3, 4].includes(watchPpuDescriptorPublish.length) ||
+    !watchPpuDescriptorPublish.every(Number.isInteger) || pc <= 0 || pc > 0xfffffffc || pc % 4 ||
+    register < 0 || register > 31 || Math.abs(offset) >= 0x80000000 || offset % 4 ||
+    (slot !== undefined && (Math.abs(slot) >= 0x80000000 || slot % 4))) {
+    throw new Error("RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH requires fault capture, watched addresses and an aligned PC:GPR:OFFSET[:SOURCE_STACK_OFFSET]");
+  }
+}
+const captureSpuPutTransition = env.RPCS3_CAPTURE_SPU_PUT_TRANSITION?.split(":").map(Number);
+if (captureSpuPutTransition && (!spuDmaCapturePath || !watchSpuFaultEas.length ||
+  captureSpuPutTransition.length !== 2 || captureSpuPutTransition[0] === captureSpuPutTransition[1] ||
+  !captureSpuPutTransition.every(word => Number.isInteger(word) && word >= 0 && word <= 0xffffffff))) {
+  throw new Error("RPCS3_CAPTURE_SPU_PUT_TRANSITION requires a capture path, watched addresses and two distinct 32-bit words");
+}
+if (watchSpuFaultEas.length && ((!captureSpuFault && !captureSpuPutTransition) || watchSpuFaultEas.length > 8 ||
+  watchSpuFaultEas.some(ea => !Number.isInteger(ea) || ea <= 0 || ea > 0xfffffffc || ea % 4) ||
+  new Set(watchSpuFaultEas).size !== watchSpuFaultEas.length)) {
+  throw new Error("RPCS3_WATCH_SPU_FAULT_EA requires fault capture and up to eight distinct aligned guest addresses");
+}
+if (spuDmaCapturePath && !captureSpuLive && !captureSpuLsWrite && !captureSpuFault && !captureSpuPutTransition &&
+  (!env.RPCS3_WATCH_SPU_LS || !env.RPCS3_CAPTURE_SPU_DMA_OPCODE)) {
+  throw new Error("RPCS3_CAPTURE_SPU_DMA requires live capture, fault capture, or both RPCS3_WATCH_SPU_LS and RPCS3_CAPTURE_SPU_DMA_OPCODE");
+}
 const completion = env.RPCS3_COMPLETION || (target.endsWith("web_dispatch_conformance.self") ? "dispatch" : "frame");
 const expectedVerdict = env.RPCS3_EXPECTED_VERDICT || (target.endsWith("web_dispatch_conformance.self") ? "76ec98ba0e352b1c" : undefined);
 const isDispatch = completion === "dispatch";
+const stallMs = isDispatch ? 0 : Math.max(0, Number(env.RPCS3_STALL_TIMEOUT_MS) || 0);
+const startupMs = Math.max(1, Number(env.RPCS3_STARTUP_TIMEOUT_MS) || 90_000);
 const runOptions = {
+  presentationHashFrame,
   completion,
   expectedVerdict,
   dispatchTimeoutMs: timeoutMs,
@@ -70,9 +240,14 @@ const runOptions = {
   untilDraw,
   renderEvery,
   timeoutMs,
+  packetTimeoutMs: Number(env.RPCS3_PACKET_TIMEOUT_MS) || undefined,
+  progressEvery: Number(env.RPCS3_PROGRESS_EVERY) || (stallMs ? 30 : 0),
   render: !isDispatch && env.RPCS3_RENDERER !== "null",
   renderer: (isDispatch || env.RPCS3_RENDERER === "null") ? "null" : "webgpu",
   directRenderer: env.RPCS3_DIRECT_RENDERER === undefined ? undefined : env.RPCS3_DIRECT_RENDERER === "1",
+  presentationYield: env.RPCS3_PRESENTATION_YIELD,
+  saveState: env.RPCS3_SAVE_STATE === "1",
+  bindGroupCache: env.RPCS3_DIRECT_BIND_CACHE === undefined ? undefined : env.RPCS3_DIRECT_BIND_CACHE === "1",
   captureEvery: env.RPCS3_CAPTURE_EVERY ? Number(env.RPCS3_CAPTURE_EVERY) : undefined,
   width,
   height,
@@ -81,11 +256,22 @@ const runOptions = {
   captureShaders,
   capturePacketFixture: Boolean(packetFixturePath),
   ppuAotBundle: env.RPCS3_NO_PPU_AOT === "1" ? null : env.RPCS3_PPU_AOT_BUNDLE || undefined,
+  strictAot: env.RPCS3_STRICT_AOT === undefined ? undefined : env.RPCS3_STRICT_AOT === "1",
+  prxAotIndex: env.RPCS3_PRX_AOT_INDEX,
   ppuBackend: process.env.RPCS3_PPU_BACKEND || undefined,
   ppuFailClosed: process.env.RPCS3_PPU_FAIL_CLOSED === undefined ? undefined : process.env.RPCS3_PPU_FAIL_CLOSED === "1",
   ppuReturnDispatch: env.RPCS3_PPU_RETURN_DISPATCH === undefined ? undefined : env.RPCS3_PPU_RETURN_DISPATCH === "1",
+  ppuInlineWrites: env.RPCS3_PPU_INLINE_WRITES === undefined ? undefined : env.RPCS3_PPU_INLINE_WRITES === "1",
   autoRecomp: env.RPCS3_AUTO_RECOMP === undefined ? undefined : env.RPCS3_AUTO_RECOMP === "1",
   spuAotBundle: process.env.RPCS3_SPU_AOT_BUNDLE || undefined,
+  spuWgsl: env.RPCS3_SPU_WGSL === "1",
+  spuMlaaMode: env.RPCS3_SPU_MLAA_MODE,
+  spuAotRegions: env.RPCS3_SPU_AOT_REGIONS !== "0",
+  spuDispatchCache: env.RPCS3_SPU_DISPATCH_CACHE !== "0",
+  spuExecutionSlices: env.RPCS3_SPU_EXECUTION_SLICES !== "0",
+  spuWgslMinPrefix: env.RPCS3_SPU_WGSL_MIN_PREFIX === undefined ? undefined : Number(env.RPCS3_SPU_WGSL_MIN_PREFIX),
+  frameTiming: env.RPCS3_FRAME_TIMING === "waits" ? "waits" : env.RPCS3_FRAME_TIMING === "1",
+  spuProfileStartFlip: env.RPCS3_SPU_PROFILE_START_FLIP === undefined ? undefined : Number(env.RPCS3_SPU_PROFILE_START_FLIP),
   spuFallbackHistogram: env.RPCS3_SPU_FALLBACK_HIST === "1",
   spuDecoder: env.RPCS3_SPU_DECODER || undefined,
   ppuProfile: env.RPCS3_PPU_PROFILE === "1",
@@ -115,6 +301,33 @@ const runOptions = {
   traceDelayPc: env.RPCS3_TRACE_DELAY_PC ? Number(env.RPCS3_TRACE_DELAY_PC) : undefined,
   traceDelayMs: env.RPCS3_TRACE_DELAY_MS ? Number(env.RPCS3_TRACE_DELAY_MS) : undefined,
   watchAddress: env.RPCS3_WATCH_ADDRESS ? Number(env.RPCS3_WATCH_ADDRESS) : undefined,
+  watchSpuDmaAddress,
+  captureSpuPutPc,
+  captureSpuPutWord,
+  watchSpuDmaLs,
+  watchStartFlip: env.RPCS3_WATCH_START_FLIP ? Number(env.RPCS3_WATCH_START_FLIP) : undefined,
+  watchSpuLs: spuDmaCapturePath && env.RPCS3_WATCH_SPU_LS !== undefined ? Number(env.RPCS3_WATCH_SPU_LS) >>> 0 : undefined,
+  watchSpuDmaSize: env.RPCS3_WATCH_SPU_DMA_SIZE ? Number(env.RPCS3_WATCH_SPU_DMA_SIZE) >>> 0 : undefined,
+  captureSpuDmaOpcode: spuDmaCapturePath && env.RPCS3_CAPTURE_SPU_DMA_OPCODE !== undefined ? Number(env.RPCS3_CAPTURE_SPU_DMA_OPCODE) >>> 0 : undefined,
+  captureSpuLive,
+  captureSpuLsWrite,
+  spuDmaTraceRange,
+  captureSpuEntry,
+  captureSpuCall,
+  captureSpuCallSkip,
+  captureSpuCallRegister: captureSpuCallRegisters?.[0],
+  captureSpuCallRegister2: captureSpuCallRegisters?.[1],
+  captureSpuCallLs,
+  captureSpuCallReturn: captureSpuCallReturns?.[0],
+  captureSpuCallReturn2: captureSpuCallReturns?.[1],
+  mlaaCaptureStart: mlaaFramebufferCapturePath ? Number(env.RPCS3_MLAA_CAPTURE_START ?? 0) : undefined,
+  mlaaSyncSpuCapture,
+  mlaaVerifyBundle,
+  directSubmitDraws,
+  captureSpuFault,
+  watchSpuFaultEas,
+  watchPpuDescriptorPublish,
+  captureSpuPutTransition,
   debugAddresses: env.RPCS3_DEBUG_ADDRESSES ? env.RPCS3_DEBUG_ADDRESSES.split(",").map((value) => Number(value)) : [],
   progressIntervalMs: 1_000,
 };
@@ -128,14 +341,42 @@ if (env.RPCS3_CHROME_HOST_RESOLVER_RULES) {
 }
 const softwareAdapterPattern = /SwiftShader|llvmpipe|software|CPU/i;
 
+const restoreSavestate = /\.SAVESTAT(?:\.zst)?$/i.test(target);
+const replayStateExport = env.RPCS3_EXPORT_REPLAY_STATE;
+const replayStateExportSource = env.RPCS3_EXPORT_REPLAY_SOURCE ?? target;
+const replayTrophyExport = env.RPCS3_EXPORT_REPLAY_TROPHIES;
+if (replayStateExport && (!replayStateExportSource.startsWith("/opfs/") || (!env.RPCS3_EXPORT_REPLAY_SOURCE && !restoreSavestate))) {
+  throw new Error("Replay export requires an OPFS savestate target or an explicit RPCS3_EXPORT_REPLAY_SOURCE");
+}
+const chromeShm = useChromeShm({ checkpoint: restoreSavestate, override: env.RPCS3_CHROME_SHM });
+const launchStart = performance.now();
 const context = await chromium.launchPersistentContext(profilePath, {
   executablePath: env.RPCS3_CHROME_PATH || "/usr/bin/google-chrome",
   headless: !headed,
+  ...(chromeShm ? { ignoreDefaultArgs: ["--disable-dev-shm-usage"] } : {}),
   args: chromeArgs,
 });
+const launchedAt = performance.now();
 let workerProfiler;
+let cpuProfileClock;
+let cpuProfileStart;
+let cpuProfileActualStartFlip;
 let traceSession;
 let traceComplete;
+
+function startCpuProfile(flip) {
+  cpuProfileActualStartFlip = flip;
+  cpuProfileStart = workerProfiler.start();
+  return cpuProfileStart;
+}
+
+async function finishCpuProfile() {
+  if (!workerProfiler || !cpuProfileStart) return;
+  const profiler = workerProfiler;
+  workerProfiler = undefined;
+  await cpuProfileStart;
+  await writeCpuProfiles(await profiler.stop(), cpuProfilePath, cpuSamplingIntervalUs, cpuProfileClock);
+}
 
 async function stopTrace() {
   if (!traceSession || !traceComplete) return;
@@ -157,6 +398,26 @@ async function stopTrace() {
 try {
   const page = context.pages()[0] ?? await context.newPage();
   const browserConsole = [];
+  const gameplayStartFlip = Number(env.RPCS3_GAMEPLAY_START_FLIP);
+  const preview = env.RPCS3_REPLAY_MODE === "quick"
+    ? checkpointPreview(gameplayStartFlip, Number(env.RPCS3_GAMEPLAY_END_FLIP ?? frames), Number(env.RPCS3_GAMEPLAY_ANCHOR_DPF) || 300)
+    : undefined;
+  const measureCpuPressure = process.platform === "linux" && Number.isSafeInteger(gameplayStartFlip) && gameplayStartFlip > 0;
+  let hostCpuAffinity;
+  if (measureCpuPressure) {
+    try {
+      hostCpuAffinity = readFileSync("/proc/self/status", "utf8").match(/^Cpus_allowed_list:\s*(\S+)/m)?.[1];
+    } catch {
+      // The runner can also be used without a mounted procfs.
+    }
+  }
+  let pressureBeforeGameplay;
+  let pressureDuringGameplay;
+  let onProgress;
+  let startup;
+  let firstEstimateTimeMs;
+  let mlaaVerification;
+  let presentationHash;
   page.on("response", (response) => {
     if (response.status() < 400) return;
     const line = `[http ${response.status()}] ${response.url()}`;
@@ -164,9 +425,49 @@ try {
     process.stderr.write(`${line}\n`);
   });
   page.on("console", (message) => {
-    const line = `[${message.type()}] ${message.text()}`;
+    const messageText = message.text();
+    const frameHashMarker = "[rpcs3-frame-hash] ";
+    if (messageText.startsWith(frameHashMarker)) {
+      presentationHash = JSON.parse(messageText.slice(frameHashMarker.length));
+    }
+    const mlaaResult = /^RPCS3 MLAA GPU verification (\d+) RGB pixel mismatches out of (\d+)(?: ([a-f0-9]{64}))?(?: (\d+))?$/.exec(messageText);
+    if (mlaaResult) mlaaVerification = {
+      rgbMismatches: Number(mlaaResult[1]), pixels: Number(mlaaResult[2]), sha256: mlaaResult[3],
+      waitMs: mlaaResult[4] === undefined ? undefined : Number(mlaaResult[4]),
+    };
+    if (messageText.startsWith("[rpcs3-startup] ")) {
+      startup = JSON.parse(messageText.slice("[rpcs3-startup] ".length));
+      if (preview) process.stderr.write(`[checkpoint] guest boot completed in ${Math.round(performance.now())} ms, waiting for 3D draws\n`);
+    }
+    const progress = messageText.startsWith("[rpcs3-progress]");
+    if (progress && workerProfiler && !cpuProfileStart && cpuProfileStartFlip) {
+      const flip = Number(messageText.match(/\bflip=(\d+)/)?.[1]);
+      if (flip >= cpuProfileStartFlip) startCpuProfile(flip).catch(() => {});
+    }
+    if (progress) onProgress?.(messageText);
+    const estimate = progress && preview?.(messageText, performance.now());
+    if (estimate) {
+      firstEstimateTimeMs ??= performance.timeOrigin + performance.now();
+      process.stderr.write(`[checkpoint estimate] ${estimate.fps.toFixed(2)} FPS over ${estimate.count} flips through ${estimate.flip}, validation pending\n`);
+    }
+    const watchWrite = /(?:PPU memory watch write:|SPU DMA memory watch: .*direction=PUT)/.test(messageText);
+    const received = progress || watchWrite ? ` receivedMs=${Math.round(performance.now())}` : "";
+    const flip = measureCpuPressure && progress ? messageText.match(/^\[rpcs3-progress\] flip=(\d+)/)?.[1] : undefined;
+    if (flip !== undefined) {
+      try {
+        const total = readFileSync("/proc/pressure/cpu", "utf8").match(/^some .* total=(\d+)/m)?.[1];
+        if (total !== undefined) {
+          const sample = { flip: Number(flip), hostMs: performance.now(), stalledUs: Number(total) };
+          if (sample.flip < gameplayStartFlip) pressureBeforeGameplay = sample;
+          else pressureDuringGameplay = sample;
+        }
+      } catch {
+        // PSI is unavailable in some Linux environments.
+      }
+    }
+    const line = `[${message.type()}] ${messageText}${received}`;
     if (browserConsole.length < 2_000) browserConsole.push(line);
-    if (message.type() === "error") process.stderr.write(`${line}\n`);
+    if (message.type() === "error" || progress) process.stderr.write(`${line}\n`);
   });
   page.on("pageerror", (error) => {
     const line = `[pageerror] ${error.stack || error.message}`;
@@ -174,19 +475,6 @@ try {
     process.stderr.write(`${line}\n`);
   });
 
-  if (cpuProfilePath) {
-    const profilerSession = await context.newCDPSession(page);
-    workerProfiler = createWorkerProfiler(profilerSession, cpuSamplingIntervalUs);
-    await workerProfiler.start();
-    // Stop the profilers while the pthread workers still exist (the page tears them down
-    // during its shutdown report).
-    await page.exposeFunction("__rpcs3BeforeShutdown", async () => {
-      if (!workerProfiler) return;
-      const profiler = workerProfiler;
-      workerProfiler = undefined;
-      await writeCpuProfiles(await profiler.stop(), cpuProfilePath, cpuSamplingIntervalUs);
-    });
-  }
   if (tracePath) {
     traceSession = await context.newCDPSession(page);
     traceComplete = new Promise((resolve) => traceSession.once("Tracing.tracingComplete", resolve));
@@ -200,6 +488,78 @@ try {
   }
 
   await page.goto(`${baseURL}/runtime.html`, { waitUntil: "domcontentloaded" });
+  if (replayStateExport && env.RPCS3_EXPORT_REPLAY_SOURCE) {
+    const source = await page.evaluateHandle(async parts => {
+      let directory = await navigator.storage.getDirectory();
+      const filename = parts.pop();
+      for (const part of parts) directory = await directory.getDirectoryHandle(part);
+      return (await directory.getFileHandle(filename)).getFile();
+    }, replayStateExportSource.slice("/opfs/".length).split("/"));
+    const bytes = await source.evaluate(file => file.size);
+    console.error(`Exporting ${bytes} bytes from ${replayStateExportSource}`);
+    const destination = await open(replayStateExport, "wx");
+    try {
+      const chunkSize = 4 * 1024 * 1024;
+      for (let offset = 0; offset < bytes; offset += chunkSize) {
+        const encoded = await source.evaluate(async (file, [start, end]) => {
+          const chunk = new Uint8Array(await file.slice(start, end).arrayBuffer());
+          let binary = "";
+          for (let i = 0; i < chunk.length; i += 8192) binary += String.fromCharCode(...chunk.subarray(i, i + 8192));
+          return btoa(binary);
+        }, [offset, offset + chunkSize]);
+        await destination.writeFile(Buffer.from(encoded, "base64"));
+      }
+    } finally {
+      await destination.close();
+      await source.dispose();
+    }
+    console.error(`Exported ${replayStateExportSource} to ${replayStateExport}`);
+  } else if (replayStateExport) {
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.evaluate(async (parts) => {
+        let directory = await navigator.storage.getDirectory();
+        const filename = parts.pop();
+        for (const part of parts) directory = await directory.getDirectoryHandle(part);
+        const file = await (await directory.getFileHandle(filename)).getFile();
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(file);
+        link.download = filename;
+        document.body.append(link);
+        link.click();
+        link.remove();
+      }, replayStateExportSource.slice("/opfs/".length).split("/")),
+    ]);
+    await pipeline(await download.createReadStream(), createWriteStream(replayStateExport, { flags: "wx" }));
+    console.error(`Exported ${replayStateExportSource} to ${replayStateExport}`);
+  }
+  if (replayTrophyExport) {
+    const files = await page.evaluate(async () => {
+      let directory = await navigator.storage.getDirectory();
+      for (const part of ["rpcs3", "dev_hdd0", "home", "00000001", "trophy"]) {
+        directory = await directory.getDirectoryHandle(part);
+      }
+      const metadata = [];
+      for await (const [name, title] of directory.entries()) {
+        if (title.kind !== "directory") continue;
+        for (const filename of ["TROPUSR.DAT", "TROPCONF.SFM"]) {
+          try {
+            const file = await (await title.getFileHandle(filename)).getFile();
+            metadata.push({ name, filename, bytes: Array.from(new Uint8Array(await file.arrayBuffer())) });
+          } catch (error) {
+            if (error.name !== "NotFoundError") throw error;
+          }
+        }
+      }
+      return metadata;
+    });
+    for (const { name, filename, bytes } of files) {
+      const title = path.join(replayTrophyExport, name);
+      await mkdir(title, { recursive: true });
+      await writeFile(path.join(title, filename), Uint8Array.from(bytes), { flag: "wx" });
+    }
+    console.error(`Exported ${files.length} trophy metadata files to ${replayTrophyExport}`);
+  }
   // WebGPU adapter acquisition is occasionally refused while another browser
   // instance is tearing down; probe it before booting and retry with reloads.
   let capabilities;
@@ -229,9 +589,22 @@ try {
     throw new Error(`hardware WebGPU adapter required, got ${JSON.stringify(capabilities.adapter ?? null)}`);
   }
 
+  if (cpuProfilePath) {
+    // Navigation and adapter retries can replace the renderer's CDP sessions.
+    // Attach to the final document before it starts the emulator workers.
+    const profilerSession = await context.newCDPSession(page);
+    cpuProfileClock = await calibrateCpuProfileClock(profilerSession, page);
+    workerProfiler = createWorkerProfiler(profilerSession, cpuSamplingIntervalUs);
+    if (!cpuProfileStartFlip) await startCpuProfile(0);
+    await page.exposeFunction("__rpcs3BeforeShutdown", finishCpuProfile);
+  }
+
   const startedAt = Date.now();
-  const result = await page.evaluate(async ({ target, options }) => {
-    try {
+  const runStarted = performance.now();
+  const resetInstallData = env.RPCS3_RESET_OPFS_INSTALL_DATA === "1" && !restoreSavestate;
+  const replay = page.evaluate(async ({ target, options, resetInstallData }) => {
+    // Savestates reference the installed trophy and game data on the virtual HDD.
+    if (resetInstallData) try {
       const root = await navigator.storage.getDirectory();
       const getSubDir = async (dir, parts) => {
         let cur = dir;
@@ -267,12 +640,91 @@ try {
       // Error properties when page.evaluate rejects across the process boundary.
       return { ...error.partial, ok: false, detail: String(error), stack: error.stack };
     }
-  }, { target, options: runOptions });
+  }, { target, options: runOptions, resetInstallData });
+  // The browser's packet deadline can be extended by compilation. Keep this
+  // timer in Node so a blocked page or worker cannot also block its watchdog.
+  let watchdog;
+  const stalled = new Promise((resolve) => {
+    if (!stallMs) return;
+    let lastFlip = 0;
+    let lastProgress;
+    const arm = (ms) => {
+      clearTimeout(watchdog);
+      watchdog = setTimeout(() => {
+        const detail = `No guest flip progress for ${ms} ms after flip ${lastFlip}`;
+        process.stderr.write(`${detail}\n`);
+        resolve({ ok: false, detail, stall: { lastFlip, lastProgress, timeoutMs: ms }, frames: [] });
+      }, ms);
+    };
+    arm(startupMs);
+    onProgress = (line) => {
+      lastProgress = line;
+      const flip = Number(line.match(/\bflip=(\d+)/)?.[1]);
+      if (!(flip > lastFlip)) return;
+      lastFlip = flip;
+      arm(runOptions.saveState && flip >= frames - runOptions.progressEvery ? Math.max(90_000, stallMs) : stallMs);
+    };
+  });
+  const result = await Promise.race([replay, stalled]).finally(() => {
+    clearTimeout(watchdog);
+    onProgress = undefined;
+  });
   const elapsedMs = Date.now() - startedAt;
-  if (workerProfiler) {
-    await writeCpuProfiles(await workerProfiler.stop(), cpuProfilePath, cpuSamplingIntervalUs);
-    workerProfiler = undefined;
+  const hostCpuPressure = pressureBeforeGameplay && pressureDuringGameplay && {
+    startFlip: pressureBeforeGameplay.flip,
+    endFlip: pressureDuringGameplay.flip,
+    stalledPercent: Number(((pressureDuringGameplay.stalledUs - pressureBeforeGameplay.stalledUs)
+      / ((pressureDuringGameplay.hostMs - pressureBeforeGameplay.hostMs) * 10)).toFixed(2)),
+  };
+  const spuDmaCapture = result.spuDmaCapture ?? result.shutdown?.spuDmaCapture;
+  if (spuDmaCapture && spuDmaCapturePath) {
+    const { lsa, ea, watchedPc, bytes, gprs, threadId } = spuDmaCapture;
+    await writeFile(spuDmaCapturePath, bytes, { flag: "wx" });
+    if (gprs) await writeFile(`${spuDmaCapturePath}.gpr`, gprs, { flag: "wx" });
+    const origin = captureSpuFault ? `local store at DMA fault 0x${ea.toString(16)}` :
+      ea ? `DMA source 0x${ea.toString(16)}` : "live local store";
+    console.error(`Captured ${bytes.length} SPU bytes from ${origin} at LS 0x${lsa.toString(16)} for PC 0x${watchedPc.toString(16)}${threadId ? ` on thread 0x${threadId.toString(16)}` : ""}`);
   }
+  delete result.spuDmaCapture;
+  if (result.shutdown) delete result.shutdown.spuDmaCapture;
+  const mlaaCapture = result.shutdown?.mlaaFramebufferCapture;
+  if (result.shutdown) delete result.shutdown.mlaaFramebufferCapture;
+  const captureErrors = [];
+  if (presentationHashFrame && (presentationHash?.frame !== presentationHashFrame || !/^[0-9a-f]{64}$/.test(presentationHash.sha256))) {
+    captureErrors.push(`No presentation hash for frame ${presentationHashFrame}`);
+  }
+  if (mlaaFramebufferCapturePath) {
+    if (mlaaCapture?.length === 2 * 1280 * 720 * 4) {
+      await writeFile(mlaaFramebufferCapturePath, mlaaCapture, { flag: "wx" });
+      const address = result.shutdown?.mlaaFramebufferGuestAddress;
+      console.error(`Captured ${mlaaCapture.length} BGRA bytes from the MLAA framebuffer round trip${address ? ` at guest address 0x${address.toString(16)}` : ""}`);
+    } else {
+      captureErrors.push("No paired MLAA framebuffer transfers were captured");
+    }
+  }
+  if (captureSpuCallRegisters && spuDmaCapturePath && !spuDmaCapture) {
+    const filters = captureSpuCallRegisters.map(([register, value, mask]) =>
+      `r${register}=${value}${mask === undefined ? "" : ` with mask 0x${mask.toString(16)}`}`);
+    captureErrors.push(`No SPU call matched ${filters.join(" and ")}`);
+  }
+  if (captureSpuCallLs && spuDmaCapturePath && !spuDmaCapture) {
+    captureErrors.push(`No SPU call matched the local-store filter ${env.RPCS3_CAPTURE_SPU_CALL_LS}`);
+  }
+  if (captureSpuCallReturns && !spuDmaCapture) {
+    captureErrors.push(`No SPU call matched the return filter ${env.RPCS3_CAPTURE_SPU_CALL_RETURN}`);
+  }
+  if (captureSpuLsWrite && (spuDmaCapture?.ea !== 0 || spuDmaCapture?.bytes.length !== 0x40000)) {
+    captureErrors.push(`No SPU block wrote ${env.RPCS3_CAPTURE_SPU_DMA_OPCODE} to local store at ${env.RPCS3_WATCH_SPU_LS}`);
+  }
+  if (captureSpuCall && !captureSpuCallRegisters && !captureSpuCallLs && !captureSpuCallReturns && !spuDmaCapture) {
+    captureErrors.push(`No SPU call capture completed at ${env.RPCS3_WATCH_SPU_LS}`);
+  }
+  if (captureSpuPutPc !== undefined && spuDmaCapture?.watchedPc !== captureSpuPutPc) {
+    captureErrors.push(`No watched SPU DMA PUT captured at PC 0x${captureSpuPutPc.toString(16)}`);
+  }
+  if (mlaaVerifyBundle && !mlaaVerification) captureErrors.push("No live WebGPU MLAA comparison completed");
+  for (const error of captureErrors) console.error(error);
+  await finishCpuProfile();
   await stopTrace();
 
   const frameList = result.frames ?? [result];
@@ -312,6 +764,10 @@ try {
     options: runOptions,
     capabilities,
     acceptance: {
+      hostCpuAffinity,
+      replayMode: env.RPCS3_REPLAY_MODE,
+      checkpointDiagnostic: restoreSavestate,
+      firstEstimateTimeMs,
       completed,
       softwareAdapterRejected: softwareAdapter,
       requestedFrames: frames,
@@ -319,14 +775,27 @@ try {
       renderedFrames: rendered.length,
       untilDraw,
       elapsedMs,
+      startup: {
+        chromeShm,
+        runnerInitMs: Math.round(launchStart),
+        launchChromeMs: Math.round(launchedAt - launchStart),
+        preparePageMs: Math.round(runStarted - launchedAt),
+        ...startup,
+      },
+      ...(cpuProfilePath ? { cpuProfileStartFlip, cpuProfileActualStartFlip } : {}),
+      hostCpuPressure,
     },
     summary: {
+      ...(captureErrors.length ? { captureErrors } : {}),
+      ...(mlaaVerification ? { mlaaVerification } : {}),
+      ...(presentationHash ? { presentationHash } : {}),
       bootResult: result.bootResult,
       renderError: result.renderError,
       moduleCreateMs: result.moduleCreateMs,
       droppedPackets: frameList.reduce((sum, frame) => sum + (frame.droppedPackets ?? 0), 0),
       presentedSkips: frameList.at(-1)?.presentedSkips,
       lastPpuInstructions: frameList.at(-1)?.ppuInstructions,
+      ppuUnregisteredHleCalls: frameList.at(-1)?.ppuUnregisteredHleCalls,
       lastSpuInstructions: frameList.at(-1)?.spuInstructions,
       captureMs: { p50: percentile(frameList.map((frame) => frame.captureMs), 0.5), p95: percentile(frameList.map((frame) => frame.captureMs), 0.95) },
       waitForPacketsMs: { p50: percentile(frameList.map((frame) => frame.hostTimings?.waitForPacketsMs), 0.5), p95: percentile(frameList.map((frame) => frame.hostTimings?.waitForPacketsMs), 0.95) },
@@ -371,11 +840,9 @@ try {
       gpu: report.summary.lastGpu,
     }, null, 2)}\n`);
   }
-  if (!completed) process.exitCode = 1;
+  if (!completed || captureErrors.length) process.exitCode = 1;
 } finally {
-  if (workerProfiler) {
-    try { await writeCpuProfiles(await workerProfiler.stop(), cpuProfilePath, cpuSamplingIntervalUs); } catch {}
-  }
+  try { await finishCpuProfile(); } catch {}
   try { await stopTrace(); } catch {}
   await context.close();
 }

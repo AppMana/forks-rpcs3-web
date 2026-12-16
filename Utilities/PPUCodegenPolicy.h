@@ -5,6 +5,16 @@
 #include <optional>
 #include <string_view>
 
+// Shared wasm32 layout for optional inline guest stores.
+struct ppu_wasm_store_metadata
+{
+	std::uint32_t page_flags;
+	std::uint32_t spu_waiters;
+	std::uint32_t rsx_wait_address;
+	std::uint32_t watch_address;
+	std::uint32_t watch_toc_thread;
+};
+
 // Stable policy shared by the native PPU JIT and the AOT frontend. Values in this
 // header participate in persistent cache identity, so append new values rather
 // than renumbering existing ones.
@@ -32,7 +42,7 @@ struct ppu_codegen_policy
 {
 	// Increment when translated PPU semantics change in a way that invalidates
 	// artifacts even if the guest bytes and compiler version are unchanged.
-	static constexpr std::uint32_t semantics_version = 23;
+	static constexpr std::uint32_t semantics_version = 30;
 	static constexpr std::string_view cache_schema = "ppu-codegen-v2";
 
 	ppu_backend_kind backend = ppu_backend_kind::jit;

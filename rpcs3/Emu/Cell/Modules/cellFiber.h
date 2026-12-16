@@ -31,7 +31,9 @@ CHECK_SIZE_ALIGN(CellFiberPpuScheduler, 512, 128);
 
 struct alignas(8) CellFiberPpuSchedulerAttribute
 {
-	u8 privateHeader[16];
+	be_t<u64> magic;
+	be_t<u32> sdkVersion;
+	be_t<u32> reserved;
 	b8 autoCheckFlags;
 	b8 debuggerSupport;
 	u8 padding[2];
@@ -57,7 +59,9 @@ typedef void(CellFiberPpuOnExitCallback)(u64 arg, s32 exitCode);
 
 struct alignas(8) CellFiberPpuAttribute
 {
-	u8 privateHeader[16];
+	be_t<u64> magic;
+	be_t<u32> sdkVersion;
+	be_t<u32> reserved;
 	char name[32];
 	vm::bptr<CellFiberPpuOnExitCallback> onExitCallback;
 	be_t<u32> __reserved0__;
@@ -83,7 +87,9 @@ typedef void(CellFiberPpuContextEntry)(u64 arg, vm::ptr<CellFiberPpuContext> fib
 
 struct alignas(8) CellFiberPpuContextAttribute
 {
-	u8 privateHeader[16];
+	be_t<u64> magic;
+	be_t<u32> sdkVersion;
+	u8 reservedHeader[4];
 	char name[32];
 	b8 debuggerSupport;
 	u8 skip[79];
@@ -109,8 +115,9 @@ CHECK_SIZE_ALIGN(CellFiberPpuUtilWorkerControl, 768, 128);
 struct alignas(8) CellFiberPpuUtilWorkerControlAttribute
 {
 	CellFiberPpuSchedulerAttribute scheduler;
-	be_t<u64> privateHeader[2];
-	u8 __reserved__[112];
+	u8 reservedHeader[8];
+	be_t<u32> sdkVersion;
+	u8 __reserved__[116];
 };
 
 CHECK_SIZE_ALIGN(CellFiberPpuUtilWorkerControlAttribute, 384, 8);

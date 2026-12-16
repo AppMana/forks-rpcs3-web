@@ -62,6 +62,8 @@ export function activeWorkSampleCount(profile, lastSeconds = 0, trailingSeconds 
   return windowed(profile, lastSeconds, trailingSeconds, startTimeUs, endTimeUs).reduce((count, id) => count + !waitOrSpinNodes.has(id), 0);
 }
 
+export const spuProfileFunctions = /spu_thread|spu_wasm|spu_recompiler|spu_llvm|__spu-0x|rpcs3_(?:web_)?spu_|spu_web_|spu_intrp|MFC/i;
+
 export function classifyWorkerProfile(profile, targetInfo = {}) {
   const url = targetInfo?.url || "";
   if (targetInfo?.type === "page") return "MainPage";
@@ -75,7 +77,7 @@ export function classifyWorkerProfile(profile, targetInfo = {}) {
     const fnUrl = byId.get(id)?.callFrame?.url || "";
     if (!fn || IDLE_FRAMES.includes(fn) || UNKNOWN_FRAMES.includes(fn) || isSpinWaitFunction(fn)) continue;
     if (/WebGPU|RSXThread|wgpu|rpcs3_web_direct_|translateRsxProgram|GSRender/i.test(fn) || fnUrl.includes("rpcs3-webgpu-renderer")) counts.RSX++;
-    else if (/spu_thread|spu_wasm|spu_recompiler|__spu-0x|rpcs3_web_spu_/i.test(fn)) counts.SPU++;
+    else if (spuProfileFunctions.test(fn)) counts.SPU++;
     else if (/ppu_thread|ppu_interpreter|rpcs3_web_ppu_|^__0x|^__fn_0x|ppu_acall/i.test(fn)) counts.PPU++;
     else if (/SelectionDAG|MachineFunction|SPULLVMRecompiler|CompilePpu|CompileSpu/.test(fn)) counts.Compiler++;
   }
@@ -90,7 +92,7 @@ export function classifyWorkerProfile(profile, targetInfo = {}) {
 
 // The busiest target lands at `outputPath`; the rest follow it as .1, .2 and so on, with a sidecar
 // naming which is which.
-export async function writeCpuProfiles(targets, outputPath, samplingIntervalUs) {
+export async function writeCpuProfiles(targets, outputPath, samplingIntervalUs, clock) {
   if (!outputPath) return undefined;
   const ranked = targets
     .filter(({ profile }) => profile)
@@ -106,6 +108,7 @@ export async function writeCpuProfiles(targets, outputPath, samplingIntervalUs) 
   }));
   await writeFile(`${outputPath}.targets.json`, `${JSON.stringify({
     samplingIntervalUs,
+    clock,
     selected: ranked[0]?.targetInfo,
     targets: targets.map((target) => ({
       targetInfo: target.targetInfo,
@@ -120,6 +123,16 @@ export async function writeCpuProfiles(targets, outputPath, samplingIntervalUs) 
     })),
   }, null, 2)}\n`);
   return ranked[0];
+}
+
+export async function calibrateCpuProfileClock(session, page) {
+  await session.send("Performance.enable");
+  const timestamp = async () => (await session.send("Performance.getMetrics")).metrics
+    .find(metric => metric.name === "Timestamp").value * 1e6;
+  const before = await timestamp();
+  const epochUs = await page.evaluate(() => (performance.timeOrigin + performance.now()) * 1000);
+  const after = await timestamp();
+  return { offsetUs: (before + after) / 2 - epochUs, uncertaintyUs: (after - before) / 2 };
 }
 
 export function createWorkerProfiler(session, samplingIntervalUs) {
@@ -261,7 +274,9 @@ export function createWorkerProfiler(session, samplingIntervalUs) {
 
 // Self time names the cost; the callers name the code to change. Walks the sample tree upwards from
 // every node whose function is `name` and reports the callers by the samples they account for.
-export function callersOf(profile, name, limit = 8, { depth = 1, lastSeconds = 0, trailingSeconds = 0, startTimeUs, endTimeUs } = {}) {
+export function callersOf(profile, name, limit = 8, {
+  depth = 1, lastSeconds = 0, trailingSeconds = 0, startTimeUs, endTimeUs, samples,
+} = {}) {
   const byId = new Map(profile.nodes.map((node) => [node.id, node]));
   const parents = new Map();
   for (const node of profile.nodes) {
@@ -269,8 +284,9 @@ export function callersOf(profile, name, limit = 8, { depth = 1, lastSeconds = 0
   }
   const counts = new Map();
   let total = 0;
-  for (const id of windowed(profile, lastSeconds, trailingSeconds, startTimeUs, endTimeUs)) {
-    if (byId.get(id)?.callFrame.functionName !== name) continue;
+  for (const id of samples ?? windowed(profile, lastSeconds, trailingSeconds, startTimeUs, endTimeUs)) {
+    const sampledName = byId.get(id)?.callFrame.functionName;
+    if (name instanceof RegExp ? !name.test(sampledName ?? "") : sampledName !== name) continue;
     // Every wasm call into a JS import goes through a trampoline frame; the code that wanted the
     // import is above it. A thin wrapper is not an answer either, so `depth` frames are reported.
     const chain = [];

@@ -27,3 +27,11 @@ void chain_program_b(uint32_t thread, uint32_t ls, uint64_t unused)
 	++t->executions;
 	t->pc = 0x1000;
 }
+
+#ifdef RPCS3_SPU_CHAIN_WGSL_HANDOFF
+__attribute__((export_name("__spu-0x01000-fixture")))
+void chain_program_export(uint32_t thread, uint32_t ls, uint64_t context)
+{
+	chain_program_a(thread, ls, context);
+}
+#endif

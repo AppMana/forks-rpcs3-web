@@ -2,6 +2,7 @@
 
 #include "Utilities/WasmStubMap.h"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <span>
@@ -36,6 +37,13 @@ namespace ps3recomp
 		uint32_t toc_r2 = 0;
 	};
 
+	struct FunctionExport
+	{
+		std::string module_name;
+		uint32_t fnid = 0;
+		uint32_t entry_pc = 0;
+	};
+
 	struct RelocDesc
 	{
 		uint32_t addr = 0;
@@ -68,6 +76,7 @@ namespace ps3recomp
 		std::vector<OpdDesc> opds;
 		std::vector<RelocDesc> relocs;
 		std::vector<uint32_t> exported_funcs;
+		std::vector<FunctionExport> function_exports;
 		std::vector<wasm_codegen::jump_table_entry> jump_tables;
 		std::vector<SpuImageDesc> spu_images;
 
@@ -116,17 +125,36 @@ namespace ps3recomp
 			return false;
 		}
 
-		std::vector<wasm_codegen::sce_stub_entry> materialize_sce_stubs() const
+		std::vector<wasm_codegen::sce_stub_entry> materialize_sce_stubs(bool relative_import_addresses = false) const
 		{
 			const uint32_t stub_base = (is_relocatable_wasm && !segments.empty()) ? segments[0].vaddr : 0u;
+			const uint32_t import_base = relative_import_addresses ? stub_base : 0u;
 			std::vector<wasm_codegen::sce_stub_entry> out;
 			out.reserve(stubs.size());
 			for (const auto& st : stubs)
 			{
-				if (!st.stub_pc || st.stub_pc < stub_base) continue;
+				if (!st.stub_pc || st.stub_pc < stub_base || st.faddr < import_base) continue;
+				// Import lowering substitutes a tail trampoline. A framed stub
+				// must execute its own call and epilogue as lifted guest code.
+				std::array<uint32_t, 8> instructions{};
+				for (uint32_t i = 0; i < instructions.size(); ++i)
+				{
+					read_u32_be(st.stub_pc + i * 4, instructions[i]);
+				}
+				const auto is_tail = [&](uint32_t first)
+				{
+					return instructions[first] == 0xf8410028u && instructions[first + 1] == 0x800c0000u &&
+						instructions[first + 2] == 0x804c0004u && instructions[first + 3] == 0x7c0903a6u &&
+						instructions[first + 4] == 0x4e800420u;
+				};
+				const bool li_oris = instructions[0] == 0x39800000u && (instructions[1] & 0xffff0000u) == 0x658c0000u &&
+					(instructions[2] & 0xffff0000u) == 0x818c0000u && is_tail(3);
+				const bool lis = (instructions[0] & 0xffff0000u) == 0x3d800000u &&
+					(instructions[1] & 0xffff0000u) == 0x818c0000u && is_tail(2);
+				if (!li_oris && !lis) continue;
 				out.push_back(wasm_codegen::sce_stub_entry{
 					st.stub_pc - stub_base,
-					st.faddr,
+					st.faddr - import_base,
 					st.fnid,
 					st.is_direct_hle,
 					st.module_name.c_str(),
@@ -151,4 +179,5 @@ namespace ps3recomp
 	std::vector<uint8_t> serialize_descriptor_binary(const ModuleDescriptor& desc);
 	bool deserialize_descriptor_binary(std::span<const uint8_t> bytes, ModuleDescriptor& out, std::string& err);
 	std::string format_descriptor_json_summary(const ModuleDescriptor& desc);
+	std::string format_firmware_resources_json(const ModuleDescriptor& desc);
 }

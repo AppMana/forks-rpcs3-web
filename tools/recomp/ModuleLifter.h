@@ -3,6 +3,7 @@
 #include "ModuleDescriptor.h"
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -37,6 +38,7 @@ namespace ps3recomp
 		uint32_t max_blocks_per_shard = 2048;
 		bool recover_jump_tables = true;
 		bool return_to_dispatcher = false;
+		bool link_hle_exports = false;
 		bool ghidra_decomp_comments = false;
 		std::string ghidra_home;
 		std::vector<std::pair<uint32_t, uint32_t>> ranges;
@@ -76,6 +78,7 @@ namespace ps3recomp
 	struct LiftResult
 	{
 		std::vector<LiftedShard> ppu_shards;
+		std::optional<bool> return_dispatch;
 		uint32_t total_blocks = 0;
 		uint32_t jump_table_splits = 0;
 	};

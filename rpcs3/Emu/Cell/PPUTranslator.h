@@ -7,6 +7,7 @@
 #include "PPUAnalyser.h"
 
 #include "util/types.hpp"
+#include <unordered_map>
 #include <unordered_set>
 
 template <typename T>
@@ -93,6 +94,7 @@ class PPUTranslator final : public cpu_translator
 
 	// Block entry addresses translated into this module part (wasm AOT): calls to any other address go through the guest-address table
 	std::unordered_set<u32> m_wasm_part_blocks;
+	std::unordered_map<u32, u32> m_wasm_hle_exports;
 	std::map<u32, llvm::BasicBlock*> m_wasm_local_blocks;
 
 #define DEF_VALUE(loc, glb, pos)\
@@ -113,6 +115,7 @@ class PPUTranslator final : public cpu_translator
 
 #undef DEF_VALUE
 public:
+	void set_wasm_hle_exports(const std::unordered_map<u32, u32>& exports) { m_wasm_hle_exports = exports; }
 
 	template <typename T>
 	value_t<T> get_vr(u32 vr)
@@ -173,7 +176,7 @@ public:
 	llvm::Value* RotateLeft(llvm::Value* arg, llvm::Value* n);
 
 	// Emit function call
-	void CallFunction(u64 target, llvm::Value* indirect = nullptr);
+	void CallFunction(u64 target, llvm::Value* indirect = nullptr, bool link = false);
 
 	// wasm AOT: tail-call the compiled block registered for a guest address, or store cia and return when none is
 	void WasmCallThroughTable(llvm::Value* target, llvm::Value* seg0);

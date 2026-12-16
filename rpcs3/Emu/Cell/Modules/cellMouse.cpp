@@ -498,13 +498,13 @@ error_code cellMouseGetRawData(u32 port_no, vm::ptr<CellMouseRawData> data)
 
 void cellMouse_init()
 {
-	REG_FUNC(sys_io, cellMouseInit);
+	REG_FUNC(sys_io, cellMouseInit).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellMouseClearBuf);
-	REG_FUNC(sys_io, cellMouseEnd);
-	REG_FUNC(sys_io, cellMouseGetInfo);
+	REG_FUNC(sys_io, cellMouseEnd).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(sys_io, cellMouseGetInfo).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellMouseInfoTabletMode);
 	REG_FUNC(sys_io, cellMouseGetData);
-	REG_FUNC(sys_io, cellMouseGetDataList);
+	REG_FUNC(sys_io, cellMouseGetDataList).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellMouseSetTabletMode);
 	REG_FUNC(sys_io, cellMouseGetTabletDataList);
 	REG_FUNC(sys_io, cellMouseGetRawData);

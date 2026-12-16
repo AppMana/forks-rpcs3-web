@@ -103,7 +103,7 @@ namespace vm
 
 	atomic_t<u32>* reservation_notifier_notify(u32 raddr, u64 rtime, bool postpone = false);
 
-	u64 reservation_lock_internal(u32, atomic_t<u64>&);
+	u64 reservation_lock_internal(u32, atomic_t<u64>&, u8 required_page_flags);
 
 	void reservation_shared_lock_internal(atomic_t<u64>&);
 
@@ -117,7 +117,7 @@ namespace vm
 		return false;
 	}
 
-	inline std::pair<atomic_t<u64>&, u64> reservation_lock(u32 addr)
+	inline std::pair<atomic_t<u64>&, u64> reservation_lock(u32 addr, u8 required_page_flags = page_writable, u32* slow_paths = nullptr)
 	{
 		auto res = &vm::reservation_acquire(addr);
 		auto rtime = res->load();
@@ -126,7 +126,8 @@ namespace vm
 		{
 			static atomic_t<u64> no_lock{};
 
-			rtime = reservation_lock_internal(addr, *res);
+			if (slow_paths) ++*slow_paths;
+			rtime = reservation_lock_internal(addr, *res, required_page_flags);
 
 			if (rtime == umax)
 			{
@@ -173,6 +174,7 @@ namespace vm
 				old_time = res.fetch_add(127);
 			}
 
+			vm::note_write(static_cast<u32>(ptr.addr()), sizeof(T));
 			if constexpr (Ack)
 				reservation_notifier_notify(addr, old_time);
 			return;
@@ -193,8 +195,12 @@ namespace vm
 				}
 			}
 
-			if (Ack && result)
-				reservation_notifier_notify(addr, old_time);
+			if (result)
+			{
+				vm::note_write(static_cast<u32>(ptr.addr()), sizeof(T));
+				if constexpr (Ack)
+					reservation_notifier_notify(addr, old_time);
+			}
 			return result;
 		}
 	}
@@ -284,26 +290,26 @@ namespace vm
 			vm::reservation_shared_lock_internal(res);
 		}
 
-		if constexpr (std::is_void_v<std::invoke_result_t<F, T&>>)
+		const auto finish_write = [&]()
 		{
-			std::invoke(op, *sptr);
 			res += 127;
+			vm::note_write(addr, sizeof(T));
 
 			if constexpr (Ack)
 			{
 				res.notify_all();
 			}
+		};
+
+		if constexpr (std::is_void_v<std::invoke_result_t<F, T&>>)
+		{
+			std::invoke(op, *sptr);
+			finish_write();
 		}
 		else
 		{
 			auto result = std::invoke(op, *sptr);
-			res += 127;
-
-			if constexpr (Ack)
-			{
-				res.notify_all();
-			}
-
+			finish_write();
 			return result;
 		}
 	}

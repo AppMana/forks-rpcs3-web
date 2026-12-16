@@ -4,6 +4,7 @@
 #include "GhidraCppLifter.h"
 
 #include "Emu/Cell/PPUAnalyser.h"
+#include "Emu/Cell/PPUModule.h"
 #include "Emu/Cell/PPUTranslator.h"
 #include "Emu/Cell/lv2/sys_sync.h"
 #include "Utilities/File.h"
@@ -387,20 +388,80 @@ namespace ps3recomp
 				if (block_size && desc.is_exec_addr(block_addr)) mandatory_entries.insert(block_addr);
 			}
 		}
-		for (const auto& jt : desc.jump_tables)
+		// Recover validated entry points and branch targets in executable
+		// ranges the analyzer left outside its basic blocks.
+		std::map<u32, u32> covered_blocks;
+		std::set<u32> pending_targets;
+		const auto add_edge = [&](u32 target)
 		{
-			for (uint32_t tpc : jt.targets)
+			if (!(target & 3) && executable_extent(desc, target, 4) == 4)
 			{
-				if (desc.is_exec_addr(tpc)) mandatory_entries.insert(tpc);
+				mandatory_entries.insert(target);
+				pending_targets.insert(target);
+			}
+		};
+		for (const auto& jt : desc.jump_tables)
+			for (u32 target : jt.targets)
+				add_edge(target);
+		for (const auto& opd : desc.opds)
+			add_edge(opd.func_pc);
+		for (const auto& st : desc.stubs)
+			add_edge(st.stub_pc);
+		const auto scan_edges = [&](u32 addr, ppu_opcode_t op, auto type)
+		{
+			if (type == ppu_itype::B || type == ppu_itype::BC)
+				add_edge((op.aa ? 0 : addr) + (type == ppu_itype::B ? +op.bt24 : +op.bt14));
+			if (type == ppu_itype::BC || type == ppu_itype::SC
+				|| (op.lk && (type == ppu_itype::B || type == ppu_itype::BCLR || type == ppu_itype::BCCTR)))
+				add_edge(addr + 4);
+		};
+		for (const auto& fn : planned_functions)
+		{
+			for (const auto& [addr, size] : fn.blocks)
+			{
+				const u32 end = addr + executable_extent(desc, addr, size);
+				if (end <= addr)
+					continue;
+				auto& covered_end = covered_blocks[addr];
+				covered_end = std::max(covered_end, end);
+				for (u32 pc = addr; pc < end; pc += 4)
+				{
+					const ppu_opcode_t op{*ensure(info.get_ptr<u32>(pc))};
+					scan_edges(pc, op, g_ppu_itype.decode(op.opcode));
+				}
 			}
 		}
-		for (const auto& opd : desc.opds)
+		while (!pending_targets.empty())
 		{
-			if (desc.is_exec_addr(opd.func_pc)) mandatory_entries.insert(opd.func_pc);
-		}
-		for (const auto& st : desc.stubs)
-		{
-			if (desc.is_exec_addr(st.stub_pc)) mandatory_entries.insert(st.stub_pc);
+			const u32 start = *pending_targets.begin();
+			pending_targets.erase(pending_targets.begin());
+			const auto next = covered_blocks.upper_bound(start);
+			if (next != covered_blocks.begin() && std::prev(next)->second > start)
+				continue;
+
+			const u32 extent = executable_extent(desc, start, next == covered_blocks.end() ? u32{umax} - start : next->first - start);
+			u32 end = start;
+			for (u32 pc = start; u64{pc} + 4 <= u64{start} + extent; pc += 4)
+			{
+				const ppu_opcode_t op{*ensure(info.get_ptr<u32>(pc))};
+				const auto type = g_ppu_itype.decode(op.opcode);
+				if (type == ppu_itype::UNK)
+					break;
+				end = pc + 4;
+				scan_edges(pc, op, type);
+				if (type == ppu_itype::B || type == ppu_itype::BC || type == ppu_itype::SC
+					|| type == ppu_itype::BCLR || type == ppu_itype::BCCTR)
+					break;
+			}
+			if (end == start)
+				continue;
+
+			covered_blocks.emplace(start, end);
+			ppu_function block;
+			block.addr = start;
+			block.size = end - start;
+			block.blocks.emplace(start, block.size);
+			planned_functions.push_back(std::move(block));
 		}
 
 		// Calls and syscalls return through the architectural link register to
@@ -495,6 +556,7 @@ namespace ps3recomp
 		size_t end_pos,
 		const std::string& suffix,
 		bool return_to_dispatcher,
+		const std::unordered_map<u32, u32>& hle_exports,
 		jit_compiler& jit,
 		std::unique_ptr<llvm::Module>& out_mod,
 		std::vector<uint32_t>& out_emitted_addrs,
@@ -571,6 +633,7 @@ namespace ps3recomp
 #else
 		PPUTranslator translator(jit.get_context(), mod.get(), part, jit.get_engine(), true, branch_mode);
 #endif
+		translator.set_wasm_hle_exports(hle_exports);
 		const auto fn_ty = FunctionType::get(translator.get_type<void>(), {
 			translator.get_type<u8*>(),
 			translator.get_type<u8*>(),
@@ -677,6 +740,21 @@ namespace ps3recomp
 		std::string& err)
 	{
 		out = {};
+		out.return_dispatch = opts.return_to_dispatcher;
+		std::unordered_map<u32, u32> hle_exports;
+		if (opts.link_hle_exports && desc.is_relocatable_wasm)
+		{
+			const auto& modules = ppu_module_manager::get();
+			for (const auto& symbol : desc.function_exports)
+			{
+				const auto module = modules.find(symbol.module_name);
+				if (module == modules.end() || !module->second) continue;
+				const auto& functions = module->second->functions;
+				const auto function = functions.find(symbol.fnid);
+				if (function != functions.end() && (function->second.flags & ppu_web_aot_hle_flags))
+					hle_exports.try_emplace(symbol.entry_pc, symbol.fnid);
+			}
+		}
 		std::vector<BlockPlanEntry> all_blocks;
 		std::string clean_mod;
 		if (!plan_module_blocks(desc, opts, all_blocks, clean_mod, out.jump_table_splits, err))
@@ -697,6 +775,15 @@ namespace ps3recomp
 				});
 			}), all_blocks.end());
 		}
+
+		// Nested and merged functions can have interleaved block addresses.
+		// Keep each function together so its symbol is defined in only one shard.
+		std::sort(all_blocks.begin(), all_blocks.end(), [](const BlockPlanEntry& lhs, const BlockPlanEntry& rhs)
+		{
+			return lhs.function_addr != rhs.function_addr
+				? lhs.function_addr < rhs.function_addr
+				: lhs.addr < rhs.addr;
+		});
 
 		const std::string gh_home = opts.ghidra_home.empty() ? default_ghidra_home() : opts.ghidra_home;
 		const uint32_t shard_cap = std::max<uint32_t>(64u, opts.max_blocks_per_shard);
@@ -743,7 +830,7 @@ namespace ps3recomp
 			{
 				jit_compiler jit({}, "");
 				std::unique_ptr<llvm::Module> mod;
-				if (!lift_planned_shard_to_llvm(desc, all_blocks, pos, end_pos, suffix, opts.return_to_dispatcher, jit, mod, shard.block_addrs, err))
+				if (!lift_planned_shard_to_llvm(desc, all_blocks, pos, end_pos, suffix, opts.return_to_dispatcher, hle_exports, jit, mod, shard.block_addrs, err))
 				{
 					return false;
 				}

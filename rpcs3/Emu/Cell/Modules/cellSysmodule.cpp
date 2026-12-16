@@ -1398,12 +1398,12 @@ DECLARE(ppu_module_manager::cellSysmodule)("cellSysmodule", []()
 		cellSysmoduleSetDebugmode(false);
 	};
 
-	REG_FUNC(cellSysmodule, cellSysmoduleInitialize);
-	REG_FUNC(cellSysmodule, cellSysmoduleFinalize);
+	REG_FUNC(cellSysmodule, cellSysmoduleInitialize).flag(MFF_PERFECT);
+	REG_FUNC(cellSysmodule, cellSysmoduleFinalize).flag(MFF_PERFECT);
 	REG_FUNC(cellSysmodule, cellSysmoduleSetMemcontainer);
-	REG_FUNC(cellSysmodule, cellSysmoduleLoadModule);
-	REG_FUNC(cellSysmodule, cellSysmoduleUnloadModule);
-	REG_FUNC(cellSysmodule, cellSysmoduleIsLoaded);
+	REG_FUNC(cellSysmodule, cellSysmoduleLoadModule).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellSysmodule, cellSysmoduleUnloadModule).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellSysmodule, cellSysmoduleIsLoaded).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellSysmodule, cellSysmoduleGetImagesize);
 	REG_FUNC(cellSysmodule, cellSysmoduleFetchImage);
 	REG_FUNC(cellSysmodule, cellSysmoduleUnloadModuleInternal);

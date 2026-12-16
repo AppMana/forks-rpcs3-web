@@ -5,6 +5,9 @@
 #include "../Memory/vm_ptr.h"
 #include "Utilities/lockless.h"
 #include "Utilities/BitField.h"
+#ifdef RPCS3_WEB
+#include "Utilities/mutex.h"
+#endif
 
 #include "util/logs.hpp"
 #include "util/v128.hpp"
@@ -345,6 +348,11 @@ public:
 	const char* current_function{}; // Current function name for diagnosis, optimized for speed.
 	const char* last_function{}; // Sticky copy of current_function, is not cleared on function return
 	const char* current_module{}; // Current module name, for savestates.
+#ifdef RPCS3_WEB
+	atomic_t<u32> libnet_tls_generation = 0;
+	shared_mutex libnet_context_mutex;
+	u32 libnet_resolver_result = 0; // Guest buffer returned by gethostbyname.
+#endif
 
 	const bool is_interrupt_thread; // True for interrupts-handler threads
 
@@ -416,7 +424,7 @@ public:
 
 	ppu_thread* next_cpu{}; // LV2 sleep queues' node link
 	ppu_thread* next_ppu{}; // LV2 PPU running queue's node link
-	bool ack_suspend = false;
+	atomic_t<bool> ack_suspend{false};
 
 	be_t<u64>* get_stack_arg(s32 i, u64 align = alignof(u64));
 	void exec_task();

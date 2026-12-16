@@ -33,6 +33,12 @@ Module["rpcs3PopulatePpuAot"] = (load) => {
       __table_base: new WebAssembly.Global({ value: "i32", mutable: false }, part.elemBase),
     };
     for (const imported of WebAssembly.Module.imports(part.module)) {
+      if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_store_metadata") {
+        const address = wasmExports["rpcs3_web_vm_store_metadata_address"]?.() >>> 0;
+        if (!address) throw new Error("PPU module requires inline guest-store metadata from the runtime");
+        guestPages.__rpcs3_web_store_metadata = new WebAssembly.Global({ value: "i32", mutable: true }, address);
+        continue;
+      }
       if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_guest_pages") {
         const address = wasmExports["rpcs3_web_vm_page_table_address"]?.() >>> 0;
         if (!address) throw new Error("PPU module requires a guest page table from the runtime");
@@ -152,6 +158,10 @@ Module["rpcs3PopulateSpuAot"] = (load) => {
       if (typeof instance.exports.rpcs3_spu_run_chain_profile !== "function") throw new Error("SPU part is missing its edge profiler");
       table.set(part.profileIndex, instance.exports.rpcs3_spu_run_chain_profile);
     }
+    if (part.wgslChainIndex) {
+      if (typeof instance.exports.rpcs3_spu_run_chain_wgsl !== "function") throw new Error("SPU part is missing its WGSL chain runner");
+      table.set(part.wgslChainIndex, instance.exports.rpcs3_spu_run_chain_wgsl);
+    }
   }
   self.__rpcs3SpuAotReady = true;
   return placed;
@@ -172,7 +182,9 @@ const rpcs3SpuHotBindings = Object.freeze({
   spu_exec_mfc_cmd: "rpcs3_web_spu_direct_mfc_cmd", spu_exec_mfc_cmd_saveable: "rpcs3_web_spu_direct_mfc_cmd_saveable",
   spu_read_channel: "rpcs3_web_spu_direct_read_channel", spu_read_channel_count: "rpcs3_web_spu_direct_read_channel_count",
   spu_read_in_mbox: "rpcs3_web_spu_direct_read_in_mbox", spu_read_decrementer: "rpcs3_web_spu_direct_read_decrementer",
-  spu_read_events: "rpcs3_web_spu_direct_read_events", spu_get_events: "rpcs3_web_spu_direct_get_events",
+  spu_read_events: "rpcs3_web_spu_direct_read_events",
+  spu_read_events_committed: "rpcs3_web_spu_direct_read_events",
+  spu_get_events: "rpcs3_web_spu_direct_get_events",
   spu_write_channel: "rpcs3_web_spu_direct_write_channel", spu_list_unstall: "rpcs3_web_spu_direct_list_unstall",
   spu_check_interrupts: "rpcs3_web_spu_direct_check_interrupts", spu_syscall: "rpcs3_web_spu_direct_syscall",
   spu_unknown: "rpcs3_web_spu_direct_unknown", spu_web_fatal: "rpcs3_web_spu_direct_fatal", spu_memcpy: "rpcs3_web_spu_direct_memcpy",
@@ -293,6 +305,12 @@ function rpcs3InstantiatePpuSide(module, elemBase, memoryBase, importsTable, tab
   };
   if (importsTable) env.__indirect_function_table = table;
   for (const imported of WebAssembly.Module.imports(module)) {
+    if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_store_metadata") {
+      const address = wasmExports["rpcs3_web_vm_store_metadata_address"]?.() >>> 0;
+      if (!address) throw new Error("PPU module requires inline guest-store metadata from the runtime");
+      guestPages.__rpcs3_web_store_metadata = new WebAssembly.Global({ value: "i32", mutable: true }, address);
+      continue;
+    }
     if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_guest_pages") {
       const address = wasmExports["rpcs3_web_vm_page_table_address"]?.() >>> 0;
       if (!address) throw new Error("PPU module requires a guest page table from the runtime");
@@ -495,7 +513,7 @@ Module["rpcs3PrepareGpu"] = (canvas, flagAddress, capture, presentationYield = "
     if (!data) return;
     if (data.rpcs3GpuPong && !sentCanvas) {
       sentCanvas = true;
-      worker.postMessage({ rpcs3PrepareGpu: { canvas, capture, presentationYield, bindGroupCache } }, [canvas]);
+      worker.postMessage({ rpcs3PrepareGpu: { canvas, capture, presentationYield, bindGroupCache } }, canvas.headless ? [] : [canvas]);
     } else if (data.rpcs3GpuReady) {
       clearTimeout(deadline);
       Module["__rpcs3GpuWorker"] = worker;
@@ -506,6 +524,8 @@ Module["rpcs3PrepareGpu"] = (canvas, flagAddress, capture, presentationYield = "
       reject(new Error(data.rpcs3GpuError));
     } else if (data.rpcs3Capture && Module["rpcs3OnCapture"]) {
       Module["rpcs3OnCapture"](data);
+    } else if (data.rpcs3FrameHash && Module["rpcs3OnFrameHash"]) {
+      Module["rpcs3OnFrameHash"](data.rpcs3FrameHash);
     } else if (data.rpcs3Present && Module["rpcs3OnPresent"]) {
       Module["rpcs3OnPresent"](data);
     } else if (data.rpcs3Presented !== undefined && Module["rpcs3OnPresented"]) {
@@ -653,6 +673,7 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
       } else {
         self.__rpcs3YieldPresentation = () => new Promise((resolve) => setTimeout(resolve, 0));
       }
+      if (canvas.headless) await self.rpcs3InstallDesktopGpu();
       if (!("gpu" in navigator)) throw new Error("navigator.gpu is unavailable in this worker");
       let adapter = null;
       for (let attempt = 0; attempt < 5 && !adapter; attempt++) {
@@ -685,8 +706,10 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
       const coreIndex = corePath.indexOf("/core/");
       const translatorUrl = coreIndex >= 0 ? new URL(corePath.slice(0, coreIndex) + "/rpcs3-webgpu-renderer.mjs", coreUrl) : new URL("../rpcs3-webgpu-renderer.mjs", coreUrl);
       self.__rpcs3Translator = await import(translatorUrl.href);
-      if (!Module["specialHTMLTargets"]) throw new Error("specialHTMLTargets is not exported to the worker");
-      Module["specialHTMLTargets"]["#rpcs3-canvas"] = canvas;
+      if (!canvas.headless) {
+        if (!Module["specialHTMLTargets"]) throw new Error("specialHTMLTargets is not exported to the worker");
+        Module["specialHTMLTargets"]["#rpcs3-canvas"] = canvas;
+      }
       const info = adapter.info || {};
       self.postMessage({ rpcs3GpuReady: { bindGroupCache, presentationYield, vendor: info.vendor, architecture: info.architecture, description: info.description, width: canvas.width, height: canvas.height, features: requiredFeatures } });
     })().catch((error) => self.postMessage({ rpcs3GpuError: String(error && error.stack ? error.stack : error) }));
@@ -695,6 +718,10 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
     for (const key of Object.keys(handlers)) {
       const load = event.data && event.data[key];
       if (!load) continue;
+      if (key === "rpcs3SpuAot") {
+        self.__rpcs3SpuWgslLoad = load.wgsl;
+        self.__rpcs3SpuWgslDispatch = undefined;
+      }
       const handler = handlers[key];
       if (self[handler.base] === load.tableBase) {
         self.postMessage({ [`${key}Ready`]: 0 });

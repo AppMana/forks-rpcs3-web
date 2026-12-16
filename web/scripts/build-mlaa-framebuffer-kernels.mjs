@@ -1,0 +1,45 @@
+import { createHash } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { compileMlaaParallelPairingToWgsl, compileSpuLeafToWgsl } from "../public/rpcs3-spu-wgsl.mjs";
+
+const args = process.argv.slice(2);
+const collapseSelfLoops = !args.includes("--dispatch-loops");
+const [imagePath, output, pairWorkgroupSize] = args.filter(arg => arg !== "--dispatch-loops");
+if (!imagePath || !output) {
+  throw new Error("usage: build-mlaa-framebuffer-kernels.mjs LOCAL_STORE OUTPUT.json [PAIR_WORKGROUP_SIZE] [--dispatch-loops]");
+}
+const capture = await readFile(imagePath);
+if (capture.length !== 0x40000 && capture.length !== 0x80000) {
+  throw new Error("expected a 256 KiB offline SPU image or paired entry/return capture");
+}
+const image = capture.subarray(0, 0x40000);
+const words = Uint32Array.from({ length: image.length / 4 }, (_, index) => image.readUInt32BE(index * 4));
+// Read-only SDK masks and indexed shuffle tables. Pixel and candidate storage
+// are supplied by the renderer at dispatch time.
+const constantsAddress = 0xb400;
+const constantsEnd = 0xbb00;
+const entries = { edges: 0x6f00, runs: 0x7820, shape: 0x7c00, pair: 0x8610 };
+// Each stage receives SDK argument registers. Later stages consume local-store
+// output and, for the run scan and pairer, the returned end pointers in r3.
+const lastArgument = { edges: 8, runs: 16, shape: 17, pair: 10 };
+const kernels = Object.fromEntries(Object.entries(entries).map(([stage, pc]) => [
+  stage, compileSpuLeafToWgsl(pc, words, {
+    batched: true,
+    skipCompleted: stage === "pair",
+    registerInputs: [0, ...Array.from({ length: lastArgument[stage] - 2 }, (_, index) => index + 3)],
+    registerOutputs: stage === "runs" || stage === "pair" ? [3] : [],
+  }),
+]));
+kernels.parallelPair = compileMlaaParallelPairingToWgsl(words, {
+  workgroupSize: pairWorkgroupSize === undefined ? undefined : Number(pairWorkgroupSize),
+  collapseSelfLoops,
+});
+const constants = [...words.subarray(constantsAddress / 4, constantsEnd / 4)];
+const programHash = createHash("sha256")
+  .update(image.subarray(0x6f00, 0x9070))
+  .update(image.subarray(constantsAddress, constantsEnd))
+  .digest("hex");
+await writeFile(output, JSON.stringify({
+  version: 1, kind: "mlaa-framebuffer", programHash, kernels, constantsAddress, constants,
+}) + "\n");
+console.log(`MLAA framebuffer bundle: ${Object.keys(kernels).length} kernels, ${constants.length} constant words`);

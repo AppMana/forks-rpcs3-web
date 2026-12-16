@@ -1,4 +1,19 @@
-import { existsSync } from "node:fs";
+import { existsSync, statfsSync } from "node:fs";
+
+// Playwright normally puts Chrome shared buffers in the temporary directory.
+// For Linux checkpoint diagnostics, allow /dev/shm when it has room for a
+// 4 GiB wasm32 memory plus another 4 GiB of headroom for Chrome and the GPU.
+export function useChromeShm({ checkpoint, override, platform = process.platform, statfs = statfsSync }) {
+  if (platform !== "linux") return false;
+  if (override !== undefined) return override === "1";
+  if (!checkpoint) return false;
+  try {
+    const { bsize, bavail } = statfs("/dev/shm");
+    return bsize * bavail >= 8 * 1024 ** 3;
+  } catch {
+    return false;
+  }
+}
 
 const NVIDIA_VULKAN_ICD = "/usr/share/vulkan/icd.d/nvidia_icd.json";
 if (!process.env.VK_ICD_FILENAMES && existsSync(NVIDIA_VULKAN_ICD)) {

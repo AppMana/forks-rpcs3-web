@@ -10,7 +10,7 @@ export function framePhaseWindow(report, from, to) {
   // phases precede the requested window and must not enter its denominator.
   const intervals=samples.slice(1);
   const phases={};
-  for (const name of ['submit','present','limiter','fifoIdle','draw','drawSetup','drawTextures','drawProgram','drawClause','drawVertex','drawUniform','drawBind','drawEncode','drawEnd']) {
+  for (const name of ['submit','submitUploads','submitCommands','submitFinish','submitQueue','present','limiter','fifoIdle','fifoEmpty','fifoSpin','fifoNop','fifoPutWait','fifoCommandWait','fifoNotifiedWait','fifoReadyAfterTimeout','semaphoreWait','flipSemaphoreWait','semaphoreNotifiedWait','semaphoreTimeoutWait','semaphoreReadyAfterTimeout','draw','drawSetup','drawTextures','drawProgram','drawClause','drawVertex','drawUniform','drawBind','drawEncode','drawEnd']) {
     const values=intervals.map(s=>s.phasesUs?.[name]);
     phases[name]=values.every(v=>Number.isFinite(v)&&v>=0)?{
       meanMs:values.reduce((a,b)=>a+b,0)/values.length/1000,
@@ -19,5 +19,5 @@ export function framePhaseWindow(report, from, to) {
     }:null;
   }
   return{from,to,frames:to-from,durationMs,phases,
-    accounting:'RSX-thread wall scopes: host submit, presentation/capture/yield, explicit frame-limiter wait, and FIFO idle intervals split at flip boundaries (including configured wake delay). Draw includes setup and its vertex/uniform/bind/encode child stages; uniform includes index staging, encode includes pipeline lookup. Detailed clocks perturb per-draw costs. Scopes may overlap when a deferred flip is serviced during FIFO idle; do not sum them. Not GPU timestamps or CPU time. Uninstrumented time includes command generation, guest waits and other execution.'};
+    accounting:'RSX-thread wall scopes: host submit (including uploads and command finalization), presentation/capture/yield, explicit frame-limiter wait, and FIFO idle intervals split at flip boundaries (including configured wake delay). Draw includes setup and its vertex/uniform/bind/encode child stages; uniform includes index staging, encode includes pipeline lookup. Detailed clocks perturb per-draw costs. Scopes may overlap when a deferred flip is serviced during FIFO idle; do not sum them. Not GPU timestamps or CPU time. Uninstrumented time includes command generation, guest waits and other execution.'};
 }

@@ -140,6 +140,7 @@ function updateStatus(frame) {
     compilation: frame.spuLlvm && {
       compileMs: frame.spuLlvm.compileMs,
       ppuInlineReads: frame.spuLlvm.policy?.ppuInlineReads,
+      ppuInlineWrites: frame.spuLlvm.policy?.ppuInlineWrites,
       compilerUrl: frame.spuLlvm.policy?.moduleUrl,
       queued: frame.spuLlvm.queued,
       spuRequested: frame.spuLlvm.spu?.requested,
@@ -177,6 +178,7 @@ function updateStatus(frame) {
     ppuAotBlocks: frame.ppuAotTable?.blocks,
     ppuAotDispatches: frame.ppuAotTable?.dispatches,
     spuAotPrograms: frame.spuAotTable?.programs,
+    spuMlaaDispatches: frame.spuAotTable?.mlaaDispatches,
     // What the backend did with the draws it was given: a draw it skipped or could not translate is
     // geometry that is simply absent from the frame
     backend: frame.directStats,
@@ -256,8 +258,14 @@ async function start() {
     ppuFailClosed: search.has("ppuFailClosed") ? search.get("ppuFailClosed") !== "0" : undefined,
     spuLlvmWorkers: Number(search.get("spuLlvmWorkers")) || undefined,
     ppuAotBundle: localAotDisabled ? null : search.get("ppuAot") ?? undefined,
+    ppuInlineWrites: search.has("ppuInlineWrites") ? search.get("ppuInlineWrites") === "1" : undefined,
+    accurateSpuDma: search.has("accurateSpuDma") ? search.get("accurateSpuDma") === "1" : undefined,
+    strictAot: search.has("strictAot") ? search.get("strictAot") === "1" : undefined,
+    prxAotIndex: localAotDisabled ? null : search.get("prxAotIndex") ?? undefined,
     ppuBatchedDiagnostics: search.get("ppuBatchedDiagnostics") !== "0",
     spuAotBundle: localAotDisabled ? null : search.get("spuAot") ?? undefined,
+    spuMlaaMode: search.get("spuMlaaMode") ?? undefined,
+    directSubmitDraws: search.has("directSubmitDraws") ? Number(search.get("directSubmitDraws")) : undefined,
     clockScale: Number(search.get("clockScale")) || (introSkip ? introSkipScale : 100),
     suspending: search.get("core") === "release" || search.get("core") === "profile" ? false : undefined,
     coreUrl: search.has("core") ? `./core/${search.get("core") === "release" ? "" : search.get("core") + "/"}rpcs3-web.mjs` : undefined,
@@ -294,6 +302,13 @@ async function start() {
       console.error(`[rpcs3 worker error] ${event.data.error}`);
       return;
     }
+    if (event.data?.frameTimings) {
+      const batch = event.data.frameTimings.frames;
+      const available = Math.max(0, benchmarkLimit - flipTimings.length);
+      flipTimings.push(...batch.slice(0, available));
+      retainedTimingDrops += Math.max(0, batch.length - available);
+      timingDrops = event.data.frameTimings.dropped;
+    }
     if (event.data?.type === "runtime-progress") {
       currentStatus = {
         ...currentStatus,
@@ -304,13 +319,6 @@ async function start() {
         threads: event.data.threads || currentStatus.threads,
       };
       return;
-    }
-    if (event.data?.frameTimings) {
-      const batch = event.data.frameTimings.frames;
-      const available = Math.max(0, benchmarkLimit - flipTimings.length);
-      flipTimings.push(...batch.slice(0, available));
-      retainedTimingDrops += Math.max(0, batch.length - available);
-      timingDrops = event.data.frameTimings.dropped;
     }
     if (event.data?.type === "runtime-capture") {
       // Preserve a real-pixel snapshot (the suspending core's transferred OffscreenCanvas is not
@@ -368,10 +376,18 @@ async function start() {
     packetTimeoutMs: 300_000,
     recordInputs: true,
     benchmark: search.has("benchmark"),
+    frameTiming: search.get("frameTiming") === "1",
     spuDispatchCache: search.get("spuDispatchCache") !== "0",
     spuExecutionSlices: search.get("spuExecutionSlices") !== "0",
+    spuAotRegions: search.get("spuAotRegions") !== "0",
+    spuWgsl: search.get("spuWgsl") === "1",
+    spuMlaaMode: options.spuMlaaMode,
+    directSubmitDraws: options.directSubmitDraws,
+    accurateSpuDma: options.accurateSpuDma,
+    spuWgslMinPrefix: search.has("spuWgslMinPrefix") ? Number(search.get("spuWgslMinPrefix")) : undefined,
     ppuReturnDispatch: search.get("ppuReturnDispatch") === "1",
     ppuInlineReads: search.get("ppuInlineReads") === "1",
+    ppuInlineWrites: options.ppuInlineWrites === true,
     bindGroupCache: search.get("bindGroupCache") !== "0",
     presentationYield: search.get("presentationYield") ?? "message",
     // Snapshot periodically in benchmark mode (or every frame when ?capture is explicit) so the

@@ -191,6 +191,8 @@ export async function createLlvmCompilerPool({
   recompTimeoutMs = 300_000,
   recompMaxBlocksPerShard = 2048,
   firmwareWasmIndexUrl,
+  prebuiltOnly = false,
+  onPrebuiltError = () => {},
   spu = true,
   ppu = false,
   autoRecomp = false,
@@ -210,6 +212,7 @@ export async function createLlvmCompilerPool({
     modulesCompiled: 0,
     modulesCached: 0,
     firmwareLinked: 0,
+    spursTasksetResourcesSubmitted: 0,
     modulesFailed: 0,
     shardsCompiled: 0,
     blocksRegistered: 0,
@@ -609,17 +612,93 @@ export async function createLlvmCompilerPool({
   };
 
   const [db, firmwareIndex] = await Promise.all([
-    warmMemoryCacheFromIdb(),
+    prebuiltOnly ? null : warmMemoryCacheFromIdb(),
     loadFirmwareWasmIndex(),
-    ...Array.from({ length: workers }, (_, i) => spawn(i)),
+    ...Array.from({ length: prebuiltOnly ? 0 : workers }, (_, i) => spawn(i)),
   ]);
+  if (prebuiltOnly) {
+    if (!firmwareIndex?.modules) {
+      throw new Error(`Strict AOT requires a compatible relocatable PPU index (${resolvedFwIndexUrl} could not be loaded)`);
+    }
+    const expectedPolicy = {
+      semanticsVersion: ppuCodegenVersion,
+      returnDispatch: ppuReturnDispatch,
+      inlineReads: ppuInlineReads,
+      inlineWrites: ppuInlineWrites,
+      ...(ppuInlineWrites ? { inlineStoreAbi: 1 } : {}),
+      wasmRegions,
+    };
+    const mismatches = Object.entries(expectedPolicy)
+      .filter(([key, expected]) => firmwareIndex.codegen?.[key] !== expected)
+      .map(([key, expected]) => `${key}: expected ${expected}, got ${firmwareIndex.codegen?.[key]}`);
+    if (mismatches.length) {
+      throw new Error(`Strict AOT requires a compatible relocatable PPU index (${mismatches.join(", ")})`);
+    }
+  }
   cacheDb = db;
+  const prebuiltFirmwareBySha1 = prebuiltOnly
+    ? new Map(Object.entries(firmwareIndex.modules).map(([key, entry]) => [entry?.sha1 ?? key, entry]))
+    : null;
   const fwCount = firmwareIndex?.modules ? Object.keys(firmwareIndex.modules).length : 0;
   log(`LLVM compiler pool: ${state.workers} compiler workers ready (${[autoRecomp ? "RECOMP" : null, spu ? "SPU" : null, ppu ? "PPU" : null].filter(Boolean).join(" + ") || "idle"}, ${memoryModuleCache.size} cached entries, ${fwCount} precompiled firmware .wasm libraries)`);
+
+  const failPrebuilt = (message) => {
+    recompState.modulesFailed += 1;
+    log(message);
+    module.ccall("rpcs3_web_recomp_slot_finish", null, ["number"], [0]);
+    onPrebuiltError(message);
+  };
 
   const linkFirmwareWasmModule = async ({ name, sha1, seg0, recompKey, fwEntry, fallbackPs3rBytes }) => {
     const t0 = performance.now();
     try {
+      const taskset = prebuiltOnly && fwEntry.firmwareResources?.spursTaskset;
+      const finishResources = module._rpcs3_web_recomp_slot_finish_spurs ?? module._rpcs3_web_recomp_slot_finish_spurs_taskset;
+      const stageInitialization = module._rpcs3_web_recomp_slot_stage_spurs_init;
+      let spursLink;
+      let initializationLink;
+      if (taskset && typeof finishResources === "function") {
+        spursLink = [taskset.policySize];
+        for (const ref of [taskset.policyModule, taskset.workloadClass, taskset.shutdownCallback, taskset.exceptionCallback]) {
+          spursLink.push(ref?.segment, ref?.offset);
+        }
+        if (taskset.exitCodeProgram !== undefined || taskset.exitCodeSize !== undefined) {
+          spursLink.push(taskset.exitCodeSize, taskset.exitCodeProgram?.segment, taskset.exitCodeProgram?.offset);
+        } else {
+          spursLink.push(0, 0, 0);
+        }
+        if (module._rpcs3_web_recomp_slot_finish_spurs) {
+          const job = fwEntry.firmwareResources.spursJobChain;
+          if (job) {
+            spursLink.push(job.policySize);
+            for (const ref of [job.policyModule, job.workloadClass, job.exceptionCallback]) {
+              spursLink.push(ref?.segment, ref?.offset);
+            }
+          } else {
+            spursLink.push(0, 0, 0, 0, 0, 0, 0);
+          }
+        }
+        if (!spursLink.every((value) => Number.isInteger(value) && value >= 0 && value <= 0xffffffff)) {
+          throw new Error("Invalid SPURS firmware resource references");
+        }
+        const init = fwEntry.firmwareResources.spursInitialization;
+        if (init && typeof stageInitialization === "function") {
+          initializationLink = [init.policySize];
+          for (const ref of [init.systemWorkload, init.kernel1, init.kernel2, init.handler, init.eventHelper, init.defaultSystemWorkload]) {
+            initializationLink.push(ref?.segment, ref?.offset);
+          }
+          if (init.defaultSystemWorkloadId || init.stopDefaultSystemWorkload) {
+            for (const ref of [init.defaultSystemWorkloadId, init.stopDefaultSystemWorkload]) {
+              initializationLink.push(ref?.segment, ref?.offset);
+            }
+          } else {
+            initializationLink.push(0, 0, 0, 0);
+          }
+          if (!initializationLink.every((value) => Number.isInteger(value) && value >= 0 && value <= 0xffffffff)) {
+            throw new Error("Invalid SPURS initialization resource references");
+          }
+        }
+      }
       const parts = await Promise.all((fwEntry.parts ?? []).map((p) => loadFirmwarePart(p.file)));
       let regBlocks = 0;
       let regBytes = 0;
@@ -629,25 +708,39 @@ export async function createLlvmCompilerPool({
           relocatedPairs[i] = (part.relPairs[i] + seg0) >>> 0;
           relocatedPairs[i + 1] = part.relPairs[i + 1] >>> 0;
         }
-        registerRecompShard({
+        const registered = registerRecompShard({
           wasm: part.wasm,
           bytes: part.bytes,
           info: part.info,
           importsTable: part.importsTable,
           pairs: relocatedPairs,
         }, seg0);
+        if (prebuiltOnly && !registered) {
+          throw new Error(`Failed to register a shard for ${name}`);
+        }
         regBlocks += relocatedPairs.length >>> 1;
         regBytes += part.bytes.byteLength >>> 0;
       }
-      recompState.modulesCompiled += 1;
+      if (initializationLink && !stageInitialization(...initializationLink)) {
+        throw new Error("Failed to stage SPURS initialization resources");
+      }
+      if (spursLink && !finishResources(...spursLink)) {
+        throw new Error("Failed to publish SPURS firmware resource references");
+      }
+      if (spursLink) recompState.spursTasksetResourcesSubmitted += 1;
+      if (!prebuiltOnly) recompState.modulesCompiled += 1;
       recompState.firmwareLinked += 1;
-      recompState.shardsCompiled += parts.length;
+      if (!prebuiltOnly) recompState.shardsCompiled += parts.length;
       recompState.blocksRegistered += regBlocks;
       recompState.hleCallsLowered += fwEntry.hleCalls >>> 0;
       recompState.bytes += regBytes;
       log(`FIRMWARE-WASM linked '${name}' at seg0=0x${seg0.toString(16)}: ${regBlocks} blocks in ${parts.length} shared .wasm assemblies (${(regBytes / 1024).toFixed(1)} KiB, ${(performance.now() - t0).toFixed(1)} ms)`);
-      module.ccall("rpcs3_web_recomp_slot_finish", null, ["number"], [1]);
+      if (!spursLink) module.ccall("rpcs3_web_recomp_slot_finish", null, ["number"], [1]);
     } catch (err) {
+      if (prebuiltOnly) {
+        failPrebuilt(`PPU prebuilt link failed for '${name}': ${err}`);
+        return;
+      }
       log(`FIRMWARE-WASM link fallback to live recomp for '${name}': ${err}`);
       state.queue.unshift({
         id: ++recompJobSeq,
@@ -665,7 +758,7 @@ export async function createLlvmCompilerPool({
   };
 
   const pump = () => {
-    if (autoRecomp && typeof module._rpcs3_web_recomp_poll === "function") {
+    if ((autoRecomp || prebuiltOnly) && typeof module._rpcs3_web_recomp_poll === "function") {
       if (module._rpcs3_web_recomp_poll() >= 0) {
         const ptr = module._rpcs3_web_recomp_slot_data() >>> 0;
         const sz = module._rpcs3_web_recomp_slot_size() >>> 0;
@@ -679,6 +772,16 @@ export async function createLlvmCompilerPool({
       // independently of the runtime policy exposed through ppuPolicyTag.
       const recompKey = `recomp-v17:${sha1}:0x${seg0.toString(16)}:${ppuPolicyTag}`;
         recompState.modulesRequested += 1;
+
+        if (prebuiltOnly) {
+          const entry = prebuiltFirmwareBySha1.get(sha1);
+          if (entry?.parts?.length) {
+            void linkFirmwareWasmModule({ name, sha1, seg0, fwEntry: entry });
+          } else {
+            failPrebuilt(`PPU prebuilt PRX missing for '${name}' (sha1=${sha1})`);
+          }
+          return;
+        }
 
         const cached = lookupCachedEntry(recompKey);
         if (cached && cached.recompBundle === true && Array.isArray(cached.parts) && cached.parts.length > 0) {

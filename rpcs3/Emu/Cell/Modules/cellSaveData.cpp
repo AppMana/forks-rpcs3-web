@@ -2748,8 +2748,8 @@ void cellSysutil_SaveData_init()
 	REG_FUNC(cellSysutil, cellSaveDataFixedLoad);
 	REG_FUNC(cellSysutil, cellSaveDataFixedSave);
 
-	REG_FUNC(cellSysutil, cellSaveDataUserListLoad);
-	REG_FUNC(cellSysutil, cellSaveDataUserListSave);
+	REG_FUNC(cellSysutil, cellSaveDataUserListLoad).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellSysutil, cellSaveDataUserListSave).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellSysutil, cellSaveDataListLoad2);
 	REG_FUNC(cellSysutil, cellSaveDataListSave2);
 	REG_FUNC(cellSysutil, cellSaveDataListLoad);
@@ -2760,8 +2760,8 @@ void cellSysutil_SaveData_init()
 	REG_FUNC(cellSysutil, cellSaveDataListAutoLoad);
 	REG_FUNC(cellSysutil, cellSaveDataListAutoSave);
 
-	REG_FUNC(cellSysutil, cellSaveDataUserAutoLoad);
-	REG_FUNC(cellSysutil, cellSaveDataUserAutoSave);
+	REG_FUNC(cellSysutil, cellSaveDataUserAutoLoad).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellSysutil, cellSaveDataUserAutoSave).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellSysutil, cellSaveDataAutoLoad2);
 	REG_FUNC(cellSysutil, cellSaveDataAutoSave2);
 	REG_FUNC(cellSysutil, cellSaveDataAutoLoad);

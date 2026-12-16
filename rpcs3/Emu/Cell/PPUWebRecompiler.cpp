@@ -17,6 +17,7 @@
 #include <chrono>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -316,8 +317,13 @@ extern void ppu_web_jit_register_module(const ppu_module<lv2_obj>& info)
 		ppu_web_jit_mark_entry(addr);
 	}
 
-	ppu_web_jit_start();
-	ppu_log.notice("PPU JIT tier: %u blocks of '%s' are compilable", ::size32(added), info.name);
+	// Module compilation also uses the block catalogue. Only the optional
+	// per-block JIT submits requests to this worker.
+	if (g_ppu_web_jit_enabled)
+	{
+		ppu_web_jit_start();
+	}
+	ppu_log.notice("PPU web compilation: %u blocks of '%s' are compilable", ::size32(added), info.name);
 }
 
 // Module thread: next ready slot (taken), -1 when none
@@ -624,8 +630,15 @@ static bool ppu_web_jit_compile(u32 addr)
 // Fail-closed dispatch uses this entry to suspend the guest thread until the
 // requested function/block has been compiled. No PPU instruction executes while
 // the compiler worker is busy.
+extern atomic_t<bool> g_web_strict_aot;
+
 extern bool ppu_web_jit_compile_sync(u32 addr)
 {
+	if (g_web_strict_aot)
+	{
+		return false;
+	}
+
 	std::call_once(g_ppu_web_jit_requests_once,
 		[] { g_ppu_web_jit_requests = new ppu_web_jit_request[ppu_web_jit_slots]; });
 
@@ -746,6 +759,137 @@ extern void ppu_web_set_page_seg0(u32 page_idx, u32 seg0);
 
 namespace
 {
+	struct ppu_web_prx_reference
+	{
+		u32 segment;
+		u32 offset;
+	};
+
+	struct ppu_web_spurs_init_link
+	{
+		ppu_web_prx_reference system;
+		u32 system_size;
+		ppu_web_prx_reference kernel1;
+		ppu_web_prx_reference kernel2;
+		ppu_web_prx_reference handler;
+		ppu_web_prx_reference event_helper;
+		ppu_web_prx_reference default_system;
+		ppu_web_prx_reference default_system_id;
+		ppu_web_prx_reference stop_default_system;
+	};
+
+	struct ppu_web_spurs_link
+	{
+		ppu_web_prx_reference policy;
+		u32 policy_size;
+		ppu_web_prx_reference workload_class;
+		ppu_web_prx_reference shutdown_callback;
+		ppu_web_prx_reference exception_callback;
+		ppu_web_prx_reference exit_code;
+		u32 exit_code_size;
+		ppu_web_prx_reference job_policy;
+		u32 job_policy_size;
+		ppu_web_prx_reference job_workload_class;
+		ppu_web_prx_reference job_exception_callback;
+	};
+
+	ppu_spurs_firmware_resources bind_spurs_resources(const ppu_module<lv2_obj>& info, const ppu_web_spurs_link& link,
+		const std::optional<ppu_web_spurs_init_link>& init)
+	{
+		const auto resolve = [&](ppu_web_prx_reference ref, u32 size, bool writable = false) -> u32
+		{
+			if (ref.segment >= info.segs.size())
+				return 0;
+			const auto& segment = info.segs[ref.segment];
+			if ((writable && !(segment.flags & 2)) || u64{ref.offset} + size > (writable ? segment.size : segment.filesz)
+				|| u64{segment.addr} + ref.offset + size > (u64{1} << 32))
+				return 0;
+			return segment.addr + ref.offset;
+		};
+
+		const auto callback_toc = [&](u32 addr) -> u32
+		{
+			const auto* opd = addr && !(addr & 3) ? info.get_ptr<u32>(addr, 8) : nullptr;
+			if (!opd)
+				return 0;
+			const u32 pc = opd[0];
+			for (const auto& segment : info.segs)
+			{
+				if ((segment.flags & 1) && !(pc & 3) && pc >= segment.addr && u64{pc - segment.addr} + 4 <= segment.filesz)
+					return opd[1];
+			}
+			return 0;
+		};
+
+		constexpr char taskset_class[] = "taskset";
+		const u32 policy = resolve(link.policy, link.policy_size);
+		const u32 name = resolve(link.workload_class, sizeof(taskset_class));
+		const u32 shutdown = resolve(link.shutdown_callback, 8);
+		const u32 exception = resolve(link.exception_callback, 8);
+		const auto* class_bytes = name ? info.get_ptr<char>(name, sizeof(taskset_class)) : nullptr;
+		if (link.policy_size != 0x1e40 || !policy || (policy & 15))
+			fmt::throw_exception("PPU AOT: invalid SPURS taskset policy image in '%s' (address=0x%x, size=0x%x)", info.name, policy, link.policy_size);
+		if (!class_bytes || std::memcmp(class_bytes, taskset_class, sizeof(taskset_class)) != 0)
+			fmt::throw_exception("PPU AOT: invalid SPURS taskset workload class in '%s' (address=0x%x)", info.name, name);
+		const u32 shutdown_toc = callback_toc(shutdown);
+		const u32 exception_toc = callback_toc(exception);
+		if (!shutdown_toc || shutdown_toc != exception_toc)
+			fmt::throw_exception("PPU AOT: invalid SPURS taskset callback descriptors in '%s' (shutdown=0x%x, TOC=0x%x, exception=0x%x, TOC=0x%x)",
+				info.name, shutdown, shutdown_toc, exception, exception_toc);
+
+		u32 exit_code = 0;
+		if (link.exit_code_size)
+		{
+			exit_code = resolve(link.exit_code, utils::align<u32>(link.exit_code_size, 128));
+			if (link.exit_code_size != 0x710 || !exit_code || (exit_code & 127))
+				fmt::throw_exception("PPU AOT: invalid SPURS exit-code program in '%s'", info.name);
+		}
+		ppu_spurs_firmware_resources resources{policy, link.policy_size, name, shutdown, exception, exit_code, link.exit_code_size};
+		if (link.job_policy_size)
+		{
+			constexpr char job_class[] = "JobChain";
+			resources.job_policy_module = resolve(link.job_policy, link.job_policy_size);
+			resources.job_policy_size = link.job_policy_size;
+			resources.job_workload_class = resolve(link.job_workload_class, sizeof(job_class));
+			resources.job_exception_callback = resolve(link.job_exception_callback, 8);
+			const auto* job_name = resources.job_workload_class ? info.get_ptr<char>(resources.job_workload_class, sizeof(job_class)) : nullptr;
+			if (link.job_policy_size != 0x3e80 || !resources.job_policy_module || (resources.job_policy_module & 127)
+				|| !job_name || std::memcmp(job_name, job_class, sizeof(job_class)) != 0
+				|| callback_toc(resources.job_exception_callback) != exception_toc)
+				fmt::throw_exception("PPU AOT: invalid SPURS job-chain resources in '%s'", info.name);
+		}
+		if (init)
+		{
+			resources.system_workload = resolve(init->system, init->system_size);
+			resources.system_workload_size = init->system_size;
+			resources.kernel1 = resolve(init->kernel1, 52);
+			resources.kernel2 = resolve(init->kernel2, 52);
+			resources.handler_entry = resolve(init->handler, 8);
+			resources.event_helper_entry = resolve(init->event_helper, 8);
+			resources.default_system_workload_pc = resolve(init->default_system, 4);
+			resources.toc = exception_toc;
+			if (init->stop_default_system.segment || init->stop_default_system.offset)
+			{
+				resources.default_system_workload_id = resolve(init->default_system_id, 4, true);
+				resources.stop_default_system_workload_pc = resolve(init->stop_default_system, 4);
+				if (!resources.default_system_workload_id || !resources.stop_default_system_workload_pc
+					|| !(info.segs[init->stop_default_system.segment].flags & 1))
+					fmt::throw_exception("PPU AOT: invalid SPURS finalization resources in '%s'", info.name);
+			}
+			const auto is_elf = [&](u32 addr)
+			{
+				const auto* magic = addr && !(addr & 3) ? info.get_ptr<u32>(addr, 4) : nullptr;
+				return magic && *magic == 0x7f454c46;
+			};
+			if (init->system_size != 0x2200 || !resources.system_workload || (resources.system_workload & 127)
+				|| !is_elf(resources.kernel1) || !is_elf(resources.kernel2) || !resources.default_system_workload_pc
+				|| !(info.segs[init->default_system.segment].flags & 1)
+				|| callback_toc(resources.handler_entry) != exception_toc || callback_toc(resources.event_helper_entry) != exception_toc)
+				fmt::throw_exception("PPU AOT: invalid SPURS initialization resources in '%s'", info.name);
+		}
+		return resources;
+	}
+
 	struct ppu_web_recomp_module_request
 	{
 		atomic_t<u32> state{0}; // 0 free, 1 filling, 2 ready, 3 taken by host, 4 done, 5 failed
@@ -754,6 +898,8 @@ namespace
 		u32 seg0_addr = 0;
 		u32 is_firmware_sprx = 0;
 		std::vector<u8> ps3r_bytes;
+		std::optional<ppu_web_spurs_link> spurs_resources;
+		std::optional<ppu_web_spurs_init_link> spurs_init;
 	};
 
 	std::mutex g_ppu_web_recomp_submit_mutex;
@@ -777,7 +923,9 @@ extern u32 ppu_web_auto_recomp_enabled()
 
 extern void ppu_web_recomp_module_sync(const ppu_module<lv2_obj>& info)
 {
-	if (!g_ppu_web_auto_recomp_enabled.load() || info.segs.empty() || !info.segs[0].size || !info.segs[0].ptr)
+	const bool prebuilt_only = g_web_strict_aot;
+	if (!g_ppu_web_auto_recomp_enabled.load() || (prebuilt_only && !info.is_relocatable)
+		|| info.segs.empty() || !info.segs[0].size || !info.segs[0].ptr)
 	{
 		return;
 	}
@@ -812,20 +960,27 @@ extern void ppu_web_recomp_module_sync(const ppu_module<lv2_obj>& info)
 
 	ps3recomp::ModuleDescriptor desc;
 	std::string err;
-	if (!ps3recomp::extract_from_loaded_module(info, desc, err))
+	if (!prebuilt_only && !ps3recomp::extract_from_loaded_module(info, desc, err))
 	{
 		ppu_log.error("PPU auto-recomp: failed to extract '%s': %s", info.name, err);
 		return;
 	}
 
 	const bool is_fw_sprx = info.is_relocatable && (info.path.find("sys/external/") != std::string::npos);
-	auto serialized = ps3recomp::serialize_descriptor_binary(desc);
+	if (prebuilt_only)
+	{
+		desc.name = info.name;
+		for (u8 byte : info.sha1) desc.sha1_hex += fmt::format("%02x", byte);
+	}
+	auto serialized = prebuilt_only ? std::vector<u8>{} : ps3recomp::serialize_descriptor_binary(desc);
 	g_ppu_web_recomp_slot.state.store(1);
 	g_ppu_web_recomp_slot.name = desc.name;
 	g_ppu_web_recomp_slot.sha1_hex = desc.sha1_hex;
 	g_ppu_web_recomp_slot.seg0_addr = seg0_start;
 	g_ppu_web_recomp_slot.is_firmware_sprx = is_fw_sprx ? 1u : 0u;
 	g_ppu_web_recomp_slot.ps3r_bytes = std::move(serialized);
+	g_ppu_web_recomp_slot.spurs_resources.reset();
+	g_ppu_web_recomp_slot.spurs_init.reset();
 	g_ppu_web_recomp_slot.state.store(2);
 
 	ppu_log.notice("PPU auto-recomp: queued whole-module recompilation of '%s' (seg0=0x%x..0x%x, stubs=%zu)",
@@ -849,14 +1004,29 @@ extern void ppu_web_recomp_module_sync(const ppu_module<lv2_obj>& info)
 	}
 
 	const bool ok = g_ppu_web_recomp_slot.state.load() == 4;
+	const auto spurs_resources = ok ? g_ppu_web_recomp_slot.spurs_resources : std::nullopt;
+	const auto spurs_init = ok ? g_ppu_web_recomp_slot.spurs_init : std::nullopt;
 	g_ppu_web_recomp_slot.ps3r_bytes.clear();
 	g_ppu_web_recomp_slot.ps3r_bytes.shrink_to_fit();
 	g_ppu_web_recomp_slot.state.store(0);
 
 	if (ok)
 	{
+		if (spurs_resources)
+		{
+			std::atomic_store(&info.spurs_firmware_resources,
+				std::make_shared<const ppu_spurs_firmware_resources>(bind_spurs_resources(info, *spurs_resources, spurs_init)));
+			extern atomic_t<u32> g_ppu_far_jump_generation;
+			g_ppu_far_jump_generation.fetch_add(1);
+			ppu_log.notice("PPU AOT: bound SPURS resources for '%s'", info.name);
+		}
 		g_ppu_web_recomp_covered_ranges.emplace_back(seg0_start, seg0_end);
 		g_ppu_web_recomp_modules_done++;
+	}
+	else if (prebuilt_only && !Emu.IsStopped())
+	{
+		fmt::throw_exception("PPU AOT fail-closed: no compatible prebuilt PRX for '%s' (sha1=%s, seg0=0x%08x)",
+			desc.name, desc.sha1_hex, seg0_start);
 	}
 }
 
@@ -915,6 +1085,8 @@ namespace vm
 {
 	extern void ppu_web_code_invalidate(u32 addr, u32 size) noexcept
 	{
+		size += addr & 3;
+		addr &= ~3u;
 		ppu_web_clear_prx_range(addr, size);
 		ppu_web_recomp_forget_range(addr, size);
 	}
@@ -991,6 +1163,38 @@ extern u32 ppu_web_recomp_register_shard(
 extern void ppu_web_recomp_slot_finish(u32 ok)
 {
 	g_ppu_web_recomp_slot.state.store(ok ? 4 : 5);
+}
+
+extern u32 ppu_web_recomp_slot_stage_spurs_init(u32 size, u32 system_segment, u32 system_offset,
+	u32 kernel1_segment, u32 kernel1_offset, u32 kernel2_segment, u32 kernel2_offset,
+	u32 handler_segment, u32 handler_offset, u32 helper_segment, u32 helper_offset,
+	u32 default_segment, u32 default_offset, u32 system_id_segment, u32 system_id_offset, u32 stop_segment, u32 stop_offset)
+{
+	auto& slot = g_ppu_web_recomp_slot;
+	if (slot.state.load() != 3 || !slot.is_firmware_sprx)
+		return 0;
+	slot.spurs_init = {{system_segment, system_offset}, size, {kernel1_segment, kernel1_offset},
+		{kernel2_segment, kernel2_offset}, {handler_segment, handler_offset}, {helper_segment, helper_offset},
+		{default_segment, default_offset}, {system_id_segment, system_id_offset}, {stop_segment, stop_offset}};
+	return 1;
+}
+
+extern u32 ppu_web_recomp_slot_finish_spurs(u32 size, u32 policy_segment, u32 policy_offset,
+	u32 class_segment, u32 class_offset, u32 shutdown_segment, u32 shutdown_offset, u32 exception_segment, u32 exception_offset,
+	u32 exit_code_size, u32 exit_code_segment, u32 exit_code_offset,
+	u32 job_size, u32 job_segment, u32 job_offset, u32 job_class_segment, u32 job_class_offset,
+	u32 job_exception_segment, u32 job_exception_offset)
+{
+	auto& slot = g_ppu_web_recomp_slot;
+	if (slot.state.load() != 3 || !slot.is_firmware_sprx)
+		return 0;
+
+	slot.spurs_resources = {{policy_segment, policy_offset}, size, {class_segment, class_offset},
+		{shutdown_segment, shutdown_offset}, {exception_segment, exception_offset},
+		{exit_code_segment, exit_code_offset}, exit_code_size, {job_segment, job_offset}, job_size,
+		{job_class_segment, job_class_offset}, {job_exception_segment, job_exception_offset}};
+	slot.state.store(4);
+	return 1;
 }
 
 #endif // RPCS3_WEB
