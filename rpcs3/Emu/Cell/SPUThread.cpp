@@ -2,6 +2,9 @@
 #include <unordered_map>
 #include "Utilities/JIT.h"
 #include "Utilities/date_time.h"
+#ifndef RPCS3_WEB
+#include "Utilities/FrameTiming.h"
+#endif
 #include "Emu/Memory/vm.h"
 #include "Emu/Memory/vm_ptr.h"
 #include "Emu/Memory/vm_reservation.h"
@@ -5097,6 +5100,9 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 	{
 		const spu_thread* spu;
 		u32 ea;
+		u32 lsa;
+		u32 offset;
+		u16 size;
 		const u8* word;
 		bool is_get;
 		int exception_depth = word ? std::uncaught_exceptions() : 0;
@@ -5106,14 +5112,14 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			if (!word || std::uncaught_exceptions() != exception_depth)
 				return;
 			static atomic_t<u32> samples[2]{};
-			if (samples[is_get].fetch_add(1) >= 128)
+			if (samples[is_get].fetch_add(1) >= 1024)
 				return;
 			be_t<u32> value;
 			std::memcpy(&value, word, sizeof(value));
-			std::fprintf(stderr, "RPCS3 native SPU DMA probe: direction=%s thread=0x%x pc=0x%05x ea=0x%08x word=0x%08x\n",
-				is_get ? "GET" : "PUT", spu->id, spu->pc, ea, +value);
+			std::fprintf(stderr, "RPCS3 native SPU DMA probe: direction=%s thread=0x%x pc=0x%05x ea=0x%08x ls=0x%05x size=0x%x offset=0x%x monotonicUs=%.3f word=0x%08x\n",
+				is_get ? "GET" : "PUT", spu->id, spu->pc, ea, lsa, size, offset, utils::frame_timing::now_us(), +value);
 		}
-	} dma_probe{_this, args.eal + watched_offset,
+	} dma_probe{_this, args.eal + watched_offset, args.lsa & (SPU_LS_SIZE - 1), watched_offset, args.size,
 		watched && probe_lsa <= SPU_LS_SIZE - sizeof(u32) ? ls + probe_lsa : nullptr, is_get};
 #endif
 #ifdef RPCS3_WEB
