@@ -173,6 +173,7 @@ const list = [...(report?.result?.frames ?? report?.frames ?? [])]
 
 const gameplay = [];
 let gameplayDraws = 0;
+let drawActiveIntervals = 0;
 const intervals = [];
 let beforeGameplay;
 let firstDraw;
@@ -191,7 +192,10 @@ for (let i = 1; i < list.length; i++) {
     beforeGameplay ??= a;
     gameplayDraws += dpf * de;
     gameplay.push({ emuFlipId: b.emuFlipId, hostTimeMs: b.hostTimeMs, dpf });
-    if (de === 1) intervals.push(dt);
+    if (de === 1) {
+      intervals.push(dt);
+      if (dpf >= gameplayAnchor) drawActiveIntervals++;
+    }
   }
 }
 
@@ -259,6 +263,11 @@ const summary = {
   presentationHash: report.summary?.presentationHash,
   probeFrames: probe ? gameplay.map(({ emuFlipId, dpf }) => ({ emuFlipId, drawsPerFlip: dpf })) : undefined,
   drawsPerFlip: gameplayFlips ? gameplayDraws / gameplayFlips : null,
+  drawActivity: {
+    thresholdPerFlip: gameplayAnchor,
+    observedIntervals: intervals.length,
+    intervalsAtOrAboveThreshold: drawActiveIntervals,
+  },
   gameplayElapsedMs,
   hostCpuPressure: report.acceptance?.hostCpuPressure,
   hostCpuAffinity: report.acceptance?.hostCpuAffinity,
