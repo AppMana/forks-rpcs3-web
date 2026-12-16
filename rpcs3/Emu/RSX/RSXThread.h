@@ -229,6 +229,7 @@ namespace rsx
 
 		// I hate this flag, but until hle is closer to lle, its needed
 		bool isHLE{ false };
+		bool replaying_capture{ false };
 		bool serialized = false;
 
 		u32 flip_status = CELL_GCM_DISPLAY_FLIP_STATUS_DONE;

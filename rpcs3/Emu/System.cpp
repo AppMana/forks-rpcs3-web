@@ -971,6 +971,7 @@ bool Emulator::BootRsxCapture(const std::string& path)
 	GetCallbacks().on_ready();
 
 	GetCallbacks().init_gs_render(nullptr);
+	rsx::get_current_renderer()->replaying_capture = true;
 	GetCallbacks().init_pad_handler("");
 
 	GetCallbacks().on_run(false);

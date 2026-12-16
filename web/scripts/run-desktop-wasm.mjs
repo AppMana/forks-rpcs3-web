@@ -323,7 +323,7 @@ async function main() {
   const extraFiles = new Map();
   let fixtureUrl;
   if (opts.elfPath) {
-    const ext = path.extname(opts.elfPath) || ".elf";
+    const ext = opts.elfPath.match(/\.rrc(?:\.gz|\.zst)?$/i)?.[0].toLowerCase() ?? (path.extname(opts.elfPath) || ".elf");
     const virt = `/__mounted_input${ext}`;
     extraFiles.set(virt, opts.elfPath);
     fixtureUrl = virt;
