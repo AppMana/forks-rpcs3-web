@@ -20,6 +20,7 @@
 //   node web/scripts/query-profile.mjs report.json --replay-options
 //   node web/scripts/query-profile.mjs report.json --debug-words --gameplay-start-flip 4601 --top 3
 //   node web/scripts/query-profile.mjs report.json --state-reference native-flips.json
+//   node web/scripts/query-profile.mjs report.json --descriptor-get-pc 0x08bd8 --top 5
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 4613 --gameplay-end-flip 4702
 //   node web/scripts/query-profile.mjs link-report.json --search "cellSpurs|cellFiber" --top 8
 //   node web/scripts/query-profile.mjs link-report.json --importer 'EBOOT' --link-policy guest-aot --top 8
@@ -67,6 +68,15 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--category") opts.category = argv[++i];
     else if (a === "--descriptor-timeline") opts.descriptorTimeline = true;
+    else if (a === "--descriptor-get-pc") {
+      const value = argv[++i];
+      opts.descriptorGetPc = value === undefined ? NaN : Number(value);
+      if (!Number.isInteger(opts.descriptorGetPc) || opts.descriptorGetPc < 0 ||
+        opts.descriptorGetPc > 0x3fffc || (opts.descriptorGetPc & 3)) {
+        throw new Error("--descriptor-get-pc requires an aligned SPU local-store PC");
+      }
+      opts.descriptorTimeline = true;
+    }
     else if (a === "--state-reference") {
       opts.stateReference = argv[++i];
       if (!opts.stateReference) throw new Error("--state-reference requires a native JSON report");
@@ -158,10 +168,29 @@ function summarizeDescriptorTimeline(data, result, opts) {
   }
   const hex = value => `0x${value.toString(16).padStart(8, "0")}`;
   const filter = opts.search ? new RegExp(opts.search, "i") : null;
-  const matches = timeline.map(({ seq, kind, thread, pc, ea, word, sourceEa, sourceWord }) => ({
+  const format = ({ seq, kind, thread, pc, ea, word, sourceEa, sourceWord }) => ({
     seq, kind, thread: hex(thread), pc: hex(pc), ea: hex(ea), word: hex(word),
     ...(sourceEa ? { sourceEa: hex(sourceEa), sourceWord: hex(sourceWord) } : {}),
-  })).filter(event => !filter || filter.test(JSON.stringify(event)));
+  });
+  if (opts.descriptorGetPc !== undefined) {
+    const priorWrites = new Map();
+    const priorPublications = new Map();
+    const reads = [];
+    for (const event of [...timeline].sort((a, b) => a.seq - b.seq)) {
+      const { ea, kind, pc } = event;
+      if (kind === "publish") priorPublications.set(ea, event);
+      if (kind === "publish" || kind === "put") priorWrites.set(ea, event);
+      if (kind !== "get" || pc !== opts.descriptorGetPc) continue;
+      const observed = format(event);
+      if (filter && !filter.test(JSON.stringify(observed))) continue;
+      const write = priorWrites.get(ea);
+      const publication = priorPublications.get(ea);
+      reads.push({ ...observed, priorWrite: write ? format(write) : null,
+        priorPublication: publication ? format(publication) : null });
+    }
+    return { records: timeline.length, matches: reads.length, reads: reads.slice(-Math.max(1, opts.top)) };
+  }
+  const matches = timeline.map(format).filter(event => !filter || filter.test(JSON.stringify(event)));
   return { records: timeline.length, matches: matches.length, events: matches.slice(-Math.max(1, opts.top)) };
 }
 
