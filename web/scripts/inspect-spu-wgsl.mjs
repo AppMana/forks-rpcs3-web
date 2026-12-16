@@ -1,5 +1,5 @@
 import { readFile, writeFile } from "node:fs/promises";
-import { compileSpuBlockToWgsl, compileSpuLeafToWgsl, spuWgslDirectTargets } from "../public/rpcs3-spu-wgsl.mjs";
+import { compileSpuBlockToWgsl, compileSpuLeafToWgsl, compileSpuRegionToWgsl, spuWgslDirectTargets, spuWgslEntryPrefixLength } from "../public/rpcs3-spu-wgsl.mjs";
 
 const [imagePath, ...options] = process.argv.slice(2);
 if (options.length === 1 && options[0] === "--pair-effects") {
@@ -43,14 +43,17 @@ const skipCompleted = options.includes("--skip-completed");
 const stores = options.includes("--stores");
 const cfg = options.includes("--cfg");
 const instructions = options.includes("--instructions");
+const regionCatalogPath = options.find(option => option.startsWith("--region-catalog="))?.slice("--region-catalog=".length);
 const range = options.find(option => option.startsWith("--end="));
 const output = options.find(option => option.startsWith("--output="))?.slice("--output=".length);
-const entries = options.filter(option => !["--leaf", "--batch", "--skip-completed", "--validate-webgpu", "--stores", "--cfg", "--instructions"].includes(option) && !option.startsWith("--output=") && option !== range);
+const entries = options.filter(option => !["--leaf", "--batch", "--skip-completed", "--validate-webgpu", "--stores", "--cfg", "--instructions"].includes(option)
+  && !option.startsWith("--output=") && !option.startsWith("--region-catalog=") && option !== range);
 const localStoreBytes = 256 * 1024;
 const addresses = entries.map(Number);
 if (!imagePath || !addresses.length || ((batched || skipCompleted || validate) && !leaf) || (output && (!leaf || addresses.length !== 1)) ||
+  (regionCatalogPath && (instructions || leaf || cfg || stores || range)) ||
   addresses.some(pc => !Number.isInteger(pc) || pc < 0 || pc >= localStoreBytes || pc % 4)) {
-  throw new Error("usage: inspect-spu-wgsl.mjs LOCAL_STORE [--leaf [--batch] [--skip-completed] [--validate-webgpu] [--output=SHADER.wgsl] | --stores | --cfg | --instructions [--end=PC]] PC [PC ...], or PAIRED_CALL [--entry-image=PATH | --pair-effects]");
+  throw new Error("usage: inspect-spu-wgsl.mjs LOCAL_STORE [--region-catalog=PATH | --leaf [--batch] [--skip-completed] [--validate-webgpu] [--output=SHADER.wgsl] | --stores | --cfg | --instructions [--end=PC]] PC [PC ...], or PAIRED_CALL [--entry-image=PATH | --pair-effects]");
 }
 const image = await readFile(imagePath);
 if (image.length !== localStoreBytes && image.length !== 2 * localStoreBytes) {
@@ -58,7 +61,29 @@ if (image.length !== localStoreBytes && image.length !== 2 * localStoreBytes) {
 }
 const words = Uint32Array.from({ length: localStoreBytes / 4 }, (_, index) => image.readUInt32BE(index * 4));
 const hex = value => `0x${value.toString(16)}`;
+const regionBlocks = regionCatalogPath
+  ? new Map(JSON.parse(await readFile(regionCatalogPath, "utf8")).map(({ pc }) => [pc, null]))
+  : null;
+const liftRegionBlock = (pc) => {
+  if (!regionBlocks.has(pc)) return undefined;
+  if (!regionBlocks.get(pc)) regionBlocks.set(pc, compileSpuBlockToWgsl(pc, words));
+  return regionBlocks.get(pc);
+};
 for (const pc of addresses) {
+  if (regionBlocks) {
+    const block = liftRegionBlock(pc);
+    if (!block) throw new Error(`SPU entry ${hex(pc)} is missing from the region catalog`);
+    const region = compileSpuRegionToWgsl(block, liftRegionBlock);
+    console.log(JSON.stringify({
+      entry: hex(pc), gpuDispatch: region.supportsGpuDispatch,
+      hostExit: region.requiresHost,
+      unsupported: region.gpuUnsupportedInstructions.map(({ pc }) => hex(pc)),
+      minCycles: region.minCycles ?? spuWgslEntryPrefixLength(region.inputWords),
+      maxCycles: region.maxCycles ?? region.inputWords.length,
+      continuations: region.continuations?.map(({ entryPc }) => hex(entryPc)) ?? [],
+    }));
+    continue;
+  }
   if (range) {
     const end = Number(range.slice(6));
     if (!instructions || !Number.isInteger(end) || end <= pc || end > localStoreBytes || end % 4) throw new RangeError("invalid SPU instruction range");
