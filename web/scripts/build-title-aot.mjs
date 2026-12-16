@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileSpuBlockToWgsl, compileSpuRegionToWgsl, packSpuWgslRegisters, spuWgslDirectTargets, spuWgslEntryPrefixLength } from "../public/rpcs3-spu-wgsl.mjs";
 
@@ -19,6 +19,7 @@ const spuCatalogSource = option("spu-catalog-source");
 const spuOnly = spuCatalogOnly || args.includes("--spu-only");
 const ppuOnly = args.includes("--ppu-only");
 const spuChain = args.includes("--spu-chain");
+const gameRuntimeFirmware = args.includes("--game-runtime-firmware");
 const profileSpuEdges = args.includes("--spu-profile-edges");
 const spuEdgeProfile = option("spu-edge-profile");
 const spuRegionSymbol = option("spu-region-symbol");
@@ -26,7 +27,7 @@ const keepSpuLinkInputs = args.includes("--keep-spu-link-inputs");
 const collectSpuPrograms = Boolean(spuEdgeProfile || spuCatalogOnly || keepSpuLinkInputs);
 const packWgslRegisters = args.includes("--pack-spu-wgsl-registers");
 if (!firmwareArg || !discArg || !outputArg) {
-  throw new Error("usage: build-title-aot.mjs --firmware=DEV_FLASH --disc=ISO --out=DIR [--game-data=DIR] [--link-report-only | --relink-hle | --spu-only | --spu-catalog-only [--spu-catalog-source=firmware|disc|game-data] | --ppu-only] [--spu-overlays=JSON] [--compiler=PATH] [--jobs=N] [--no-ppu-regions] [--inline-ppu-writes] [--pack-spu-wgsl-registers] [--spu-chain] [--spu-profile-edges | --spu-edge-profile=JSON [--spu-region-symbol=REGEX]] [--keep-spu-link-inputs]");
+  throw new Error("usage: build-title-aot.mjs --firmware=DEV_FLASH --disc=ISO --out=DIR [--game-data=DIR] [--game-runtime-firmware] [--link-report-only | --relink-hle | --spu-only | --spu-catalog-only [--spu-catalog-source=firmware|disc|game-data] | --ppu-only] [--spu-overlays=JSON] [--compiler=PATH] [--jobs=N] [--no-ppu-regions] [--inline-ppu-writes] [--pack-spu-wgsl-registers] [--spu-chain] [--spu-profile-edges | --spu-edge-profile=JSON [--spu-region-symbol=REGEX]] [--keep-spu-link-inputs]");
 }
 if (profileSpuEdges && spuEdgeProfile) throw new Error("choose either SPU edge sampling or a recorded SPU edge profile");
 if (spuCatalogSource !== undefined && (!spuCatalogOnly || !["firmware", "disc", "game-data"].includes(spuCatalogSource))) {
@@ -50,6 +51,7 @@ const ppuRegions = args.includes("--no-ppu-regions") ? ["--no-regions"] : [];
 const ppuStores = args.includes("--inline-ppu-writes") ? ["--inline-writes"] : [];
 const executable = /(?:\.(?:elf|self|spu|s?prx)|^eboot\.bin)$/i;
 const prxExecutable = /\.s?prx$/i;
+const standaloneFirmwareApps = new Set(["bdplayer", "ps1emu", "ps2emu", "pspemu", "vsh"]);
 const libsreSha256 = "71bd866d0bb6fec74800cfb16bd6c7da55661c49a2aabdfd40b05f0e61d46bb0";
 const lbp2DiscEbootSha256 = "69b1b38d8b1445cfb7427a55b0fc2b8f2724f3aabdea3b6d436bc474b5dbb538";
 const lbp2EbootHashes = [
@@ -383,6 +385,9 @@ function buildTitle(scratch) {
     const catalogSourceSelected = !spuCatalogSource || kind === spuCatalogSource;
     for (const input of files) {
       const file = relative(directory, input);
+      if (kind === "firmware" && gameRuntimeFirmware && /\.self$/i.test(file) && standaloneFirmwareApps.has(file.split(sep)[0])) {
+        continue;
+      }
       const source = readFileSync(input);
       if (kind === "firmware") {
         // The firmware ships empty placeholders and little-endian MIPS ELF
@@ -560,7 +565,7 @@ function buildTitle(scratch) {
   }
   const prx = "prx.json";
   writeFileSync(join(output, prx), `${JSON.stringify({ version: 1, codegen: ppuPolicy, modules: prxModules }, null, 2)}\n`);
-  writeFileSync(join(output, "inventory.json"), `${JSON.stringify({ version: 1, executables: inventory, ppu: boot.manifest, spu, prx, shaders, links: "link-report.json" }, null, 2)}\n`);
+  writeFileSync(join(output, "inventory.json"), `${JSON.stringify({ version: 1, gameRuntimeFirmware, executables: inventory, ppu: boot.manifest, spu, prx, shaders, links: "link-report.json" }, null, 2)}\n`);
   console.log(`Prebuilt ${modules.size} PPU modules and ${images.size} SPU image entries with ${requiredHle.length} required HLE symbols`);
 }
 
