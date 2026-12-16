@@ -230,6 +230,11 @@ bool ppu_test_address_may_be_mmio(std::span<const be_t<u32>> insts);
 
 Function* PPUTranslator::Translate(const ppu_function& info)
 {
+#ifndef RPCS3_WEB
+	extern u32 ppu_native_publish_probe_pc(u32& reg);
+	u32 publish_reg = 0;
+	const u32 publish_pc = m_wasm_aot ? 0 : ppu_native_publish_probe_pc(publish_reg);
+#endif
 	// Instruction address is (m_addr + base)
 	const u64 base = m_reloc ? m_reloc->addr : 0;
 	m_addr = info.addr - base;
@@ -437,6 +442,10 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 
 			const u32 op = *ensure(m_info.get_ptr<u32>(::narrow<u32>(m_addr + base)));
 
+#ifndef RPCS3_WEB
+			if (publish_pc && m_addr + base == publish_pc)
+				Call(GetType<void>(), "__native_publish_probe", GetGpr(publish_reg, 32));
+#endif
 			(this->*(s_ppu_decoder.decode(op)))({op});
 
 			if (m_rel)

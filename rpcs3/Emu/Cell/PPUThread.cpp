@@ -56,12 +56,16 @@
 #include <cfenv>
 #include <chrono>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <span>
 #include <optional>
 #include <charconv>
 #include <unordered_map>
 #include <thread>
+#ifndef RPCS3_WEB
+#include "Utilities/FrameTiming.h"
+#endif
 #ifdef RPCS3_WEB
 #include <emscripten/emscripten.h>
 #endif
@@ -5440,6 +5444,62 @@ static void ppu_trace(u64 addr)
 	ppu_log.notice("Trace: 0x%llx", addr);
 }
 
+#if defined(LLVM_AVAILABLE) && !defined(RPCS3_WEB)
+static const auto& ppu_native_publish_probe_settings()
+{
+	static const auto settings = []
+	{
+		struct probe_settings
+		{
+			u32 pc = 0;
+			u32 reg = 0;
+			u32 offset = 0;
+			u32 ea = 0;
+			u32 first_flip = 0;
+		} result;
+		if (const char* setting = std::getenv("RPCS3_NATIVE_PPU_PUBLISH_PROBE"))
+		{
+			unsigned pc = 0, reg = 0, offset = 0, ea = 0;
+			char extra;
+			if (std::sscanf(setting, "%x:%u:%x:%x%c", &pc, &reg, &offset, &ea, &extra) == 4 &&
+				pc && ea && reg < 32 && (pc | offset | ea) % 4 == 0)
+				result = {pc, reg, offset, ea, 0};
+		}
+		if (const char* setting = std::getenv("RPCS3_NATIVE_SPU_DMA_PROBE_START_FLIP"))
+		{
+			unsigned flip = 0;
+			char extra;
+			if (std::sscanf(setting, "%u%c", &flip, &extra) == 1)
+				result.first_flip = flip;
+		}
+		return result;
+	}();
+	return settings;
+}
+
+u32 ppu_native_publish_probe_pc(u32& reg)
+{
+	const auto& probe = ppu_native_publish_probe_settings();
+	reg = probe.reg;
+	return probe.pc;
+}
+
+static void ppu_native_publish_probe(u32 base)
+{
+	const auto& probe = ppu_native_publish_probe_settings();
+	const u32 address = base + probe.offset;
+	if (address != probe.ea || (probe.first_flip && utils::frame_timing::position() < probe.first_flip))
+		return;
+	be_t<u32> word{};
+	if (!vm::try_access(address, &word, sizeof(word), false))
+		return;
+	static atomic_t<u32> samples{0};
+	if (samples.fetch_add(1) < 1024)
+		std::fprintf(stderr, "RPCS3 native PPU publish probe: pc=0x%08x ea=0x%08x monotonicUs=%.3f word=0x%08x\n",
+			probe.pc, address, utils::frame_timing::now_us(), +word);
+}
+#endif
+
 template <typename T>
 static T ppu_load_acquire_reservation(ppu_thread& ppu, u32 addr, u32 source_pc = 0)
 {
@@ -7055,6 +7115,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			{ "__error", reinterpret_cast<u64>(&ppu_error) },
 			{ "__check", reinterpret_cast<u64>(&ppu_check) },
 			{ "__trace", reinterpret_cast<u64>(&ppu_trace) },
+#if defined(LLVM_AVAILABLE) && !defined(RPCS3_WEB)
+			{ "__native_publish_probe", reinterpret_cast<u64>(&ppu_native_publish_probe) },
+#endif
 			{ "__syscall", reinterpret_cast<u64>(ppu_execute_syscall) },
 			{ "__get_tb", reinterpret_cast<u64>(get_timebased_time) },
 			{ "__lwarx", reinterpret_cast<u64>(ppu_lwarx) },
@@ -7715,6 +7778,12 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()),
 				codegen_policy.cache_tag(),
 				ppu_codegen_policy::semantics_version);
+#ifndef RPCS3_WEB
+			u32 probe_reg = 0;
+			if (const u32 probe_pc = ppu_native_publish_probe_pc(probe_reg); probe_pc &&
+				std::ranges::any_of(part.get_funcs(), [probe_pc](const auto& fn) { return probe_pc - fn.addr < fn.size; }))
+				fmt::append(obj_name, "-publish-%x-%u.obj", probe_pc, probe_reg);
+#endif
 		}
 
 		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())

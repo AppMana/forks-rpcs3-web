@@ -165,6 +165,10 @@ function summarizeReportJson(data, opts) {
   if (opts.replayOptions) {
     const options = Object.fromEntries(Object.entries(data.options ?? {})
       .filter(([, value]) => ["number", "boolean", "string"].includes(typeof value) && String(value).length < 256));
+    if (Array.isArray(data.options?.watchPpuDescriptorPublish) && data.options.watchPpuDescriptorPublish.length <= 4 &&
+      data.options.watchPpuDescriptorPublish.every(Number.isInteger)) {
+      options.watchPpuDescriptorPublish = data.options.watchPpuDescriptorPublish;
+    }
     return { target: data.target, coreVariant: data.coreVariant, options,
       cpuProfileStartFlip: data.acceptance?.cpuProfileStartFlip,
       cpuProfileActualStartFlip: data.acceptance?.cpuProfileActualStartFlip,
@@ -751,12 +755,20 @@ if (opts.nativeDmaTimeline) {
 
   const records = [];
   const fields = /native SPU DMA probe: direction=(GET|PUT) thread=(0x[\da-f]+) pc=(0x[\da-f]+) ea=(0x[\da-f]+) ls=(0x[\da-f]+) size=(0x[\da-f]+) offset=(0x[\da-f]+) monotonicUs=([\d.]+) word=(0x[\da-f]+)/i;
+  const publishFields = /native PPU publish probe: pc=(0x[\da-f]+) ea=(0x[\da-f]+) monotonicUs=([\d.]+) word=(0x[\da-f]+)/i;
   const lines = createInterface({ input: fs.createReadStream(targetFile), crlfDelay: Infinity });
   for await (const line of lines) {
     const match = fields.exec(line);
-    if (!match) continue;
-    const [, direction, thread, pc, ea, ls, size, offset, timestamp, word] = match;
-    records.push({ direction, thread, pc, ea, ls, size, offset, monotonicUs: Number(timestamp), word });
+    if (match) {
+      const [, direction, thread, pc, ea, ls, size, offset, timestamp, word] = match;
+      records.push({ direction, thread, pc, ea, ls, size, offset, monotonicUs: Number(timestamp), word });
+    } else {
+      const publish = publishFields.exec(line);
+      if (publish) {
+        const [, pc, ea, timestamp, word] = publish;
+        records.push({ direction: "PUBLISH", pc, ea, monotonicUs: Number(timestamp), word });
+      }
+    }
   }
   records.sort((a, b) => a.monotonicUs - b.monotonicUs);
 
