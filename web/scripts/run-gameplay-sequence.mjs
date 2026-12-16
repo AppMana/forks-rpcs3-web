@@ -219,12 +219,16 @@ const strictAotVerified = ppuInstructions === 0 && spuInstructions === 0 && ppuU
 const saved = typeof report.result?.shutdown?.savestatePath === "string" &&
   report.result.shutdown.savestatePath.length > 0 && report.result.shutdown.savestateBytes > 0;
 const lastProgress = report.result?.events?.findLast((event) => event.type === "runtime-progress");
-const runtimeOk = code === 0 && (env.RPCS3_STRICT_AOT !== "1" || strictAotVerified) && (env.RPCS3_SAVE_STATE !== "1" || saved);
+const spursJobChainHleCreations = list.at(-1)?.spursJobChainHleCreations ?? null;
+const verifiedSpursControl = env.RPCS3_SPURS_JOB_CHAIN_HLE !== "0" || spursJobChainHleCreations === 0;
+const runtimeOk = code === 0 && verifiedSpursControl &&
+  (env.RPCS3_STRICT_AOT !== "1" || strictAotVerified) && (env.RPCS3_SAVE_STATE !== "1" || saved);
 const wallMs = Math.round(performance.now() - startedAt);
 const sampleReadyMs = lastGameplay ? Math.round(lastGameplay.hostTimeMs - performance.timeOrigin - startedAt) : undefined;
 const summary = {
   ok: runtimeOk && meetsGameplayTarget,
   runtimeOk,
+  spursJobChainHleCreations,
   runId,
   out,
   report: reportPath,
