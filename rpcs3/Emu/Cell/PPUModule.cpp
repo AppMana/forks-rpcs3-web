@@ -30,6 +30,9 @@
 #include <set>
 #include <algorithm>
 #include "util/asm.hpp"
+#ifdef RPCS3_WEB_JSPI
+#include <emscripten.h>
+#endif
 
 LOG_CHANNEL(ppu_loader);
 
@@ -39,6 +42,14 @@ extern atomic_t<u32> g_ppu_far_jump_generation;
 extern u32 ppu_get_exported_func_addr(u32 fnid, const std::string& module_name);
 #ifdef RPCS3_WEB
 extern atomic_t<bool> g_web_strict_aot;
+#endif
+
+static atomic_t<bool> g_web_spurs_job_chain_hle{true};
+#ifdef RPCS3_WEB_JSPI
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spurs_job_chain_hle(u32 enabled)
+{
+	g_web_spurs_job_chain_hle.release(enabled != 0);
+}
 #endif
 
 namespace
@@ -172,6 +183,8 @@ extern std::optional<u32> ppu_web_find_forced_import_hle(u32 faddr, u32 fnid, u3
 		if (!module) return {};
 		const auto function = module->functions.find(fnid);
 		if (function == module->functions.end()) return {};
+		if ((function->second.flags & MFF_SPURS_JOB_CHAIN) && !g_web_spurs_job_chain_hle.load())
+			return {};
 		index = function->second.index;
 		allow_transfer = (function->second.flags & MFF_WEB_HLE_TRANSFER) != 0;
 		if (function->second.flags & ppu_web_aot_hle_flags)

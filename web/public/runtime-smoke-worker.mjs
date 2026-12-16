@@ -1205,6 +1205,10 @@ scope.addEventListener("message", async (event) => {
     spuMlaaMode = module._rpcs3_web_set_spu_mlaa_mode && mlaaModes.has(event.data.spuMlaaMode)
       ? event.data.spuMlaaMode : "off";
     module._rpcs3_web_set_spu_mlaa_mode?.(mlaaModes.get(spuMlaaMode) ?? 0);
+    if (event.data.spursJobChainHle === false && !module._rpcs3_web_set_spurs_job_chain_hle) {
+      throw new Error("This core does not support the SPURS job-chain AOT control");
+    }
+    module._rpcs3_web_set_spurs_job_chain_hle?.(event.data.spursJobChainHle === false ? 0 : 1);
     module._rpcs3_web_direct_set_submit_draws?.(event.data.directSubmitDraws ?? 0);
     if (module._rpcs3_web_mlaa_set_verify_bundle) {
       module.ccall("rpcs3_web_mlaa_set_verify_bundle", null, ["string"], [event.data.mlaaVerifyBundle ?? ""]);
