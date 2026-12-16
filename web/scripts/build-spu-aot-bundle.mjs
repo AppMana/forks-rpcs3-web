@@ -121,8 +121,10 @@ if (edgeProfilePath) {
     && partBySource.get(sourceBySymbol.get(edge.from.symbol)) === partBySource.get(sourceBySymbol.get(edge.to.symbol))) };
   const candidates = regionPattern ? { edges: eligible.edges.filter(({ from, to }) =>
     regionPattern.test(from.symbol) || regionPattern.test(to.symbol)) } : eligible;
-  selectedRegions = selectSpuRegions(candidates, catalog,
-    regionMembers === undefined ? {} : { maxMembers: Number(regionMembers) });
+  selectedRegions = selectSpuRegions(candidates, catalog, {
+    ...(regionMembers === undefined ? {} : { maxMembers: Number(regionMembers) }),
+    ...(regionLimit === undefined ? {} : { maxRegions: Math.max(32, Number(regionLimit)) }),
+  });
   if (regionPattern && !selectedRegions.length) throw new Error(`No eligible SPU regions matched ${regionSymbol}`);
   const regionByProgram = new Map(selectedRegions.flatMap(region => region.members.map(member => [member.symbol, region.id])));
   const coverageByRegion = new Map();
