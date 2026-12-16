@@ -25,6 +25,7 @@
 //   node web/scripts/query-profile.mjs spu-edge-profile.json --search '0x07820' --top 8
 //   node web/scripts/query-profile.mjs cold-edge-profile.json --edge-baseline quick-edge-profile.json --top 8
 //   node web/scripts/query-profile.mjs replay.log --watch-writers --search '0x20300580' --top 5
+//   Add --flip-report report.json to align watched writes with measured RSX flip intervals.
 //   node web/scripts/query-profile.mjs native.log --native-dma-timeline --state-reference native-flips.json --gameplay-start-flip 4601
 //   node web/scripts/query-profile.mjs capture.ls --spu-call
 import fs from "node:fs";
@@ -86,6 +87,7 @@ function parseArgs(argv) {
     else if (a === "--window-sec") opts.windowSec = Number(argv[++i]) || 0;
     else if (a === "--trailing-sec") opts.trailingSec = Number(argv[++i]) || 0;
     else if (a === "--cpu-report") opts.cpuReport = argv[++i];
+    else if (a === "--flip-report") opts.flipReport = argv[++i];
     else if (a === "--min-flip-ms" || a === "--max-flip-ms") {
       const threshold = Number(argv[++i]);
       if (!Number.isFinite(threshold) || threshold <= 0) throw new Error(`Expected a positive interval for ${a}`);
@@ -793,6 +795,7 @@ if (opts.nativeDmaTimeline) {
 if (opts.watchWriters) {
   const writers = new Map();
   const timestampsByAddress = new Map();
+  const publications = [];
   const search = opts.search ? new RegExp(opts.search, "i") : null;
   const lines = createInterface({ input: fs.createReadStream(targetFile), crlfDelay: Infinity });
   for await (const line of lines) {
@@ -809,6 +812,8 @@ if (opts.watchWriters) {
     const writer = writers.get(key) ?? { address, core, thread, pc, ...(lr ? { lr } : {}), writes: 0 };
     writer.writes++;
     writers.set(key, writer);
+    const clock = opts.flipReport && spu && line.match(/\bmonotonicUs=([\d.]+)/);
+    if (clock) publications.push(Number(clock[1]));
     const received = line.match(/ receivedMs=(\d+)$/);
     if (received) {
       const stamps = timestampsByAddress.get(address) ?? [];
@@ -823,8 +828,39 @@ if (opts.watchWriters) {
     return [{ address, samples: gaps.length, p50Ms: gaps[Math.floor(gaps.length / 2)],
       p95Ms: gaps[Math.ceil(gaps.length * 0.95) - 1], maxMs: gaps.at(-1) }];
   }).sort((a, b) => b.samples - a.samples);
+  let flipPublications;
+  if (opts.flipReport) {
+    const report = JSON.parse(fs.readFileSync(opts.flipReport, "utf8"));
+    const flips = report.result?.flipTimings ?? [];
+    if (flips.length < 2 || flips.some(({ monotonicUs }, index) =>
+      !Number.isFinite(monotonicUs) || (index && monotonicUs <= flips[index - 1].monotonicUs))) {
+      throw new Error("The report needs strictly increasing monotonic flip timings");
+    }
+    publications.sort((a, b) => a - b);
+    let cursor = 0;
+    const measured = [];
+    for (let i = 1; i < flips.length; i++) {
+      const start = flips[i - 1];
+      const end = flips[i];
+      while (publications[cursor] <= start.monotonicUs) cursor++;
+      const first = cursor;
+      while (publications[cursor] <= end.monotonicUs) cursor++;
+      if (end.emuFlipId !== start.emuFlipId + 1 ||
+          end.emuFlipId < opts.gameplayStartFlip || end.emuFlipId > opts.gameplayEndFlip) continue;
+      const writes = cursor - first;
+      const durationMs = (end.monotonicUs - start.monotonicUs) / 1000;
+      const waitMs = (end.phasesUs?.semaphoreWait ?? 0) / 1000;
+      measured.push({ flip: end.emuFlipId, durationMs, waitMs, writes,
+        ...(writes ? { firstWriteMs: (publications[first] - start.monotonicUs) / 1000,
+          lastWriteMs: (publications[cursor - 1] - start.monotonicUs) / 1000 } : {}) });
+    }
+    flipPublications = { measuredFlips: measured.length,
+      flipsWithWrites: measured.filter(({ writes }) => writes).length,
+      slowest: measured.sort((a, b) => b.durationMs - a.durationMs).slice(0, opts.top) };
+  }
   console.log(JSON.stringify({ type: "rpcs3-memory-writers", writers: ranked.slice(0, opts.top),
-    ...(publicationGaps.length ? { receivedGaps: publicationGaps.slice(0, opts.top) } : {}) }, null, 2));
+    ...(publicationGaps.length ? { receivedGaps: publicationGaps.slice(0, opts.top) } : {}),
+    ...(flipPublications ? { flipPublications } : {}) }, null, 2));
   process.exit(0);
 }
 const raw = JSON.parse(fs.readFileSync(targetFile, "utf8"));

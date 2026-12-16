@@ -14,6 +14,30 @@ const profile = (endTime = 1000) => ({
 });
 
 describe("benchmark accounting", () => {
+  it("aligns SPU writes with RSX frames using the shared clock", () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "rpcs3-writer-flips-"));
+    try {
+      const trace = path.join(directory, "writers.log");
+      const report = path.join(directory, "report.json");
+      const write = (time, received) => `SPU DMA memory watch: direction=PUT thread=0x1 pc=0x10 watch=0x100 monotonicUs=${time} receivedMs=${received}`;
+      writeFileSync(trace, [write(78000, 500), write(20000, 501), write(36000, 502)].join("\n"));
+      writeFileSync(report, JSON.stringify({ result: { flipTimings: [
+        { emuFlipId: 1, monotonicUs: 1000 },
+        { emuFlipId: 2, monotonicUs: 31000 },
+        { emuFlipId: 3, monotonicUs: 81000, phasesUs: { semaphoreWait: 21000 } },
+      ] } }));
+      const indexer = fileURLToPath(new URL("../scripts/query-profile.mjs", import.meta.url));
+      const summary = execFileSync(process.execPath, [indexer, trace, "--watch-writers",
+        "--flip-report", report, "--gameplay-start-flip", "3"], { encoding: "utf8" });
+      expect(JSON.parse(summary).flipPublications).toEqual({
+        measuredFlips: 1, flipsWithWrites: 1,
+        slowest: [{ flip: 3, durationMs: 50, waitMs: 21, writes: 2, firstWriteMs: 5, lastWriteMs: 47 }],
+      });
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("measures write-event gaps independently for each guest address", () => {
     const directory = mkdtempSync(path.join(tmpdir(), "rpcs3-writer-gaps-"));
     try {

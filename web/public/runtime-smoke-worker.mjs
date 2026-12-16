@@ -97,7 +97,7 @@ function frameTimings() {
   const batch = JSON.parse(module.ccall("rpcs3_web_frame_timing_drain", "string", [], []));
   const hostTimeMs = performance.timeOrigin + performance.now();
   return { dropped: batch.dropped, frames: batch.frames.map(({ timeUs, ...frame }) => ({
-    ...frame, hostTimeMs: hostTimeMs + (timeUs - batch.nowUs) / 1000,
+    ...frame, monotonicUs: timeUs, hostTimeMs: hostTimeMs + (timeUs - batch.nowUs) / 1000,
   })) };
 }
 

@@ -27,6 +27,11 @@
 
 extern volatile u32 g_rpcs3_web_spawn_pending[3];
 
+// The high-resolution clock has a different origin in each worker.
+EM_JS(double, rpcs3_web_frame_clock_us, (), {
+	return (performance.timeOrigin + performance.now()) * 1000;
+});
+
 static std::mutex g_web_state_probe_mutex;
 static std::string g_web_state_probe_result;
 

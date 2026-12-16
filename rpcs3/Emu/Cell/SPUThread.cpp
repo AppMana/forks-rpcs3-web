@@ -1864,10 +1864,10 @@ static void spu_web_dump_dma_history(const spu_thread& spu, const char* reason)
 	}
 
 	std::fprintf(stderr,
-		"RPCS3 Web SPU DMA memory watch: access=%llu direction=%s thread=0x%x pc=0x%05x ea=0x%08x ls=0x%05x size=0x%x watch=0x%08x word=0x%08x lr=0x%05x sp=0x%05x\n",
+		"RPCS3 Web SPU DMA memory watch: access=%llu direction=%s thread=0x%x pc=0x%05x ea=0x%08x ls=0x%05x size=0x%x watch=0x%08x word=0x%08x lr=0x%05x sp=0x%05x monotonicUs=%.3f\n",
 		static_cast<unsigned long long>(g_ppu_web_watch_access_sequence.fetch_add(1)), is_get ? "GET" : "PUT",
 		spu ? spu->id : 0, spu ? spu->pc : 0, ea, lsa, size, ea + offset, +copied_word,
-		spu ? spu->gpr[0]._u32[3] : 0, spu ? spu->gpr[1]._u32[3] : 0);
+		spu ? spu->gpr[0]._u32[3] : 0, spu ? spu->gpr[1]._u32[3] : 0, utils::frame_timing::now_us());
 }
 
 static inline void spu_web_trace_dma_watch(const spu_thread* spu, u32 ea, u32 lsa, u32 size, const u8* local_store, bool is_get, bool record_history = true)

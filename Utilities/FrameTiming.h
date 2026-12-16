@@ -59,9 +59,17 @@ namespace utils::frame_timing
 	inline std::uint32_t probe_frame = 0;
 	inline std::function<void()> probe;
 
+#ifdef RPCS3_WEB
+	extern "C" double rpcs3_web_frame_clock_us();
+#endif
+
 	inline double now_us()
 	{
+#ifdef RPCS3_WEB
+		return rpcs3_web_frame_clock_us();
+#else
 		return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
 	}
 
 	inline bool detailed_enabled()
