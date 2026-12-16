@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,7 @@ const linkReportOnly = relinkHle || args.includes("--link-report-only");
 const spuCatalogOnly = args.includes("--spu-catalog-only");
 const spuCatalogSource = option("spu-catalog-source");
 const spuOnly = spuCatalogOnly || args.includes("--spu-only");
+const spuLiftCache = option("spu-lift-cache");
 const ppuOnly = args.includes("--ppu-only");
 const adoptExistingPpu = args.includes("--adopt-existing-ppu");
 const spuChain = args.includes("--spu-chain");
@@ -28,7 +29,7 @@ const keepSpuLinkInputs = args.includes("--keep-spu-link-inputs");
 const collectSpuPrograms = Boolean(spuEdgeProfile || spuCatalogOnly || keepSpuLinkInputs);
 const packWgslRegisters = args.includes("--pack-spu-wgsl-registers");
 if (!firmwareArg || !discArg || !outputArg) {
-  throw new Error("usage: build-title-aot.mjs --firmware=DEV_FLASH --disc=ISO --out=DIR [--game-data=DIR] [--game-runtime-firmware] [--link-report-only | --relink-hle | --spu-only | --spu-catalog-only [--spu-catalog-source=firmware|disc|game-data] | --ppu-only] [--spu-overlays=JSON] [--compiler=PATH] [--jobs=N] [--no-ppu-regions] [--inline-ppu-writes] [--adopt-existing-ppu] [--pack-spu-wgsl-registers] [--spu-chain] [--spu-profile-edges | --spu-edge-profile=JSON [--spu-region-symbol=REGEX]] [--keep-spu-link-inputs]");
+  throw new Error("usage: build-title-aot.mjs --firmware=DEV_FLASH --disc=ISO --out=DIR [--game-data=DIR] [--game-runtime-firmware] [--link-report-only | --relink-hle | --spu-only | --spu-catalog-only [--spu-catalog-source=firmware|disc|game-data] | --ppu-only] [--spu-overlays=JSON] [--compiler=PATH] [--jobs=N] [--no-ppu-regions] [--inline-ppu-writes] [--adopt-existing-ppu] [--spu-lift-cache=DIR] [--pack-spu-wgsl-registers] [--spu-chain] [--spu-profile-edges | --spu-edge-profile=JSON [--spu-region-symbol=REGEX]] [--keep-spu-link-inputs]");
 }
 if (profileSpuEdges && spuEdgeProfile) throw new Error("choose either SPU edge sampling or a recorded SPU edge profile");
 if (spuCatalogSource !== undefined && (!spuCatalogOnly || !["firmware", "disc", "game-data"].includes(spuCatalogSource))) {
@@ -298,6 +299,66 @@ function buildTitle(scratch) {
   let ppuPolicy;
   const { size: compilerSize, mtimeMs: compilerModified } = statSync(compiler);
 
+  function liftSpuImage(image, sha256, entries, mode, label, relocatable) {
+    function paths(directory, programs) {
+      return {
+        programs,
+        entryCatalog: join(directory, "spu-entries.json"),
+        programCatalog: join(directory, "spu-image-programs.json"),
+        overlayCatalog: join(directory, "spu-overlay.json"),
+      };
+    }
+    function compile({ programs, entryCatalog, programCatalog, overlayCatalog }) {
+      mkdirSync(programs, { recursive: true });
+      run(compiler, ["spu-ir", image, "-o", programs, ...entries.flatMap(pc => ["--entry", String(pc)]),
+        mode, "--entry-catalog", entryCatalog,
+        ...(collectSpuPrograms ? ["--program-catalog", programCatalog] : []),
+        ...(relocatable ? ["--overlay-catalog", overlayCatalog] : [])], label);
+    }
+    if (!spuLiftCache) {
+      const artifacts = paths(scratch, spuIr);
+      compile(artifacts);
+      return artifacts;
+    }
+
+    const cacheRoot = resolve(spuLiftCache);
+    const sourceHash = createHash("sha256").update(JSON.stringify({
+      sha256, entries, mode, relocatable, collectSpuPrograms, compiler, compilerSize, compilerModified,
+      noImportTails: process.env.RPCS3_SPU_WASM_NO_IMPORT_TAILS,
+    })).digest("hex");
+    const cached = join(cacheRoot, sourceHash);
+    const artifacts = paths(cached, join(cached, "programs"));
+    let names;
+    try {
+      names = readdirSync(artifacts.programs);
+      console.error(`[title AOT] reused SPU lift ${label}`);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      mkdirSync(cacheRoot, { recursive: true });
+      const stage = mkdtempSync(join(cacheRoot, ".lift-"));
+      try {
+        compile(paths(stage, join(stage, "programs")));
+        try {
+          renameSync(stage, cached);
+        } catch (error) {
+          // Another build may have published the same completed lift.
+          if (error.code !== "EEXIST" && error.code !== "ENOTEMPTY") throw error;
+        }
+        names = readdirSync(artifacts.programs);
+      } finally {
+        rmSync(stage, { recursive: true, force: true });
+      }
+    }
+    mkdirSync(spuIr, { recursive: true });
+    for (const name of names) {
+      if (!name.endsWith(".wasm.ll")) continue;
+      const staged = join(spuIr, ".next-spu-ir");
+      symlinkSync(join(artifacts.programs, name), staged);
+      renameSync(staged, join(spuIr, name));
+    }
+    return artifacts;
+  }
+
   function buildSpuImage(path, entries, label, relocatable = false) {
     const bytes = readFileSync(path);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
@@ -305,20 +366,15 @@ function buildTitle(scratch) {
     const discoverEntries = entries.length === 0 && !images.has(discoveryKey);
     const pending = entries.filter(pc => !images.has(`${pc}:${sha256}`));
     if (!pending.length && !discoverEntries) return;
-    const catalogPath = join(scratch, "spu-overlay.json");
-    const entryCatalog = join(scratch, "spu-entries.json");
-    const programCatalog = join(scratch, "spu-image-programs.json");
-    run(compiler, ["spu-ir", path, "-o", spuIr, ...pending.flatMap(pc => ["--entry", String(pc)]), "--follow-direct",
-      "--entry-catalog", entryCatalog,
-      ...(collectSpuPrograms ? ["--program-catalog", programCatalog] : []),
-      ...(relocatable ? ["--overlay-catalog", catalogPath] : [])], `SPU AOT ${label}`);
+    const { entryCatalog, programCatalog, overlayCatalog } = liftSpuImage(
+      path, sha256, pending, "--follow-direct", `SPU AOT ${label}`, relocatable);
     if (collectSpuPrograms) {
       for (const program of JSON.parse(readFileSync(programCatalog, "utf8"))) {
         if (!spuPrograms.has(program.symbol)) spuPrograms.set(program.symbol, { ...program, source: label });
       }
     }
     if (relocatable) {
-      const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
+      const catalog = JSON.parse(readFileSync(overlayCatalog, "utf8"));
       if (catalog) relocatableSpuImages.push(catalog);
     }
     if (discoverEntries) images.add(discoveryKey);
@@ -379,20 +435,18 @@ function buildTitle(scratch) {
     if (shaderExits.size) {
       // The SPU analyzer can inline a branch target into its caller. A shader
       // may still return to that PC, so give its direct exits callable entries.
-      run(compiler, ["spu-ir", path, "-o", spuIr, ...[...shaderExits].flatMap(pc => ["--entry", String(pc)]),
-        "--allow-uncompiled-entries", "--entry-catalog", entryCatalog,
-        ...(collectSpuPrograms ? ["--program-catalog", programCatalog] : []),
-        ...(relocatable ? ["--overlay-catalog", catalogPath] : [])], `SPU WGSL continuations ${label}`);
+      const continuation = liftSpuImage(path, sha256, [...shaderExits],
+        "--allow-uncompiled-entries", `SPU WGSL continuations ${label}`, relocatable);
       if (collectSpuPrograms) {
-        for (const program of JSON.parse(readFileSync(programCatalog, "utf8"))) {
+        for (const program of JSON.parse(readFileSync(continuation.programCatalog, "utf8"))) {
           if (!spuPrograms.has(program.symbol)) spuPrograms.set(program.symbol, { ...program, source: label });
         }
       }
       if (relocatable) {
-        const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
+        const catalog = JSON.parse(readFileSync(continuation.overlayCatalog, "utf8"));
         if (catalog) relocatableSpuImages.push(catalog);
       }
-      for (const pc of JSON.parse(readFileSync(entryCatalog, "utf8"))) blocks.set(pc, null);
+      for (const pc of JSON.parse(readFileSync(continuation.entryCatalog, "utf8"))) blocks.set(pc, null);
     }
     for (const { kernel, exits, shaderDir, shaderFile, source } of shaderCandidates) {
       if ([...exits].some(pc => !blocks.has(pc))) continue;
