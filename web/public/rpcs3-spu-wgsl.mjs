@@ -119,6 +119,14 @@ fn spu_ceq(ra: vec4<u32>, rb: vec4<u32>) -> vec4<u32> {
   return select(vec4<u32>(0u), vec4<u32>(0xffffffffu), ra == rb);
 }
 
+fn spu_ceqbi(value: vec4<u32>, immediate: u32) -> vec4<u32> {
+  let difference = value ^ vec4<u32>(immediate * 0x01010101u);
+  let low = vec4<u32>(0x7f7f7f7fu);
+  // Adding 127 to the low seven bits cannot carry into the next byte.
+  let equal = ~(difference | ((difference & low) + low)) & vec4<u32>(0x80808080u);
+  return (equal >> vec4<u32>(7u)) * vec4<u32>(255u);
+}
+
 fn spu_cgt(ra: vec4<u32>, rb: vec4<u32>) -> vec4<u32> {
   return select(vec4<u32>(0u), vec4<u32>(0xffffffffu), vec4<i32>(ra) > vec4<i32>(rb));
 }
@@ -397,11 +405,11 @@ function u32Hex(val) {
 // Reciprocal estimate and interpolation use the SPU encoding. Other SPU
 // floating-point operations require additional semantic validation.
 const registerOps = new Set([
-  0x001, 0x040, 0x041, 0x049, 0x053, 0x078, 0x079, 0x07b,
+  0x001, 0x040, 0x041, 0x049, 0x053, 0x05b, 0x078, 0x079, 0x07b,
   0x0c0, 0x0c1, 0x0c9, 0x1b8, 0x1d6, 0x1dc, 0x1f8, 0x1f9, 0x1fb, 0x1fc, 0x201, 0x240, 0x241, 0x249,
   0x253, 0x2a5, 0x2b4, 0x2c0, 0x2c1, 0x2c9, 0x2d0, 0x3c0, 0x3c4, 0x3cc, 0x3d4,
 ]);
-const immediateRegisterOps = new Set([0x04, 0x0c, 0x14, 0x1c, 0x44, 0x4c, 0x5c, 0x74, 0x75, 0x7c]);
+const immediateRegisterOps = new Set([0x04, 0x0c, 0x14, 0x1c, 0x44, 0x4c, 0x5c, 0x74, 0x75, 0x7c, 0x7e]);
 const directBranches = new Set([0x060, 0x062, 0x064, 0x066]);
 const isBranchHint = word => (word >>> 21) === 0x1ac || (word >>> 25) === 0x8 || (word >>> 25) === 0x9;
 
@@ -775,6 +783,12 @@ export function compileSpuBlockToWgsl(entryPc, lsWords, maxInstructions = 128, {
     if (op8 === 0x7c) {
       // ceqi
       lines.push(`  ctx.gpr[${rt}u] = spu_ceq(ctx.gpr[${ra}u], spu_splat_u32(${u32Hex(i10 >>> 0)}));`);
+      instructionsLowered++;
+      continue;
+    }
+    if (op8 === 0x7e) {
+      // ceqbi uses the low eight bits of the encoded immediate.
+      lines.push(`  ctx.gpr[${rt}u] = spu_ceqbi(ctx.gpr[${ra}u], ${u32Hex(i10 & 0xff)});`);
       instructionsLowered++;
       continue;
     }

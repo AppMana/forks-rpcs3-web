@@ -8,6 +8,18 @@ import { createSpuWgslDispatcher } from "../public/rpcs3-spu-wgsl-runtime.mjs";
 const legacyBundle = process.env.RPCS3_TEST_LEGACY_WGSL_BUNDLE;
 const packedBundle = process.env.RPCS3_TEST_PACKED_WGSL_BUNDLE;
 
+const packedByteCompareAndShift = Uint32Array.of(
+  (0x7e << 24) | (0x35a << 14) | (3 << 7) | 4, // ceqbi r4,r3,0x5a
+  (0x05b << 21) | (6 << 14) | (5 << 7) | 7, // shl r7,r5,r6
+  (0x060 << 23) | (0x40 << 7), // bra 0x100
+);
+
+it("admits CEQBI and variable SHL in one GPU block", () => {
+  const block = compileSpuBlockToWgsl(0, packedByteCompareAndShift);
+  expect(block.supportsGpuDispatch).toBe(true);
+  expect(block.gpuUnsupportedInstructions).toEqual([]);
+});
+
 it("bounds entry work at an early direct or indirect branch", () => {
   const nop = 0x201 << 21;
   expect(spuWgslEntryPrefixLength([nop, nop, 0x064 << 23])).toBe(3);
@@ -299,6 +311,20 @@ it.runIf(process.env.RPCS3_TEST_WEBGPU === "1")("commits a prebuilt shader again
     expect(Array.from(regs.subarray(6 * 4, 7 * 4))).toEqual([0, 0, 0, 4]);
     expect(Array.from(regs.subarray(0, 6 * 4))).toEqual(Array(24).fill(0xa5a5a5a5));
     expect(regs.at(-1)).toBe(0xa5a5a5a5);
+
+    const byteAndShift = packSpuWgslRegisters(compileSpuBlockToWgsl(0, packedByteCompareAndShift));
+    const runByteAndShift = createSpuWgslDispatcher([{
+      ...byteAndShift, entryPoint: byteAndShift.entryFnName,
+      url: `data:text/plain,${encodeURIComponent(byteAndShift.wgsl)}`,
+    }]);
+    const byteAndShiftCode = new DataView(memory.buffer, ls);
+    packedByteCompareAndShift.forEach((word, i) => byteAndShiftCode.setUint32(i * 4, word));
+    regs.set([0x5a5b5a00, 0x005a5a5a, 0x5b5958da, 0x5a5a5a5a], 3 * 4);
+    regs.set([1, 1, 1, 1], 5 * 4);
+    regs.set([0, 31, 32, 64], 6 * 4);
+    expect(await runByteAndShift(() => memory, 0, 0, ls)).toBe(0x100);
+    expect(Array.from(regs.subarray(4 * 4, 5 * 4))).toEqual([0xff00ff00, 0x00ffffff, 0, 0xffffffff]);
+    expect(Array.from(regs.subarray(7 * 4, 8 * 4))).toEqual([1, 0x80000000, 0, 1]);
 
     const shuffleWords = new Uint32Array(49);
     const registerBytes = new Uint8Array(memory.buffer, 0, 128 * 16);
