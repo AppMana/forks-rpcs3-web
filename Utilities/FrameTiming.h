@@ -4,7 +4,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace utils::frame_timing
@@ -54,6 +56,8 @@ namespace utils::frame_timing
 	inline std::uint32_t frame = 0;
 	inline std::uint32_t dropped = 0;
 	inline std::uint32_t capture_frame = 0;
+	inline std::uint32_t probe_frame = 0;
+	inline std::function<void()> probe;
 
 	inline double now_us()
 	{
@@ -136,7 +140,7 @@ namespace utils::frame_timing
 	};
 
 	// Enable before boot; the RSX thread is the sole producer.
-	inline void start(std::uint32_t capture_at = 0)
+	inline void start(std::uint32_t capture_at = 0, std::uint32_t probe_at = 0, std::function<void()> on_probe = {})
 	{
 		std::lock_guard lock(mutex);
 		samples.clear();
@@ -147,6 +151,8 @@ namespace utils::frame_timing
 		fifo_idle = fifo_idle_reason::running;
 		fifo_since = 0;
 		capture_frame = capture_at;
+		probe_frame = probe_at;
+		probe = std::move(on_probe);
 		enabled.store(true, std::memory_order_release);
 	}
 
@@ -155,14 +161,23 @@ namespace utils::frame_timing
 	{
 		if (!enabled.load(std::memory_order_acquire)) return false;
 		const double time = now_us();
-		std::lock_guard lock(mutex);
-		account_fifo_idle(time);
-		++frame;
-		if (samples.size() < 60'000) samples.push_back({frame, time, pending_phases, pending_longest_semaphore, vblank_count});
-		else ++dropped;
-		pending_phases = {};
-		pending_longest_semaphore = {};
-		return capture_frame != 0 && frame == capture_frame;
+		std::function<void()> on_probe;
+		bool capture_requested;
+		{
+			std::lock_guard lock(mutex);
+			account_fifo_idle(time);
+			++frame;
+			if (samples.size() < 60'000) samples.push_back({frame, time, pending_phases, pending_longest_semaphore, vblank_count});
+			else ++dropped;
+			pending_phases = {};
+			pending_longest_semaphore = {};
+			if (frame == probe_frame)
+				on_probe = std::move(probe);
+			capture_requested = capture_frame != 0 && frame == capture_frame;
+		}
+		if (on_probe)
+			on_probe();
+		return capture_requested;
 	}
 
 	inline std::uint32_t position()

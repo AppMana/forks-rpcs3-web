@@ -76,6 +76,7 @@ DYNAMIC_IMPORT("ntdll.dll", NtSetTimerResolution, NTSTATUS(ULONG DesiredResoluti
 #include "util/media_utils.h"
 #include "rpcs3_version.h"
 #include "Emu/System.h"
+#include "Emu/Memory/vm.h"
 #include "Emu/system_config.h"
 #include "Emu/system_utils.hpp"
 #include "Emu/savestate_utils.hpp"
@@ -832,6 +833,8 @@ int run_rpcs3(int argc, char** argv)
 	parser.addOption(QCommandLineOption("input-trace", "Replay frame-indexed controller input.", "path"));
 	parser.addOption(QCommandLineOption("benchmark-duration", "Stop a benchmark after this many milliseconds.", "milliseconds"));
 	parser.addOption(QCommandLineOption("benchmark-capture-frame", "Request an RSX capture after this guest flip (pauses playback).", "frame"));
+	parser.addOption(QCommandLineOption("benchmark-state-frame", "Sample selected guest words at this flip.", "frame"));
+	parser.addOption(QCommandLineOption("benchmark-state-addresses", "Comma-separated guest word addresses for the state sample.", "addresses"));
 	parser.addOption(QCommandLineOption("benchmark-progress", "Write the current guest flip for profiling coordination.", "path"));
 	parser.addOption(QCommandLineOption("benchmark-report", "Write emulated flip timestamps on shutdown.", "path"));
 	parser.addOption(QCommandLineOption(arg_fullscreen, "Run games in fullscreen mode. Only used when no-gui is set."));
@@ -915,9 +918,45 @@ int run_rpcs3(int argc, char** argv)
 	}
 	if (parser.isSet("benchmark-report"))
 	{
-		utils::frame_timing::start(capture_frame);
+		struct state_sample
+		{
+			std::mutex mutex;
+			QJsonObject words;
+		};
+		const auto snapshot = std::make_shared<state_sample>();
+		u32 state_frame = 0;
+		std::function<void()> probe;
+		if (parser.isSet("benchmark-state-frame") || parser.isSet("benchmark-state-addresses"))
+		{
+			bool valid = false;
+			state_frame = parser.value("benchmark-state-frame").toUInt(&valid);
+			const auto addresses = parser.value("benchmark-state-addresses").split(',');
+			if (!valid || !state_frame || addresses.size() > 64)
+				report_fatal_error("benchmark state sampling requires a positive frame and up to 64 word addresses");
+			std::vector<u32> words;
+			for (const auto& address : addresses)
+			{
+				const u32 value = address.toUInt(&valid, 0);
+				if (!valid || value % sizeof(u32))
+					report_fatal_error("benchmark-state-addresses requires aligned guest word addresses");
+				words.push_back(value);
+			}
+			probe = [snapshot, words = std::move(words)]
+			{
+				QJsonObject values;
+				for (const u32 address : words)
+				{
+					be_t<u32> word{};
+					values.insert(QStringLiteral("0x") + QString::number(address, 16),
+						vm::try_access(address, &word, sizeof(word), false) ? QJsonValue(static_cast<double>(+word)) : QJsonValue(QJsonValue::Null));
+				}
+				const std::lock_guard lock(snapshot->mutex);
+				snapshot->words = std::move(values);
+			};
+		}
+		utils::frame_timing::start(capture_frame, state_frame, std::move(probe));
 		const auto output = parser.value("benchmark-report");
-		QObject::connect(app.data(), &QCoreApplication::aboutToQuit, [output]
+		QObject::connect(app.data(), &QCoreApplication::aboutToQuit, [output, snapshot, state_frame]
 		{
 			const auto batch = utils::frame_timing::drain();
 			QJsonArray frames;
@@ -926,9 +965,20 @@ int run_rpcs3(int argc, char** argv)
 				frames.append(QJsonObject{{"emuFlipId", static_cast<double>(sample.frame)}, {"elapsedMs", (sample.time_us - start) / 1000.0}, {"monotonicUs", sample.time_us}});
 			QFile file(output);
 			if (!file.open(QIODevice::WriteOnly)) { sys_log.error("Cannot write benchmark report"); return; }
-			file.write(QJsonDocument(QJsonObject{{"schemaVersion", 2}, {"frames", frames}, {"dropped", static_cast<double>(batch.dropped)},
-				{"inputEntriesApplied", static_cast<double>(injected_pad::applied())}}).toJson());
+			QJsonObject report{{"schemaVersion", 2}, {"frames", frames}, {"dropped", static_cast<double>(batch.dropped)},
+				{"inputEntriesApplied", static_cast<double>(injected_pad::applied())}};
+			if (state_frame)
+			{
+				const std::lock_guard lock(snapshot->mutex);
+				if (!snapshot->words.isEmpty())
+					report.insert("stateProbe", QJsonObject{{"emuFlipId", static_cast<double>(state_frame)}, {"debugWords", snapshot->words}});
+			}
+			file.write(QJsonDocument(report).toJson());
 		});
+	}
+	else if (parser.isSet("benchmark-state-frame") || parser.isSet("benchmark-state-addresses"))
+	{
+		report_fatal_error("benchmark state sampling requires benchmark-report");
 	}
 
 	if (parser.isSet("benchmark-progress"))

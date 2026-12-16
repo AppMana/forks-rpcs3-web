@@ -18,6 +18,7 @@
 //   node web/scripts/query-profile.mjs report.json --thread-snapshot --search "RSX|SPU|sys_lwmutex"
 //   node web/scripts/query-profile.mjs report.json --replay-options
 //   node web/scripts/query-profile.mjs report.json --debug-words --gameplay-start-flip 4601 --top 3
+//   node web/scripts/query-profile.mjs report.json --state-reference native-flips.json
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 4613 --gameplay-end-flip 4702
 //   node web/scripts/query-profile.mjs link-report.json --search "cellSpurs|cellFiber" --top 8
 //   node web/scripts/query-profile.mjs link-report.json --importer 'EBOOT' --link-policy guest-aot --top 8
@@ -62,6 +63,10 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--category") opts.category = argv[++i];
     else if (a === "--descriptor-timeline") opts.descriptorTimeline = true;
+    else if (a === "--state-reference") {
+      opts.stateReference = argv[++i];
+      if (!opts.stateReference) throw new Error("--state-reference requires a native JSON report");
+    }
     else if (a === "--search" || a === "--grep") opts.search = argv[++i];
     else if (a === "--importer") opts.importer = new RegExp(argv[++i], "i");
     else if (a === "--link-policy") opts.linkPolicy = argv[++i];
@@ -166,6 +171,20 @@ function summarizeReportJson(data, opts) {
   const result = data.result ?? data;
   if (opts.descriptorTimeline) return summarizeDescriptorTimeline(data, result, opts);
   const frames = result.frames ?? data.frames ?? [];
+  if (opts.stateReference) {
+    const nativeReport = JSON.parse(fs.readFileSync(opts.stateReference, "utf8"));
+    const probe = nativeReport.stateProbe ?? nativeReport.flips?.stateProbe;
+    const expected = Object.entries(probe?.debugWords ?? {});
+    if (!Number.isSafeInteger(probe?.emuFlipId) || !expected.length) throw new Error("Native reference has no state probe");
+    const browser = (frames.length ? frames : [result]).find(({ emuFlipId }) => emuFlipId === probe.emuFlipId)?.debugWords ?? {};
+    const differences = expected.flatMap(([address, native]) => {
+      const observed = browser[address];
+      if (Number.isInteger(native) && Number.isInteger(observed) && observed === native) return [];
+      return [{ address, native, browser: observed ?? null }];
+    });
+    if (differences.length) process.exitCode = 1;
+    return { flip: probe.emuFlipId, compared: expected.length, differences: differences.length, words: differences.slice(0, opts.top) };
+  }
   if (opts.debugWords) {
     return frames.filter(({ emuFlipId, debugWords }) => debugWords && Object.keys(debugWords).length &&
       emuFlipId >= opts.gameplayStartFlip && emuFlipId <= opts.gameplayEndFlip)
@@ -668,7 +687,7 @@ function summarizeLinkReport(report, opts) {
 const opts = parseArgs(process.argv);
 if (opts.spuCatalog && !opts.callers) throw new Error("--spu-catalog requires --callers or --callers-regex");
 if (!opts.files.length) {
-  console.error("Usage: node web/scripts/query-profile.mjs <file.cpuprofile|report.json|trace.json|link-report.json> [--category hle|spu|ppu|rsx] [--descriptor-timeline] [--search regex] [--callers fn] [--top 20]");
+  console.error("Usage: node web/scripts/query-profile.mjs <file.cpuprofile|report.json|trace.json|link-report.json> [--category hle|spu|ppu|rsx] [--descriptor-timeline] [--state-reference native-flips.json] [--search regex] [--callers fn] [--top 20]");
   process.exit(1);
 }
 

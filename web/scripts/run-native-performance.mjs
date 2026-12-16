@@ -29,6 +29,8 @@ if (perfFromFrame) {
 }
 if (process.env.RPCS3_INPUT_TRACE) args.push("--input-trace", path.resolve(process.env.RPCS3_INPUT_TRACE));
 const captureFrame = Number(process.env.RPCS3_CAPTURE_RSX_FRAME || 0);
+const stateFrame = process.env.RPCS3_STATE_PROBE_FRAME;
+if (stateFrame) args.push("--benchmark-state-frame", stateFrame, "--benchmark-state-addresses", process.env.RPCS3_DEBUG_ADDRESSES ?? "");
 if (!Number.isSafeInteger(captureFrame) || captureFrame < 0 || captureFrame > 0xffffffff)
   throw new Error("RPCS3_CAPTURE_RSX_FRAME must be an unsigned 32-bit frame number");
 const nativeConfigDirectory = path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), ".config"), "rpcs3");
@@ -146,6 +148,9 @@ try {
   }
   report.exit = await exited;
   report.flips = JSON.parse(await readFile(frameFile, "utf8"));
+  if (stateFrame && report.flips.stateProbe?.emuFlipId !== Number(stateFrame)) {
+    throw new Error(`no guest memory sample at requested flip ${stateFrame}`);
+  }
   if (captureFrame) {
     let capturePath;
     const lines = createInterface({ input: createReadStream(path.join(nativeLogDirectory, "RPCS3.log")), crlfDelay: Infinity });

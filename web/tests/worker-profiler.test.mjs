@@ -76,6 +76,26 @@ describe("benchmark accounting", () => {
     }
   });
 
+  it("compares captured state words at the exact reference flip", () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "rpcs3-state-reference-"));
+    try {
+      const indexer = fileURLToPath(new URL("../scripts/query-profile.mjs", import.meta.url));
+      const report = path.join(directory, "report.json");
+      const reference = path.join(directory, "native-flips.json");
+      writeFileSync(reference, JSON.stringify({ stateProbe: { emuFlipId: 5, debugWords: { "0x10": 8, "0x20": 0 } } }));
+      writeFileSync(report, JSON.stringify({ result: { frames: [
+        { emuFlipId: 4, debugWords: { "0x10": 4 } },
+        { emuFlipId: 5, debugWords: { "0x10": 8, "0x20": 0 } },
+      ] } }));
+      const args = [indexer, report, "--state-reference", reference];
+      expect(JSON.parse(execFileSync(process.execPath, args, { encoding: "utf8" }))).toMatchObject({ flip: 5, compared: 2, differences: 0 });
+      writeFileSync(report, JSON.stringify({ result: { emuFlipId: 4, debugWords: { "0x10": 8, "0x20": 0 } } }));
+      expect(() => execFileSync(process.execPath, args, { stdio: "pipe" })).toThrow();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it("recovers the descriptor timeline from a faulting replay", () => {
     const directory = mkdtempSync(path.join(tmpdir(), "rpcs3-descriptor-report-"));
     try {
