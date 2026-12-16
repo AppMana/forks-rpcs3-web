@@ -5167,6 +5167,20 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 	{
 		spu_web_capture_dma_source(*_this, args, watch);
 	}
+	// Native local store has adjacent aliases. Wasm uses a single backing,
+	// so a transfer crossing its end must explicitly wrap to offset zero.
+	const u32 local_remaining = SPU_LS_SIZE - (args.lsa & (SPU_LS_SIZE - 1));
+	if (args.size > local_remaining) [[unlikely]]
+	{
+		spu_mfc_cmd fragment = args;
+		fragment.size = static_cast<u16>(local_remaining);
+		do_dma_transfer(_this, fragment, ls);
+		fragment.eal += local_remaining;
+		fragment.lsa = 0;
+		fragment.size = static_cast<u16>(args.size - local_remaining);
+		do_dma_transfer(_this, fragment, ls);
+		return;
+	}
 	u8* const guest_ptr = spu_web_dma_contiguous_ptr(args.eal, args.size);
 	if (!guest_ptr) [[unlikely]]
 	{
@@ -6054,7 +6068,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 
 	u32 index = fetch_size;
 
-	auto item_ptr = _ptr<const list_element>(args.eal & 0x3fff8);
+	u32 list_offset = args.eal & 0x3fff8;
 	u32 arg_lsa = args.lsa & 0x3fff0;
 	u32 arg_size = args.size;
 
@@ -6082,9 +6096,23 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 		// Check if fetching is needed
 		if (index == fetch_size)
 		{
-			const v128 data0 = v128::loadu(item_ptr, 0);
-			const v128 data1 = v128::loadu(item_ptr, 1);
-			const v128 data2 = v128::loadu(item_ptr, 2);
+			const auto load_pair = [&](u32 offset)
+			{
+				offset &= SPU_LS_SIZE - 1;
+#ifdef RPCS3_WEB
+				if (offset == SPU_LS_SIZE - sizeof(list_element)) [[unlikely]]
+				{
+					v128 pair;
+					std::memcpy(&pair, ls + offset, sizeof(list_element));
+					std::memcpy(reinterpret_cast<u8*>(&pair) + sizeof(list_element), ls, sizeof(list_element));
+					return pair;
+				}
+#endif
+				return v128::loadu(ls + offset, 0);
+			};
+			const v128 data0 = load_pair(list_offset);
+			const v128 data1 = load_pair(list_offset + 16);
+			const v128 data2 = load_pair(list_offset + 32);
 
 			// In a perfect world this would not be needed until after the if but relying on the compiler to keep the elements in SSE registers through it all is unrealistic
 			std::memcpy(&items[sizeof(v128) / sizeof(list_element) * 0], &data0, sizeof(v128));
@@ -6170,7 +6198,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 					u8* dst = this->ls + arg_lsa;
 #endif
 					arg_lsa += fetch_size * utils::align<u32>(s_size, 16);
-					item_ptr += fetch_size;
+					list_offset += fetch_size * sizeof(list_element);
 					arg_size -= fetch_size * 8;
 
 #ifdef RPCS3_WEB
@@ -6436,7 +6464,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 #undef MOV_128
 					// Optimization miss, revert changes
 					arg_lsa -= fetch_size * utils::align<u32>(s_size, 16);
-					item_ptr -= fetch_size;
+					list_offset -= fetch_size * sizeof(list_element);
 					arg_size += fetch_size * 8;
 #endif
 				}
@@ -6449,12 +6477,14 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 		const u32 size = items[index].ts & ts_mask;
 		const u32 addr = items[index].ea;
 #ifdef RPCS3_WEB
+		arg_lsa &= SPU_LS_SIZE - 1;
 		const bool inline_get = optimization_compatible == MFC_GET_CMD &&
 			(!g_cfg.core.spu_accurate_dma || addr >= rsx::constants::local_mem_base);
 		// Accurate main-memory GETs resolve the address in do_dma_transfer.
 		u8* const host_ptr = (inline_get || optimization_compatible == MFC_PUT_CMD)
 			? spu_web_dma_contiguous_ptr(addr, static_cast<u16>(size)) : nullptr;
-		const bool host_contiguous = !size || addr >= RAW_SPU_BASE_ADDR || host_ptr != nullptr;
+		const bool local_contiguous = ((arg_lsa | (addr & 0xf)) + size) <= SPU_LS_SIZE;
+		const bool host_contiguous = local_contiguous && (!size || addr >= RAW_SPU_BASE_ADDR || host_ptr != nullptr);
 #else
 		constexpr bool host_contiguous = true;
 		constexpr bool inline_get = true;
@@ -6735,7 +6765,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 			break;
 		}
 
-		item_ptr++;
+		list_offset += sizeof(list_element);
 
 		if (items[index].sb & 0x80) [[unlikely]]
 		{
@@ -6753,7 +6783,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 			ch_stall_stat.set_value(std::rotl<u32>(1, args.tag) | ch_stall_stat.get_value());
 
 			args.tag |= 0x80; // Set stalled status
-			args.eal = ::narrow<u32>(reinterpret_cast<const u8*>(item_ptr) - this->ls);
+			args.eal = list_offset & (SPU_LS_SIZE - 1);
 			args.lsa = arg_lsa;
 			args.size = arg_size;
 			return false;
