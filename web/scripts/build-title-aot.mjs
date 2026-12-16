@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,6 +18,7 @@ const spuCatalogOnly = args.includes("--spu-catalog-only");
 const spuCatalogSource = option("spu-catalog-source");
 const spuOnly = spuCatalogOnly || args.includes("--spu-only");
 const ppuOnly = args.includes("--ppu-only");
+const adoptExistingPpu = args.includes("--adopt-existing-ppu");
 const spuChain = args.includes("--spu-chain");
 const gameRuntimeFirmware = args.includes("--game-runtime-firmware");
 const profileSpuEdges = args.includes("--spu-profile-edges");
@@ -27,7 +28,7 @@ const keepSpuLinkInputs = args.includes("--keep-spu-link-inputs");
 const collectSpuPrograms = Boolean(spuEdgeProfile || spuCatalogOnly || keepSpuLinkInputs);
 const packWgslRegisters = args.includes("--pack-spu-wgsl-registers");
 if (!firmwareArg || !discArg || !outputArg) {
-  throw new Error("usage: build-title-aot.mjs --firmware=DEV_FLASH --disc=ISO --out=DIR [--game-data=DIR] [--game-runtime-firmware] [--link-report-only | --relink-hle | --spu-only | --spu-catalog-only [--spu-catalog-source=firmware|disc|game-data] | --ppu-only] [--spu-overlays=JSON] [--compiler=PATH] [--jobs=N] [--no-ppu-regions] [--inline-ppu-writes] [--pack-spu-wgsl-registers] [--spu-chain] [--spu-profile-edges | --spu-edge-profile=JSON [--spu-region-symbol=REGEX]] [--keep-spu-link-inputs]");
+  throw new Error("usage: build-title-aot.mjs --firmware=DEV_FLASH --disc=ISO --out=DIR [--game-data=DIR] [--game-runtime-firmware] [--link-report-only | --relink-hle | --spu-only | --spu-catalog-only [--spu-catalog-source=firmware|disc|game-data] | --ppu-only] [--spu-overlays=JSON] [--compiler=PATH] [--jobs=N] [--no-ppu-regions] [--inline-ppu-writes] [--adopt-existing-ppu] [--pack-spu-wgsl-registers] [--spu-chain] [--spu-profile-edges | --spu-edge-profile=JSON [--spu-region-symbol=REGEX]] [--keep-spu-link-inputs]");
 }
 if (profileSpuEdges && spuEdgeProfile) throw new Error("choose either SPU edge sampling or a recorded SPU edge profile");
 if (spuCatalogSource !== undefined && (!spuCatalogOnly || !["firmware", "disc", "game-data"].includes(spuCatalogSource))) {
@@ -236,6 +237,33 @@ function writeLinkJson(path, value) {
   }
 }
 
+function readCachedPpu(moduleDir, sha1, relocatable, sourceHash) {
+  try {
+    let stamp;
+    try {
+      stamp = JSON.parse(readFileSync(join(moduleDir, "build-input.json"), "utf8"));
+    } catch (error) {
+      if (error.code !== "ENOENT" || !adoptExistingPpu) throw error;
+    }
+    if (stamp && stamp.sourceHash !== sourceHash) return;
+    const manifest = JSON.parse(readFileSync(join(moduleDir, "manifest.json"), "utf8"));
+    const policy = manifest.codegen;
+    if (manifest.version !== 2 || manifest.sha1 !== sha1 || policy?.returnDispatch !== true ||
+      policy.inlineReads !== true || policy.inlineWrites !== Boolean(ppuStores.length) ||
+      policy.wasmRegions !== !ppuRegions.length || (policy.inlineWrites && policy.inlineStoreAbi !== 1) ||
+      !Array.isArray(manifest.parts) || !manifest.parts.length ||
+      !manifest.parts.every(part => {
+        if (part.relocatable !== relocatable || typeof part.url !== "string" ||
+          basename(part.url) !== part.url || !part.url.endsWith(".wasm")) return false;
+        const file = statSync(join(moduleDir, part.url));
+        return file.isFile() && file.size > 0;
+      })) return;
+    return manifest;
+  } catch (error) {
+    if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+  }
+}
+
 function buildTitle(scratch) {
   if (spuCatalogOnly) mkdirSync(output, { recursive: true });
   const disc = join(scratch, "disc");
@@ -265,6 +293,7 @@ function buildTitle(scratch) {
   const prxModules = {};
   const overlayModules = new Map();
   let ppuPolicy;
+  const { size: compilerSize, mtimeMs: compilerModified } = statSync(compiler);
 
   function buildSpuImage(path, entries, label, relocatable = false) {
     const bytes = readFileSync(path);
@@ -425,7 +454,7 @@ function buildTitle(scratch) {
       const summary = join(inputDir, "input.json");
       const spuImages = linkReportOnly || ppuOnly ? [] : ["--spu-ls-dir", imageDir];
       run(compiler, ["extract", input, "-o", descriptor, "--json", summary, ...spuImages, ...relocation], `Extract ${label}`);
-      const { hasPpuCode, prxBaseAddr, stubs, functionExports, firmwareResources } = JSON.parse(readFileSync(summary, "utf8"));
+      const { sha1, hasPpuCode, prxBaseAddr, stubs, functionExports, firmwareResources } = JSON.parse(readFileSync(summary, "utf8"));
       const hasFirmwareResources = kind === "firmware" && (firmwareResources?.spursTaskset || firmwareResources?.fiberScheduler);
       const taskset = kind === "firmware" && firmwareResources?.spursTaskset;
       if (kind === "firmware" && hash === libsreSha256 && (!taskset || !firmwareResources?.spursJobChain)) {
@@ -452,8 +481,20 @@ function buildTitle(scratch) {
       const manifestPath = hasPpuCode && !spuOnly ? join(moduleDir, "manifest.json") : null;
       if (manifestPath) {
         const hleExports = kind === "firmware" && relocatable ? ["--link-hle-exports"] : [];
-        run(compiler, ["build", descriptor, "-o", moduleDir, "--return-dispatch", ...hleExports, ...ppuRegions, ...ppuStores, "-j", String(jobs)], `PPU AOT ${label}`);
-        const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+        const codegenArgs = ["--return-dispatch", ...hleExports, ...ppuRegions, ...ppuStores];
+        const sourceHash = createHash("sha256").update(JSON.stringify({
+          hash, sha1, relocatable, compiler, compilerSize, compilerModified, codegenArgs,
+        })).digest("hex");
+        let manifest = readCachedPpu(moduleDir, sha1, relocatable, sourceHash);
+        if (!manifest) {
+          mkdirSync(moduleDir, { recursive: true });
+          writeLinkJson(join(moduleDir, "build-input.json"), { sourceHash: null });
+          run(compiler, ["build", descriptor, "-o", moduleDir, ...codegenArgs, "-j", String(jobs)], `PPU AOT ${label}`);
+          manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+        } else {
+          console.error(`[title AOT] reused PPU module ${label}`);
+        }
+        writeLinkJson(join(moduleDir, "build-input.json"), { sourceHash });
         ppuPolicy ??= manifest.codegen;
         if (relocatable) {
           prxModules[manifest.sha1] = {
@@ -574,7 +615,7 @@ function buildTitle(scratch) {
   }
   const prx = "prx.json";
   writeFileSync(join(output, prx), `${JSON.stringify({ version: 1, codegen: ppuPolicy, modules: prxModules }, null, 2)}\n`);
-  writeFileSync(join(output, "inventory.json"), `${JSON.stringify({ version: 1, gameRuntimeFirmware, executables: inventory, ppu: boot.manifest, spu, prx, shaders, links: "link-report.json" }, null, 2)}\n`);
+  writeLinkJson(join(output, "inventory.json"), { version: 1, gameRuntimeFirmware, executables: inventory, ppu: boot.manifest, spu, prx, shaders, links: "link-report.json" });
   console.log(`Prebuilt ${modules.size} PPU modules and ${images.size} SPU image entries with ${requiredHle.length} required HLE symbols`);
 }
 
