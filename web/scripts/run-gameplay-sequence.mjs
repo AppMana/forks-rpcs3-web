@@ -189,6 +189,8 @@ for (let i = 1; i < list.length; i++) {
   const dpf = ((b.directStats?.draws ?? 0) - (a.directStats?.draws ?? 0)) / de;
   if (dpf >= gameplayAnchor) firstDraw ??= b;
   if (dpf > maxDpf) maxDpf = dpf;
+  // A sparse sample straddling the start also contains warmup flips and time.
+  if (a.emuFlipId < gameplayStartFlip - 1) continue;
   if (gameplay.length || (b.emuFlipId >= gameplayStartFlip && dpf >= gameplayAnchor)) {
     beforeGameplay ??= a;
     gameplayDraws += dpf * de;
