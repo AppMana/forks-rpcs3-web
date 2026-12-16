@@ -5062,43 +5062,59 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 	perf_meter<"DMA"_u32> perf_;
 	const bool is_get = (args.cmd & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK | MFC_START_MASK)) == MFC_GET_CMD;
 #ifndef RPCS3_WEB
-	// PC and offset identify a DMA result independently of the guest allocator.
+	// PC and offset identify a GET independently of the guest allocator.
+	// An effective address pairs the reads and writes of a known word.
 	static const auto probe = []
 	{
-		std::pair<u32, u32> result{umax, 0};
+		struct probe_settings
+		{
+			u32 pc = umax;
+			u32 offset = 0;
+			u32 ea = umax;
+		} result;
 		if (const char* setting = std::getenv("RPCS3_NATIVE_SPU_DMA_PROBE"))
 		{
-			unsigned pc = 0, offset = 0;
+			unsigned pc = 0, offset = 0, ea = 0;
 			char extra;
-			if (std::sscanf(setting, "%x:%x%c", &pc, &offset, &extra) == 2 &&
+			if (std::sscanf(setting, "ea:%x%c", &ea, &extra) == 1 && ea % 4 == 0)
+				result.ea = ea;
+			else if (std::sscanf(setting, "%x:%x%c", &pc, &offset, &extra) == 2 &&
 				pc < SPU_LS_SIZE && offset < SPU_LS_SIZE && (pc | offset) % 4 == 0)
-				result = {pc, offset};
+			{
+				result.pc = pc;
+				result.offset = offset;
+			}
 		}
 		return result;
 	}();
-	const u32 probe_lsa = (args.lsa & (SPU_LS_SIZE - 1)) + probe.second;
-	struct completed_get_probe
+	const bool watch_ea = probe.ea != umax;
+	const u32 watched_offset = watch_ea ? probe.ea - args.eal : probe.offset;
+	const bool watched = _this && ls && args.cmd != MFC_SDCRZ_CMD &&
+		(watch_ea ? probe.ea >= args.eal : is_get && _this->pc == probe.pc) &&
+		args.size >= sizeof(u32) && watched_offset <= args.size - sizeof(u32);
+	const u32 probe_lsa = (args.lsa & (SPU_LS_SIZE - 1)) + (watched ? watched_offset : 0);
+	struct completed_dma_probe
 	{
 		const spu_thread* spu;
 		u32 ea;
 		const u8* word;
+		bool is_get;
 		int exception_depth = word ? std::uncaught_exceptions() : 0;
 
-		~completed_get_probe()
+		~completed_dma_probe()
 		{
 			if (!word || std::uncaught_exceptions() != exception_depth)
 				return;
-			static atomic_t<u32> samples{0};
-			if (samples.fetch_add(1) >= 128)
+			static atomic_t<u32> samples[2]{};
+			if (samples[is_get].fetch_add(1) >= 128)
 				return;
 			be_t<u32> value;
 			std::memcpy(&value, word, sizeof(value));
-			std::fprintf(stderr, "RPCS3 native SPU DMA probe: thread=0x%x pc=0x%05x ea=0x%08x word=0x%08x\n",
-				spu->id, spu->pc, ea, +value);
+			std::fprintf(stderr, "RPCS3 native SPU DMA probe: direction=%s thread=0x%x pc=0x%05x ea=0x%08x word=0x%08x\n",
+				is_get ? "GET" : "PUT", spu->id, spu->pc, ea, +value);
 		}
-	} get_probe{_this, args.eal + probe.second,
-		is_get && _this && ls && _this->pc == probe.first && args.size >= sizeof(u32) &&
-			probe.second <= args.size - sizeof(u32) && probe_lsa <= SPU_LS_SIZE - sizeof(u32) ? ls + probe_lsa : nullptr};
+	} dma_probe{_this, args.eal + watched_offset,
+		watched && probe_lsa <= SPU_LS_SIZE - sizeof(u32) ? ls + probe_lsa : nullptr, is_get};
 #endif
 #ifdef RPCS3_WEB
 	if (const u32 watch = g_spu_web_watch_ls_address; watch < SPU_LS_SIZE && is_get && _this && g_spu_web_capture_mode.load() != spu_web_capture_mode::fault) [[unlikely]]

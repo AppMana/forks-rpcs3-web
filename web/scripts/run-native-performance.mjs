@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 const [target, directory, config] = process.argv.slice(2);
 if (!target || !directory || !config) throw new Error("usage: run-native-performance.mjs target output-directory config.yml");
 // RPCS3_NATIVE_SPU_DMA_PROBE=PC:OFFSET samples a completed GET's local-store word.
+// RPCS3_NATIVE_SPU_DMA_PROBE=ea:ADDRESS samples both DMA directions at a guest address.
 // Use hexadecimal values and enable MFC Debug in the native LLVM config to route commands through the probe.
 const output = path.resolve(directory);
 await mkdir(output, { recursive: true });
