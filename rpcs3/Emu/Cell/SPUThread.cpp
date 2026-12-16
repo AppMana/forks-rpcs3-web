@@ -5074,6 +5074,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			u32 pc = umax;
 			u32 offset = 0;
 			u32 ea = umax;
+			u32 first_flip = 0;
 		} result;
 		if (const char* setting = std::getenv("RPCS3_NATIVE_SPU_DMA_PROBE"))
 		{
@@ -5088,13 +5089,21 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 				result.offset = offset;
 			}
 		}
+		if (const char* setting = std::getenv("RPCS3_NATIVE_SPU_DMA_PROBE_START_FLIP"))
+		{
+			unsigned flip = 0;
+			char extra;
+			if (std::sscanf(setting, "%u%c", &flip, &extra) == 1)
+				result.first_flip = flip;
+		}
 		return result;
 	}();
 	const bool watch_ea = probe.ea != umax;
 	const u32 watched_offset = watch_ea ? probe.ea - args.eal : probe.offset;
 	const bool watched = _this && ls && args.cmd != MFC_SDCRZ_CMD &&
 		(watch_ea ? probe.ea >= args.eal : is_get && _this->pc == probe.pc) &&
-		args.size >= sizeof(u32) && watched_offset <= args.size - sizeof(u32);
+		args.size >= sizeof(u32) && watched_offset <= args.size - sizeof(u32) &&
+		(!probe.first_flip || utils::frame_timing::position() >= probe.first_flip);
 	const u32 probe_lsa = (args.lsa & (SPU_LS_SIZE - 1)) + (watched ? watched_offset : 0);
 	struct completed_dma_probe
 	{

@@ -25,6 +25,7 @@
 //   node web/scripts/query-profile.mjs spu-edge-profile.json --search '0x07820' --top 8
 //   node web/scripts/query-profile.mjs cold-edge-profile.json --edge-baseline quick-edge-profile.json --top 8
 //   node web/scripts/query-profile.mjs replay.log --watch-writers --search '0x20300580' --top 5
+//   node web/scripts/query-profile.mjs native.log --native-dma-timeline --state-reference native-flips.json --gameplay-start-flip 4601
 //   node web/scripts/query-profile.mjs capture.ls --spu-call
 import fs from "node:fs";
 import path from "node:path";
@@ -105,6 +106,7 @@ function parseArgs(argv) {
     else if (a === "--replay-options") opts.replayOptions = true;
     else if (a === "--replay-window") opts.replayWindow = true;
     else if (a === "--watch-writers") opts.watchWriters = true;
+    else if (a === "--native-dma-timeline") opts.nativeDmaTimeline = true;
     else if (a === "--spu-call") opts.spuCall = true;
     else if (a === "--combine-workers") opts.combineWorkers = opts.allWorkers = true;
     else if (a === "--json") opts.json = true;
@@ -736,6 +738,46 @@ if (opts.spuCall) {
   }, null, 2));
   process.exit(0);
 }
+if (opts.nativeDmaTimeline) {
+  const reference = opts.stateReference ? JSON.parse(fs.readFileSync(opts.stateReference, "utf8")) : null;
+  const flips = reference?.frames ?? reference?.flips?.frames ?? [];
+  if (reference && (!flips.length || flips.some(({ monotonicUs }, index) =>
+    !Number.isFinite(monotonicUs) || (index > 0 && monotonicUs < flips[index - 1].monotonicUs)))) {
+    throw new Error("Native DMA timeline requires ordered monotonic flip timestamps");
+  }
+  if (!reference && (opts.gameplayStartFlip || Number.isFinite(opts.gameplayEndFlip))) {
+    throw new Error("Filtering native DMA by flip requires --state-reference");
+  }
+
+  const records = [];
+  const fields = /native SPU DMA probe: direction=(GET|PUT) thread=(0x[\da-f]+) pc=(0x[\da-f]+) ea=(0x[\da-f]+) ls=(0x[\da-f]+) size=(0x[\da-f]+) offset=(0x[\da-f]+) monotonicUs=([\d.]+) word=(0x[\da-f]+)/i;
+  const lines = createInterface({ input: fs.createReadStream(targetFile), crlfDelay: Infinity });
+  for await (const line of lines) {
+    const match = fields.exec(line);
+    if (!match) continue;
+    const [, direction, thread, pc, ea, ls, size, offset, timestamp, word] = match;
+    records.push({ direction, thread, pc, ea, ls, size, offset, monotonicUs: Number(timestamp), word });
+  }
+  records.sort((a, b) => a.monotonicUs - b.monotonicUs);
+
+  const search = opts.search ? new RegExp(opts.search, "i") : null;
+  let flipIndex = 0;
+  const matched = records.filter(record => {
+    if (reference) {
+      while (flipIndex < flips.length && flips[flipIndex].monotonicUs < record.monotonicUs) flipIndex++;
+      record.endingFlip = flips[flipIndex]?.emuFlipId ?? null;
+      if (record.endingFlip === null || record.endingFlip < opts.gameplayStartFlip || record.endingFlip > opts.gameplayEndFlip) {
+        return false;
+      }
+    }
+    return !search || search.test(JSON.stringify(record));
+  });
+  const words = {};
+  for (const { word } of matched) words[word] = (words[word] ?? 0) + 1;
+  console.log(JSON.stringify({ records: records.length, matches: matched.length, words, events: matched.slice(-opts.top) }, null, 2));
+  process.exit(0);
+}
+
 if (opts.watchWriters) {
   const writers = new Map();
   const timestampsByAddress = new Map();
