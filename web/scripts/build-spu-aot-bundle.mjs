@@ -4,7 +4,7 @@
 // Programs are exported by name (`__spu-0x<entry>-<hash>`); a module stays
 // under V8's 100,000-export limit by capping programs per part.
 //
-//   node scripts/build-spu-aot-bundle.mjs IR_DIR OUT_DIR [--jobs=N] [--per-part=N] [--chain] [--base-manifest=PATH] [--overlay-catalog=PATH]
+//   node scripts/build-spu-aot-bundle.mjs IR_DIR OUT_DIR [--jobs=N] [--per-part=N] [--chain] [--shard-by-image --program-catalog=PATH] [--base-manifest=PATH] [--overlay-catalog=PATH]
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -16,7 +16,7 @@ import { selectSpuRegions, emitSpuRegion } from "./spu-regions.mjs";
 
 const [inputArg, outputArg, ...options] = process.argv.slice(2);
 if (!inputArg || !outputArg) {
-  throw new Error("usage: build-spu-aot-bundle.mjs IR_DIR OUT_DIR [--jobs=N] [--per-part=N] [--chain] [--base-manifest=PATH] [--overlay-catalog=PATH] [--plan-regions --edge-profile=PATH --program-catalog=PATH --region-members=N --region-limit=N]");
+  throw new Error("usage: build-spu-aot-bundle.mjs IR_DIR OUT_DIR [--jobs=N] [--per-part=N] [--chain] [--shard-by-image --program-catalog=PATH] [--base-manifest=PATH] [--overlay-catalog=PATH] [--plan-regions --edge-profile=PATH --program-catalog=PATH --region-members=N --region-limit=N]");
 }
 const option = (name, fallback) => {
   const found = options.find((entry) => entry.startsWith(`--${name}=`));
@@ -66,6 +66,21 @@ const regionPattern = regionSymbol && new RegExp(regionSymbol, "i");
 const sourceHash = createHash("sha256");
 for (const source of sources) sourceHash.update(source).update("\0").update(readFileSync(join(inputDirectory, source)));
 const sourceSha256 = sourceHash.digest("hex");
+const shardByImage = options.includes("--shard-by-image");
+const programCatalogPath = pathOption("program-catalog");
+if (shardByImage) {
+  if (!programCatalogPath) throw new Error("--shard-by-image requires --program-catalog");
+  const images = new Map(JSON.parse(readFileSync(programCatalogPath, "utf8"))
+    .filter(program => typeof program.source === "string" && program.source.length)
+    .map(program => [program.symbol + ".wasm.ll", program.source]));
+  if (!sources.some(source => images.has(source))) throw new Error("SPU program catalog has no matching image provenance");
+  // Keep the source hash independent of layout so sampled edges can be reused.
+  sources.sort((a, b) => {
+    const imageA = images.get(a) ?? "\uffff";
+    const imageB = images.get(b) ?? "\uffff";
+    return imageA < imageB ? -1 : imageA > imageB ? 1 : 0;
+  });
+}
 let selectedRegions = [];
 let regionProfileSha256;
 const sourceBySymbol = new Map();
@@ -75,7 +90,6 @@ if (edgeProfilePath) {
   const profile = JSON.parse(profileBytes);
   if (profile.schemaVersion !== 1 || !Array.isArray(profile.edges)) throw new Error("unsupported SPU edge profile");
   if (profile.sourceSha256 !== sourceSha256) throw new Error("SPU edge profile source hash mismatch");
-  const programCatalogPath = pathOption("program-catalog");
   const cachePath = pathOption("spu-cache");
   if (!programCatalogPath && !cachePath) throw new Error("--edge-profile requires --program-catalog or --spu-cache");
   const catalog = programCatalogPath
@@ -190,7 +204,7 @@ for (let start = 0, index = 0; start < sources.length; start += perPart, index +
   });
 }
 
-const manifest = { version: 1, kind: "spu", ...(unarySwizzles ? { unarySwizzles: 1 } : {}), ...(regionProfileSha256 ? { regionProfileSha256 } : {}), ...(directExits ? { dispatchMarkerAbi: 1 } : {}), ...(chain ? { chainAbi: regionHandoff ? 5 : profileEdges ? 2 : 1 } : {}), ...(regions ? { regionLowering: 1 } : {}), generatedAt: new Date().toISOString(), source: basename(inputDirectory), sourceSha256, parts };
+const manifest = { version: 1, kind: "spu", ...(unarySwizzles ? { unarySwizzles: 1 } : {}), ...(regionProfileSha256 ? { regionProfileSha256 } : {}), ...(directExits ? { dispatchMarkerAbi: 1 } : {}), ...(chain ? { chainAbi: regionHandoff ? 5 : profileEdges ? 2 : 1 } : {}), ...(regions ? { regionLowering: 1 } : {}), ...(shardByImage ? { shardOrder: "image" } : {}), generatedAt: new Date().toISOString(), source: basename(inputDirectory), sourceSha256, parts };
 const overlays = [...(overlayCatalog ? JSON.parse(readFileSync(overlayCatalog, "utf8")) : []), ...(baseManifest?.overlays ?? [])];
 if (overlays.length) manifest.overlays = overlays;
 if (baseManifest) {

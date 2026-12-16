@@ -26,10 +26,11 @@ const profileSpuEdges = args.includes("--spu-profile-edges");
 const spuEdgeProfile = option("spu-edge-profile");
 const spuRegionSymbol = option("spu-region-symbol");
 const keepSpuLinkInputs = args.includes("--keep-spu-link-inputs");
-const collectSpuPrograms = Boolean(spuEdgeProfile || spuCatalogOnly || keepSpuLinkInputs);
+const shardSpuByImage = args.includes("--spu-shard-by-image");
+const collectSpuPrograms = Boolean(spuEdgeProfile || spuCatalogOnly || keepSpuLinkInputs || shardSpuByImage);
 const packWgslRegisters = args.includes("--pack-spu-wgsl-registers");
 if (!firmwareArg || !discArg || !outputArg) {
-  throw new Error("usage: build-title-aot.mjs --firmware=DEV_FLASH --disc=ISO --out=DIR [--game-data=DIR] [--game-runtime-firmware] [--link-report-only | --relink-hle | --spu-only | --spu-catalog-only [--spu-catalog-source=firmware|disc|game-data] | --ppu-only] [--spu-overlays=JSON] [--compiler=PATH] [--jobs=N] [--no-ppu-regions] [--inline-ppu-writes] [--adopt-existing-ppu] [--spu-lift-cache=DIR] [--pack-spu-wgsl-registers] [--spu-chain] [--spu-profile-edges | --spu-edge-profile=JSON [--spu-region-symbol=REGEX]] [--keep-spu-link-inputs]");
+  throw new Error("usage: build-title-aot.mjs --firmware=DEV_FLASH --disc=ISO --out=DIR [--game-data=DIR] [--game-runtime-firmware] [--link-report-only | --relink-hle | --spu-only | --spu-catalog-only [--spu-catalog-source=firmware|disc|game-data] | --ppu-only] [--spu-overlays=JSON] [--compiler=PATH] [--jobs=N] [--no-ppu-regions] [--inline-ppu-writes] [--adopt-existing-ppu] [--spu-lift-cache=DIR] [--pack-spu-wgsl-registers] [--spu-chain] [--spu-profile-edges | --spu-edge-profile=JSON [--spu-region-symbol=REGEX]] [--spu-shard-by-image] [--keep-spu-link-inputs]");
 }
 if (profileSpuEdges && spuEdgeProfile) throw new Error("choose either SPU edge sampling or a recorded SPU edge profile");
 if (spuCatalogSource !== undefined && (!spuCatalogOnly || !["firmware", "disc", "game-data"].includes(spuCatalogSource))) {
@@ -655,7 +656,9 @@ function buildTitle(scratch) {
       spuBundler, spuIr, join(output, "spu"), "--regions", `--jobs=${jobs}`, `--overlay-catalog=${overlayCatalog}`,
       ...(spuChain ? ["--chain"] : []),
       ...(profileSpuEdges ? ["--profile-edges"] : []),
-      ...(spuEdgeProfile ? [`--edge-profile=${resolve(spuEdgeProfile)}`, `--program-catalog=${programCatalog}`] : []),
+      ...(spuEdgeProfile || shardSpuByImage ? [`--program-catalog=${programCatalog}`] : []),
+      ...(spuEdgeProfile ? [`--edge-profile=${resolve(spuEdgeProfile)}`] : []),
+      ...(shardSpuByImage ? ["--shard-by-image"] : []),
       ...(spuRegionSymbol ? [`--region-symbol=${spuRegionSymbol}`] : []),
     ], "SPU Wasm linking", "inherit");
     if (shaders.length) {
