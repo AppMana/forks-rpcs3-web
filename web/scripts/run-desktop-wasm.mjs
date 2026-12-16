@@ -186,6 +186,7 @@ function parseArgs(argv) {
       }
     }
     else if (a === "--capture-spu-fault") opts.captureSpuFault = true;
+    else if (a === "--watch-spu-fault-ea" && argv[i + 1]) opts.watchSpuFaultEas = argv[++i].split(",").map(Number);
     else if (a === "--mount" && argv[i + 1]) opts.mounts.push(argv[++i]);
     else throw new Error(`Unknown argument: ${a}`);
   }
@@ -201,6 +202,12 @@ function parseArgs(argv) {
     throw new Error("--direct-webgpu requires JSPI and a WebGPU renderer without PNG capture");
   }
   if (opts.gameplayWindow && opts.completion !== "frame") throw new Error("--gameplay-window requires frame completion");
+  const watchedFaultAddresses = opts.watchSpuFaultEas;
+  if (watchedFaultAddresses && (!opts.captureSpuFault || watchedFaultAddresses.length > 8 ||
+    watchedFaultAddresses.some(address => !Number.isInteger(address) || address <= 0 || address > 0xfffffffc || address % 4) ||
+    new Set(watchedFaultAddresses).size !== watchedFaultAddresses.length)) {
+    throw new Error("--watch-spu-fault-ea requires --capture-spu-fault and up to eight distinct aligned guest addresses");
+  }
   if ((opts.captureSpuEntry || opts.captureSpuCall) && (!opts.captureSpuDmaPath || opts.watchSpuLs === undefined || opts.captureSpuDmaOpcode === undefined)) {
     throw new Error("SPU entry and call capture require --capture-spu-dma, --watch-spu-ls and --capture-spu-dma-opcode");
   }
@@ -523,6 +530,7 @@ async function main() {
       captureSpuCall: opts.captureSpuCall,
       captureSpuCallSkip: opts.captureSpuCallSkip,
       captureSpuFault: opts.captureSpuFault,
+      watchSpuFaultEas: opts.watchSpuFaultEas,
       benchmark: true,
       progressIntervalMs: 1_000,
     });
@@ -791,7 +799,7 @@ async function main() {
     const { lsa, ea, watchedPc, bytes, gprs } = capture;
     fs.writeFileSync(opts.captureSpuDmaPath, bytes, { flag: "wx" });
     if (gprs) fs.writeFileSync(`${opts.captureSpuDmaPath}.gpr`, gprs, { flag: "wx" });
-    const origin = opts.captureSpuFault ? `local store at DMA fault 0x${ea.toString(16)}` :
+    const origin = opts.captureSpuFault ? `local store at SPU fault${ea ? ` (DMA address 0x${ea.toString(16)})` : ""}` :
       ea ? `DMA source 0x${ea.toString(16)}` : "live local store";
     console.error(`[desktop-wasm] Captured ${bytes.length} SPU bytes from ${origin} at LS 0x${lsa.toString(16)} for PC 0x${watchedPc.toString(16)} in ${opts.captureSpuDmaPath}`);
   }
