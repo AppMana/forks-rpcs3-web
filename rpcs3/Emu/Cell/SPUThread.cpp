@@ -30,6 +30,9 @@
 #include <cmath>
 #include <cfenv>
 #include <csetjmp>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
 #include <thread>
 #include <shared_mutex>
 #include <span>
@@ -5058,6 +5061,45 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 {
 	perf_meter<"DMA"_u32> perf_;
 	const bool is_get = (args.cmd & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK | MFC_START_MASK)) == MFC_GET_CMD;
+#ifndef RPCS3_WEB
+	// PC and offset identify a DMA result independently of the guest allocator.
+	static const auto probe = []
+	{
+		std::pair<u32, u32> result{umax, 0};
+		if (const char* setting = std::getenv("RPCS3_NATIVE_SPU_DMA_PROBE"))
+		{
+			unsigned pc = 0, offset = 0;
+			char extra;
+			if (std::sscanf(setting, "%x:%x%c", &pc, &offset, &extra) == 2 &&
+				pc < SPU_LS_SIZE && offset < SPU_LS_SIZE && (pc | offset) % 4 == 0)
+				result = {pc, offset};
+		}
+		return result;
+	}();
+	const u32 probe_lsa = (args.lsa & (SPU_LS_SIZE - 1)) + probe.second;
+	struct completed_get_probe
+	{
+		const spu_thread* spu;
+		u32 ea;
+		const u8* word;
+		int exception_depth = word ? std::uncaught_exceptions() : 0;
+
+		~completed_get_probe()
+		{
+			if (!word || std::uncaught_exceptions() != exception_depth)
+				return;
+			static atomic_t<u32> samples{0};
+			if (samples.fetch_add(1) >= 128)
+				return;
+			be_t<u32> value;
+			std::memcpy(&value, word, sizeof(value));
+			std::fprintf(stderr, "RPCS3 native SPU DMA probe: thread=0x%x pc=0x%05x ea=0x%08x word=0x%08x\n",
+				spu->id, spu->pc, ea, +value);
+		}
+	} get_probe{_this, args.eal + probe.second,
+		is_get && _this && ls && _this->pc == probe.first && args.size >= sizeof(u32) &&
+			probe.second <= args.size - sizeof(u32) && probe_lsa <= SPU_LS_SIZE - sizeof(u32) ? ls + probe_lsa : nullptr};
+#endif
 #ifdef RPCS3_WEB
 	if (const u32 watch = g_spu_web_watch_ls_address; watch < SPU_LS_SIZE && is_get && _this && g_spu_web_capture_mode.load() != spu_web_capture_mode::fault) [[unlikely]]
 	{
