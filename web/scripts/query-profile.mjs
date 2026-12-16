@@ -25,6 +25,7 @@
 //   node web/scripts/query-profile.mjs link-report.json --importer 'EBOOT' --link-policy guest-aot --top 8
 //   node web/scripts/query-profile.mjs spu-edge-profile.json --search '0x07820' --top 8
 //   node web/scripts/query-profile.mjs cold-edge-profile.json --edge-baseline quick-edge-profile.json --top 8
+//   Add --spu-catalog spu-program-catalog.json to compare transitions by source image.
 //   node web/scripts/query-profile.mjs replay.log --watch-writers --search '0x20300580' --top 5
 //   Add --flip-report report.json to align watched writes with measured RSX flip intervals.
 //   node web/scripts/query-profile.mjs native.log --native-dma-timeline --state-reference native-flips.json --gameplay-start-flip 4601
@@ -708,7 +709,9 @@ function summarizeLinkReport(report, opts) {
 }
 
 const opts = parseArgs(process.argv);
-if (opts.spuCatalog && !opts.callers) throw new Error("--spu-catalog requires --callers or --callers-regex");
+if (opts.spuCatalog && !opts.callers && !opts.edgeBaseline) {
+  throw new Error("--spu-catalog requires --callers, --callers-regex, or --edge-baseline");
+}
 if (!opts.files.length) {
   console.error("Usage: node web/scripts/query-profile.mjs <file.cpuprofile|report.json|trace.json|link-report.json> [--category hle|spu|ppu|rsx] [--descriptor-timeline] [--state-reference native-flips.json] [--search regex] [--callers fn] [--top 20]");
   process.exit(1);
@@ -960,9 +963,18 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
       throw new Error("Edge comparison requires nonempty profiles of the same offline SPU inputs");
     }
     const edges = new Map();
+    const images = opts.spuCatalog && new Map(JSON.parse(fs.readFileSync(opts.spuCatalog, "utf8"))
+      .filter(({ source }) => source).map(({ symbol, source }) => [symbol, source]));
+    const sourceCounts = new Map();
     for (const [profile, field] of [[baseline, "baselineShare"], [raw, "currentShare"]]) {
       for (const { from, to, samples } of profile.edges) {
-        if (search && !search.test(`${from.symbol} ${to.symbol}`)) continue;
+        const source = images && (images.get(from.symbol) ?? "(unattributed)");
+        if (search && !search.test(`${from.symbol} ${to.symbol} ${source || ""}`)) continue;
+        if (source) {
+          const row = sourceCounts.get(source) ?? { source, baselineSamples: 0, currentSamples: 0 };
+          row[field === "baselineShare" ? "baselineSamples" : "currentSamples"] += samples;
+          sourceCounts.set(source, row);
+        }
         const key = `${from.symbol}:${to.symbol}`;
         const row = edges.get(key) ?? { from: from.symbol, to: to.symbol, baselineShare: 0, currentShare: 0 };
         row[field] += samples / profile.samples;
@@ -971,9 +983,13 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
     }
     const changes = Array.from(edges.values(), row => ({ ...row, shareDelta: row.currentShare - row.baselineShare }))
       .sort((a, b) => Math.abs(b.shareDelta) - Math.abs(a.shareDelta)).slice(0, opts.top);
+    const sources = Array.from(sourceCounts.values(), row => ({ ...row,
+      shareDelta: row.currentSamples / raw.samples - row.baselineSamples / baseline.samples,
+    })).sort((a, b) => Math.abs(b.shareDelta) - Math.abs(a.shareDelta)).slice(0, opts.top);
     console.log(JSON.stringify({ type: "rpcs3-spu-edge-comparison", baselineSamples: baseline.samples,
       currentSamples: raw.samples, baselineDropped: baseline.dropped, currentDropped: raw.dropped,
       baselineWindow: [baseline.beginFrames, baseline.endFrames], currentWindow: [raw.beginFrames, raw.endFrames], changes,
+      ...(images ? { sources } : {}),
     }, null, 2));
     process.exit(0);
   }
