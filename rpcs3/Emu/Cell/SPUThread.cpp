@@ -87,7 +87,8 @@ enum class spu_web_mlaa_mode : u32
 	disabled, verify, hle, hle_edges, hle_runs, hle_compact, verify_compact, verify_transpose, hle_transpose, hle_without_transpose
 };
 static atomic_t<spu_web_mlaa_mode> g_spu_web_mlaa_mode{spu_web_mlaa_mode::disabled};
-static atomic_t<u32> g_spu_web_mlaa_verified{0};
+enum class spu_web_mlaa_stage : u32 { edges, runs, compact, transpose, count };
+static std::array<atomic_t<u32>, static_cast<u32>(spu_web_mlaa_stage::count)> g_spu_web_mlaa_verified{};
 static atomic_t<u32> g_spu_web_mlaa_mismatches{0};
 struct alignas(64) spu_web_mlaa_dispatch_count
 {
@@ -101,9 +102,15 @@ static void spu_web_note_mlaa_dispatch(const spu_thread& spu)
 	g_spu_web_mlaa_dispatches[spu.index % g_spu_web_mlaa_dispatches.size()].value.fetch_add(1, std::memory_order_relaxed);
 }
 
+static void spu_web_note_mlaa_verified(spu_web_mlaa_stage stage)
+{
+	g_spu_web_mlaa_verified[static_cast<u32>(stage)]++;
+}
+
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_mlaa_mode(u32 mode)
 {
-	g_spu_web_mlaa_verified = 0;
+	for (auto& count : g_spu_web_mlaa_verified)
+		count = 0;
 	g_spu_web_mlaa_mismatches = 0;
 	for (auto& slot : g_spu_web_mlaa_dispatches)
 		slot.value.store(0, std::memory_order_relaxed);
@@ -112,7 +119,18 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_mlaa_mode(u32 mode)
 	spu_web_refresh_dispatch_boundaries();
 }
 
-extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_mlaa_verified() { return g_spu_web_mlaa_verified.load(); }
+extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_mlaa_verified()
+{
+	u32 total = 0;
+	for (const auto& count : g_spu_web_mlaa_verified)
+		total += count.load();
+	return total;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_mlaa_verified_stage(u32 stage)
+{
+	return stage < g_spu_web_mlaa_verified.size() ? g_spu_web_mlaa_verified[stage].load() : 0;
+}
 extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_mlaa_mismatches() { return g_spu_web_mlaa_mismatches.load(); }
 extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_mlaa_dispatches()
 {
@@ -268,7 +286,7 @@ static bool spu_web_mlaa_step(spu_thread& spu, spu_web_mlaa_mode mode)
 				return false;
 			}
 		}
-		g_spu_web_mlaa_verified++;
+		spu_web_note_mlaa_verified(spu_web_mlaa_stage::edges);
 		return false;
 	}
 	if (spu.pc != spu_mlaa_entry || (mode != spu_web_mlaa_mode::verify && spu.interrupts_enabled) ||
@@ -412,7 +430,7 @@ static bool spu_web_mlaa_run_step(spu_thread& spu, spu_web_mlaa_mode mode)
 			matches &= (spu.gpr[3]._u32[3 - row] == end);
 		}
 		if (matches)
-			g_spu_web_mlaa_verified++;
+			spu_web_note_mlaa_verified(spu_web_mlaa_stage::runs);
 		else if (g_spu_web_mlaa_mismatches++ < 4)
 			std::fprintf(stderr, "RPCS3 Web MLAA run HLE mismatch: width=%u mask=%08x\n", pending.args.width, pending.args.mask);
 		return false;
@@ -509,7 +527,7 @@ static bool spu_web_mlaa_compact_step(spu_thread& spu, bool verify)
 	{
 		pending.id = 0;
 		if (pending.result == spu.gpr[3] && std::memcmp(pending.data.data(), spu._ptr<u8>(spu_mlaa_pair_address), sizeof(pending.data)) == 0)
-			g_spu_web_mlaa_verified++;
+			spu_web_note_mlaa_verified(spu_web_mlaa_stage::compact);
 		else if (g_spu_web_mlaa_mismatches++ < 4)
 			std::fprintf(stderr, "RPCS3 Web MLAA span compaction HLE mismatch\n");
 		return false;
@@ -563,7 +581,7 @@ static bool spu_web_mlaa_transpose_step(spu_thread& spu, bool verify)
 	{
 		pending.id = 0;
 		if (std::memcmp(pending.tile.data(), spu._ptr<u8>(pending.destination), sizeof(pending.tile)) == 0)
-			g_spu_web_mlaa_verified++;
+			spu_web_note_mlaa_verified(spu_web_mlaa_stage::transpose);
 		else if (g_spu_web_mlaa_mismatches++ < 4)
 			std::fprintf(stderr, "RPCS3 Web MLAA transpose HLE mismatch\n");
 		return false;

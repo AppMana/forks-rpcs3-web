@@ -314,6 +314,7 @@ const summary = {
   spuWgslDispatches: list.at(-1)?.spuAotTable?.wgslDispatches ?? null,
   spuMlaaMode: list.at(-1)?.spuAotTable?.mlaaMode ?? null,
   spuMlaaVerified: list.at(-1)?.spuAotTable?.mlaaVerified ?? null,
+  spuMlaaVerifiedByStage: list.at(-1)?.spuAotTable?.mlaaVerifiedByStage ?? null,
   spuMlaaMismatches: list.at(-1)?.spuAotTable?.mlaaMismatches ?? null,
   spuMlaaDispatches: list.at(-1)?.spuAotTable?.mlaaDispatches ?? null,
   spuWgslRegions: list.at(-1)?.spuAotTable?.wgslRegions ?? null,
