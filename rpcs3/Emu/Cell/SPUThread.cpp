@@ -4119,16 +4119,18 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 			const u32 watch = g_spu_web_watch_ls_address;
 			const u32 opcode = g_spu_web_capture_dma_opcode;
 			const u32 live_word = spu._ref<be_t<u32>>(spu.pc);
-			const bool live_capture = g_spu_web_capture_mode.load() == spu_web_capture_mode::live &&
+			const auto capture_mode = g_spu_web_capture_mode.load();
+			const bool fault_capture = capture_mode == spu_web_capture_mode::fault;
+			const bool live_capture = capture_mode == spu_web_capture_mode::live &&
 				(watch == umax || watch == spu.pc) && (opcode == umax || opcode == live_word);
-			if (live_capture || (!capture_ls_write && spu.pc == watch && opcode == live_word))
+			if (fault_capture || live_capture || (!capture_ls_write && spu.pc == watch && opcode == live_word))
 			{
 				// An SPU can generate or relocate instructions after DMA. Preserve
 				// the matching local-store window when no DMA source was observed.
-				spu_web_capture_local_store(spu, spu.pc, live_capture ? SPU_LS_SIZE : 0x4000);
-				if (live_capture)
+				spu_web_capture_local_store(spu, spu.pc, fault_capture || live_capture ? SPU_LS_SIZE : 0x4000);
+				if (fault_capture || live_capture)
 				{
-					spu_web_dump_dma_history(spu, "live");
+					spu_web_dump_dma_history(spu, fault_capture ? "continuation" : "live");
 				}
 			}
 			const u32 entry = spu.group ? spu.group->imgs[spu.index].first : 0;

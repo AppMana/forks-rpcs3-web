@@ -34,7 +34,7 @@ import { calibrateCpuProfileClock, createWorkerProfiler, writeCpuProfiles } from
 //   RPCS3_WATCH_START_FLIP=4601   Begin memory-write diagnostics at the requested flip
 //   RPCS3_WATCH_SPU_DMA_EA=0x13200000   Watch SPU DMA independently of PPU tracing
 //   RPCS3_WATCH_SPU_DMA_LSA=0x3bf20   Resolve transfers covering a local-store word
-//   RPCS3_CAPTURE_SPU_FAULT=1 RPCS3_CAPTURE_SPU_DMA=/tmp/fault.ls   Dump local store only on a DMA mapping fault
+//   RPCS3_CAPTURE_SPU_FAULT=1 RPCS3_CAPTURE_SPU_DMA=fault.ls   Dump local store on DMA mapping or AOT continuation failure
 //   RPCS3_WATCH_SPU_FAULT_EA=0x135d0a18,0x135d0b98   Report completed SPU DMA accesses to selected words on a fault
 //   RPCS3_CAPTURE_SPU_PUT_TRANSITION=BEFORE:AFTER   Capture the writer when a watched word changes across a PUT
 //   RPCS3_CAPTURE_SPU_PUT_PC=PC   Capture a watched DMA PUT only at the supplied SPU instruction
@@ -681,7 +681,7 @@ try {
     const { lsa, ea, watchedPc, bytes, gprs, threadId } = spuDmaCapture;
     await writeFile(spuDmaCapturePath, bytes, { flag: "wx" });
     if (gprs) await writeFile(`${spuDmaCapturePath}.gpr`, gprs, { flag: "wx" });
-    const origin = captureSpuFault ? `local store at DMA fault 0x${ea.toString(16)}` :
+    const origin = captureSpuFault ? `local store at SPU fault${ea ? ` (DMA address 0x${ea.toString(16)})` : ""}` :
       ea ? `DMA source 0x${ea.toString(16)}` : "live local store";
     console.error(`Captured ${bytes.length} SPU bytes from ${origin} at LS 0x${lsa.toString(16)} for PC 0x${watchedPc.toString(16)}${threadId ? ` on thread 0x${threadId.toString(16)}` : ""}`);
   }
