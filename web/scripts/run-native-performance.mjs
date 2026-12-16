@@ -166,7 +166,9 @@ try {
     }
     if (!capturePath) throw new Error(`no successful RSX capture after requested guest flip ${captureFrame}`);
     const capture = await readFile(capturePath);
-    report.rsxCapture = { path: capturePath, bytes: capture.length,
+    const retainedCapture = path.join(output, `frame-${captureFrame}.rrc.gz`);
+    await writeFile(retainedCapture, capture);
+    report.rsxCapture = { path: retainedCapture, sourcePath: capturePath, bytes: capture.length,
       sha256: createHash("sha256").update(capture).digest("hex") };
   }
   if (report.exit.code !== 0 || !report.flips.frames.length) throw new Error("native benchmark did not finish with guest frames");
