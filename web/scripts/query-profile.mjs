@@ -179,13 +179,23 @@ function summarizeReportJson(data, opts) {
     const browserSample = Object.hasOwn(result.shutdown ?? {}, "stateProbe") ? result.shutdown.stateProbe
       : (frames.length ? frames : [result]).find(({ emuFlipId }) => emuFlipId === probe.emuFlipId);
     const browser = browserSample?.emuFlipId === probe.emuFlipId ? browserSample.debugWords ?? {} : {};
-    const differences = expected.flatMap(([address, native]) => {
+    const differences = [];
+    const unavailable = [];
+    for (const [address, native] of expected) {
       const observed = browser[address];
-      if (Number.isInteger(native) && Number.isInteger(observed) && observed === native) return [];
-      return [{ address, native, browser: observed ?? null }];
-    });
-    if (differences.length) process.exitCode = 1;
-    return { flip: probe.emuFlipId, compared: expected.length, differences: differences.length, words: differences.slice(0, opts.top) };
+      const word = { address, native: native ?? null, browser: observed ?? null };
+      if (!Number.isInteger(native) || !Number.isInteger(observed)) unavailable.push(word);
+      else if (observed !== native) differences.push(word);
+    }
+    if (differences.length || unavailable.length) process.exitCode = 1;
+    return {
+      flip: probe.emuFlipId,
+      compared: expected.length - unavailable.length,
+      differences: differences.length,
+      words: differences.slice(0, opts.top),
+      unavailable: unavailable.length,
+      unavailableWords: unavailable.slice(0, opts.top),
+    };
   }
   if (opts.debugWords) {
     return frames.filter(({ emuFlipId, debugWords }) => debugWords && Object.keys(debugWords).length &&
