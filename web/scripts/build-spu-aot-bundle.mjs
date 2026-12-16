@@ -95,16 +95,24 @@ if (edgeProfilePath) {
   const catalog = programCatalogPath
     ? new Map(JSON.parse(readFileSync(programCatalogPath, "utf8")).map(program => [program.symbol, program]))
     : spuProgramCatalog(readFileSync(cachePath));
+  const observedSymbols = new Set();
+  for (const { from, to } of profile.edges) {
+    observedSymbols.add(from.symbol);
+    observedSymbols.add(to.symbol);
+  }
   for (const source of sources) {
+    const filenameSymbol = source.slice(0, -".wasm.ll".length);
+    if (/^__spu-0x[\da-f]+-[\w-]+$/i.test(filenameSymbol) && !observedSymbols.has(filenameSymbol)) continue;
     const ir = readFileSync(join(inputDirectory, source), "utf8");
     const [ , symbol, pcHex] = ir.match(/define[^\n]*@(__spu-0x([\da-f]+)-[\w-]+)/i) ?? [];
+    if (!observedSymbols.has(symbol)) continue;
     const program = catalog.get(symbol);
     if (!program || program.pc !== Number.parseInt(pcHex, 16)
         || !Number.isSafeInteger(program.instructions) || program.instructions < 1 || program.instructions > 65_536) {
       throw new Error(`SPU program catalog does not identify ${source}`);
     }
     program.blocks = (ir.match(/^b-0x[^\n]*:/gm) || []).length || 1;
-    sourceBySymbol.set(symbol, source);
+    sourceBySymbol.set(program.symbol, source);
   }
   // Each region must live in one instance. Do not reorder normal program exports.
   const partBySource = new Map(sources.map((name, index) => [name, Math.floor(index / perPart)]));
