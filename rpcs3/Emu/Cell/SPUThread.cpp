@@ -6103,8 +6103,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 				if (offset == SPU_LS_SIZE - sizeof(list_element)) [[unlikely]]
 				{
 					v128 pair;
-					std::memcpy(&pair, ls + offset, sizeof(list_element));
-					std::memcpy(reinterpret_cast<u8*>(&pair) + sizeof(list_element), ls, sizeof(list_element));
+					spu_ls_read_wrapped(reinterpret_cast<u8*>(&pair), ls, offset, sizeof(pair));
 					return pair;
 				}
 #endif

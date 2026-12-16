@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "Emu/Cell/SPUWebDispatch.h"
+#include <cstring>
 #include <vector>
 
 TEST(SpuWebDispatch, SignatureWrapsAtLocalStoreBoundary)
@@ -12,6 +13,18 @@ TEST(SpuWebDispatch, SignatureWrapsAtLocalStoreBoundary)
 	EXPECT_EQ(spu_chain_hash_ls(storage.data(), 0x3fffc), before);
 	storage[0] = 0x12;
 	EXPECT_NE(spu_chain_hash_ls(storage.data(), 0x3fffc), before);
+}
+
+TEST(SpuWebDispatch, DmaListPairWrapsAtLocalStoreBoundary)
+{
+	std::vector<std::uint8_t> storage(0x40010, 0xff);
+	const std::uint8_t expected[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+	std::memcpy(storage.data() + 0x3fff8, expected, 8);
+	std::memcpy(storage.data(), expected + 8, 8);
+	std::uint8_t pair[sizeof(expected)]{};
+
+	spu_ls_read_wrapped(pair, storage.data(), 0x3fff8, sizeof(pair));
+	EXPECT_EQ(std::memcmp(pair, expected, sizeof(pair)), 0);
 }
 
 TEST(SpuWebDispatch, RevalidatesLocalStoreAndRecoversAfterMutation)

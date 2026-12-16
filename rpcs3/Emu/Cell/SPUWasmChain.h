@@ -40,6 +40,21 @@ static inline uint32_t spu_chain_cache_slot(uint32_t pc)
 	return (word ^ (word >> 8)) & (SPU_CHAIN_CACHE_SLOTS - 1);
 }
 
+static inline void spu_ls_read_wrapped(uint8_t* destination, const uint8_t* ls, uint32_t addr, uint32_t size)
+{
+	const uint32_t offset = addr & 0x3ffff;
+	const uint32_t remaining = 0x40000 - offset;
+	if (size <= remaining)
+	{
+		__builtin_memcpy(destination, ls + offset, size);
+	}
+	else
+	{
+		__builtin_memcpy(destination, ls + offset, remaining);
+		__builtin_memcpy(destination + remaining, ls, size - remaining);
+	}
+}
+
 static inline uint64_t spu_chain_read_ls_pair(const uint8_t* ls, uint32_t addr)
 {
 	const uint32_t offset = addr & 0x3fffc;
