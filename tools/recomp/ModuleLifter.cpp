@@ -349,9 +349,24 @@ namespace ps3recomp
 			diagnostics->merged_functions = merged_functions;
 		}
 
-		// The block pass can recover executable islands outside every function
-		// accepted by the function analyser. Keep those dispatchable rather than
-		// dropping them when a whole-function snapshot is available.
+		// Function extents can include gaps between disconnected blocks.
+		const auto has_block_at = [&](uint32_t address)
+		{
+			return std::any_of(planned_functions.begin(), planned_functions.end(), [&](const ppu_function& fn)
+			{
+				if (address - fn.addr >= fn.size)
+					return false;
+				if (fn.blocks.empty())
+					return true;
+				const auto next = fn.blocks.upper_bound(address);
+				if (next == fn.blocks.begin())
+					return false;
+				const auto& [start, size] = *std::prev(next);
+				return address - start < size;
+			});
+		};
+
+		// Keep executable islands recovered by the block pass dispatchable.
 		for (const auto& block : info.funcs)
 		{
 			if (!block.size || !desc.is_exec_addr(block.addr))
@@ -359,12 +374,7 @@ namespace ps3recomp
 				continue;
 			}
 
-			const bool covered = std::any_of(planned_functions.begin(), planned_functions.end(), [&](const ppu_function& fn)
-			{
-				return block.addr >= fn.addr && block.addr < fn.addr + fn.size;
-			});
-
-			if (covered)
+			if (has_block_at(block.addr))
 			{
 				continue;
 			}
@@ -497,12 +507,7 @@ namespace ps3recomp
 		{
 			for (const auto& st : desc.stubs)
 			{
-				const bool covered = std::any_of(planned_functions.begin(), planned_functions.end(), [&](const ppu_function& fn)
-				{
-					return st.stub_pc >= fn.addr && st.stub_pc < fn.addr + fn.size;
-				});
-
-				if (st.stub_pc && desc.is_exec_addr(st.stub_pc) && !covered)
+				if (st.stub_pc && desc.is_exec_addr(st.stub_pc) && !has_block_at(st.stub_pc))
 				{
 					ppu_function sf;
 					sf.addr = st.stub_pc;
