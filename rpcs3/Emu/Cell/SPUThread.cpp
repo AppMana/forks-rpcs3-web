@@ -6080,6 +6080,10 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 					if (!element_size) return true;
 					if (element_size > 512 || (element_size < 16 ? !std::has_single_bit(element_size) : (element_size & 15) != 0))
 						return false;
+					// Both batch copy paths bypass per-element diagnostics.
+					if (g_spu_web_capture_mode.load() != spu_web_capture_mode::disabled
+						|| g_spu_web_watch_ls_address.load() < SPU_LS_SIZE || spu_web_dma_watch_address()) [[unlikely]]
+						return false;
 					const u32 stride = utils::align<u32>(element_size, 16);
 					if (arg_lsa > SPU_LS_SIZE - fetch_size * stride)
 						return false;
@@ -6101,10 +6105,6 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 
 					if (locked_reads)
 					{
-						// Match the individual transfer path when diagnostics need per-element data.
-						if (g_spu_web_capture_mode.load() != spu_web_capture_mode::disabled
-							|| g_spu_web_watch_ls_address.load() < SPU_LS_SIZE || spu_web_dma_watch_address())
-							return false;
 						last_faddr = 0;
 						if (g_spu_web_dispatch_profile.load()) [[unlikely]]
 							g_spu_web_stats[this->index % g_spu_web_stats.size()].dma_locked_list_batches++;
