@@ -65,11 +65,10 @@ import { calibrateCpuProfileClock, createWorkerProfiler, writeCpuProfiles } from
 //   RPCS3_RESET_OPFS_INSTALL_DATA=1   Remove installed trophy and temporary game data before a fresh boot
 //   RPCS3_STALL_TIMEOUT_MS=30000   Stop if the guest flip counter stops increasing
 //   RPCS3_STARTUP_TIMEOUT_MS=90000   Allow extra time before the first flip
-import { createWriteStream, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { mkdir, open, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { pipeline } from "node:stream/promises";
 import { gzipSync } from "node:zlib";
 import { hardwareChromeArgs, useChromeShm } from "./chrome-gpu.mjs";
 import { checkpointPreview } from "./replay-checkpoint.mjs";
@@ -492,7 +491,7 @@ try {
   }
 
   await page.goto(`${baseURL}/runtime.html`, { waitUntil: "domcontentloaded" });
-  if (replayStateExport && env.RPCS3_EXPORT_REPLAY_SOURCE) {
+  if (replayStateExport) {
     const source = await page.evaluateHandle(async parts => {
       let directory = await navigator.storage.getDirectory();
       const filename = parts.pop();
@@ -517,24 +516,6 @@ try {
       await destination.close();
       await source.dispose();
     }
-    console.error(`Exported ${replayStateExportSource} to ${replayStateExport}`);
-  } else if (replayStateExport) {
-    const [download] = await Promise.all([
-      page.waitForEvent("download"),
-      page.evaluate(async (parts) => {
-        let directory = await navigator.storage.getDirectory();
-        const filename = parts.pop();
-        for (const part of parts) directory = await directory.getDirectoryHandle(part);
-        const file = await (await directory.getFileHandle(filename)).getFile();
-        const link = document.createElement("a");
-        link.href = URL.createObjectURL(file);
-        link.download = filename;
-        document.body.append(link);
-        link.click();
-        link.remove();
-      }, replayStateExportSource.slice("/opfs/".length).split("/")),
-    ]);
-    await pipeline(await download.createReadStream(), createWriteStream(replayStateExport, { flags: "wx" }));
     console.error(`Exported ${replayStateExportSource} to ${replayStateExport}`);
   }
   if (replayTrophyExport) {
