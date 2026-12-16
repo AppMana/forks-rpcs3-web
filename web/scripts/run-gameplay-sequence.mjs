@@ -7,13 +7,14 @@
 // Set RPCS3_QUICK_WARMUP and RPCS3_QUICK_FLIPS to change the sample.
 // --probe <gameplay-summary.json> checks three 3D intervals after the initial
 // flip. This includes renderer startup, so it intentionally has no FPS verdict.
+// RPCS3_TITLE_AOT_DIR selects all bundles from an inventory under web/public.
 import { spawn } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { percentile } from "./performance-metrics.mjs";
 import { fileURLToPath } from "node:url";
-import { replayCheckpoint } from "./replay-checkpoint.mjs";
+import { replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
@@ -149,6 +150,9 @@ const env = {
 };
 
 const reportPath = path.join(out, "report.json");
+if (process.env.RPCS3_TITLE_AOT_DIR) {
+  Object.assign(env, await replayTitleBundles(path.join(root, "public"), process.env.RPCS3_TITLE_AOT_DIR));
+}
 const runner = path.join(here, "run-hardware-acceptance.mjs");
 console.log(`booting ${game} (${frames} frames, trace ${env.RPCS3_INPUT_TRACE}) -> ${reportPath}`);
 const child = spawn(process.execPath, [runner, game, reportPath], { env, stdio: "inherit" });

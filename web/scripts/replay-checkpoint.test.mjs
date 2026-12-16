@@ -1,6 +1,30 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
-import { checkpointInputs, checkpointPreview, replayCheckpoint } from "./replay-checkpoint.mjs";
+import { checkpointInputs, checkpointPreview, replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
+
+test("selects all replay bundles from one build inventory", async () => {
+  const publicDir = await mkdtemp(path.join(tmpdir(), "rpcs3-title-inventory-"));
+  try {
+    const directory = "local-aot/title";
+    const inventoryPath = path.join(publicDir, directory, "inventory.json");
+    const inventory = { ppu: "ppu/module-5/manifest.json", spu: "spu/manifest.json", prx: "prx.json" };
+    await mkdir(path.dirname(inventoryPath), { recursive: true });
+    await writeFile(inventoryPath, JSON.stringify(inventory));
+    assert.deepEqual(await replayTitleBundles(publicDir, directory), {
+      RPCS3_PPU_AOT_BUNDLE: "local-aot/title/ppu/module-5/manifest.json",
+      RPCS3_SPU_AOT_BUNDLE: "local-aot/title/spu/manifest.json",
+      RPCS3_PRX_AOT_INDEX: "local-aot/title/prx.json",
+    });
+    await assert.rejects(replayTitleBundles(publicDir, "../other"), /under web\/public/);
+    await writeFile(inventoryPath, JSON.stringify({ ...inventory, spu: "../old/manifest.json" }));
+    await assert.rejects(replayTitleBundles(publicDir, directory), /invalid RPCS3_SPU_AOT_BUNDLE/);
+  } finally {
+    await rm(publicDir, { recursive: true, force: true });
+  }
+});
 
 const state = "/opfs/rpcs3/savestates/game.SAVESTAT.zst";
 const entries = [{ frame: 1, digital1: 8 }, { frame: 12, digital1: 0 }, { frame: 80, digital1: 8 }];

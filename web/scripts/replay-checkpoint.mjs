@@ -1,9 +1,29 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const isState = (file) => typeof file === "string" && /\.SAVESTAT(?:\.zst)?$/i.test(file);
+
+export async function replayTitleBundles(publicDir, directory) {
+  const titleDir = path.resolve(publicDir, directory);
+  const titlePath = path.relative(publicDir, titleDir);
+  if (!titlePath || titlePath === ".." || titlePath.startsWith(`..${path.sep}`) || path.isAbsolute(titlePath)) {
+    throw new Error("RPCS3_TITLE_AOT_DIR must identify a build directory under web/public");
+  }
+  const inventory = JSON.parse(await readFile(path.join(titleDir, "inventory.json"), "utf8"));
+  return Object.fromEntries(Object.entries({
+    RPCS3_PPU_AOT_BUNDLE: inventory.ppu,
+    RPCS3_SPU_AOT_BUNDLE: inventory.spu,
+    RPCS3_PRX_AOT_INDEX: inventory.prx,
+  }).map(([setting, entry]) => {
+    if (typeof entry !== "string" || !entry || path.posix.isAbsolute(entry) || entry.includes("\\") || entry.split("/").includes("..")) {
+      throw new Error(`Title inventory has an invalid ${setting} path`);
+    }
+    return [setting, path.posix.join(titlePath.split(path.sep).join("/"), entry)];
+  }));
+}
 
 // Older restores recorded the input path only in the hardware report.
 async function previousTarget(report) {
