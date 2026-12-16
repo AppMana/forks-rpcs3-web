@@ -5104,6 +5104,8 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			u32 offset = 0;
 			u32 ea = umax;
 			u32 first_flip = 0;
+			u32 code_offset = umax;
+			u64 code = 0;
 		} result;
 		if (const char* setting = std::getenv("RPCS3_NATIVE_SPU_DMA_PROBE"))
 		{
@@ -5125,6 +5127,19 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			if (std::sscanf(setting, "%u%c", &flip, &extra) == 1)
 				result.first_flip = flip;
 		}
+		if (const char* setting = std::getenv("RPCS3_NATIVE_SPU_DMA_PROBE_CODE"))
+		{
+			unsigned offset = 0;
+			unsigned long long code = 0;
+			char extra;
+			if (std::sscanf(setting, "%x:%llx%c", &offset, &code, &extra) != 2 ||
+				offset % 4 || offset > SPU_LS_SIZE - sizeof(be_t<u64>))
+			{
+				fmt::throw_exception("Expected SPU DMA probe code as a local-store offset and two big-endian instruction words");
+			}
+			result.code_offset = offset;
+			result.code = code;
+		}
 		return result;
 	}();
 	const bool watch_ea = probe.ea != umax;
@@ -5132,6 +5147,12 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 	const bool watched = _this && ls && args.cmd != MFC_SDCRZ_CMD &&
 		(watch_ea ? probe.ea >= args.eal : is_get && _this->pc == probe.pc) &&
 		args.size >= sizeof(u32) && watched_offset <= args.size - sizeof(u32) &&
+		(probe.code_offset == umax || [&]
+		{
+			be_t<u64> code;
+			std::memcpy(&code, ls + probe.code_offset, sizeof(code));
+			return +code == probe.code;
+		}()) &&
 		(!probe.first_flip || utils::frame_timing::position() >= probe.first_flip);
 	const u32 probe_lsa = (args.lsa & (SPU_LS_SIZE - 1)) + (watched ? watched_offset : 0);
 	struct completed_dma_probe

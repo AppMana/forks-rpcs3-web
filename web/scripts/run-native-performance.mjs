@@ -14,6 +14,7 @@ if (!target || !directory || !config) throw new Error("usage: run-native-perform
 // RPCS3_NATIVE_SPU_DMA_PROBE=PC:OFFSET samples a completed GET's local-store word.
 // RPCS3_NATIVE_SPU_DMA_PROBE=ea:ADDRESS samples both DMA directions at a guest address.
 // RPCS3_NATIVE_SPU_DMA_PROBE_START_FLIP=N arms the native DMA probe after flip N.
+// RPCS3_NATIVE_SPU_DMA_PROBE_CODE=LS_OFFSET:WORD_PAIR requires two adjacent big-endian instruction words.
 // RPCS3_NATIVE_PPU_PUBLISH_PROBE=PC:REGISTER:OFFSET:ADDRESS samples the word at register + offset.
 // Use hexadecimal fields except for the decimal register number. It shares the DMA probe's start flip.
 // Use hexadecimal values and enable MFC Debug in the native LLVM config to route commands through the probe.
