@@ -48,6 +48,23 @@ TEST(FunctionRangeMerge, OverlappingEntriesKeepTheirOwnCompileUnits)
 	EXPECT_EQ(groups.front().members, 2u);
 }
 
+TEST(FunctionRangeMerge, SparseFunctionDoesNotAbsorbCodeInItsGap)
+{
+	std::vector<test_function> functions{
+		{0x1000, 1, 0x1000, {{0x1000, 0x20}, {0x1fe0, 0x20}}},
+		{0x1100, 1, 0x20, {{0x1100, 0x20}}},
+		{0x1200, 1, 0x20, {{0x1200, 0x20}}},
+	};
+	std::vector<test_merge_info> groups;
+
+	EXPECT_EQ(ps3recomp::merge_overlapping_function_ranges(functions, &groups), 0u);
+	ASSERT_EQ(functions.size(), 3u);
+	EXPECT_TRUE(groups.empty());
+	EXPECT_EQ(functions[0].blocks.size(), 2u);
+	EXPECT_EQ(functions[1].blocks.size(), 1u);
+	EXPECT_EQ(functions[2].blocks.size(), 1u);
+}
+
 TEST(FunctionRangeMerge, MergesTransitiveOverlapAndLeavesAdjacentRangesAlone)
 {
 	std::vector<test_function> functions{

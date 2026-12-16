@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <numeric>
 #include <set>
 #include <vector>
 
@@ -45,27 +46,64 @@ namespace ps3recomp
 			std::vector<Function> members;
 		};
 
-		std::vector<merge_group> groups;
-		groups.reserve(sorted.size());
-		uint32_t merged = 0;
-
-		for (auto& fn : sorted)
+		// A sparse function's extent can span many unrelated functions.
+		// Establish shared code from overlapping blocks before copying tails.
+		struct code_interval
 		{
-			const uint32_t fn_end = fn.addr + fn.size;
-			if (groups.empty() || fn.addr >= groups.back().end)
+			uint32_t begin;
+			uint32_t end;
+			size_t owner;
+		};
+		std::vector<code_interval> intervals;
+		std::vector<size_t> parents(sorted.size());
+		std::iota(parents.begin(), parents.end(), size_t{0});
+		const auto root = [&](size_t index)
+		{
+			while (parents[index] != index)
 			{
-				merge_group group;
-				group.begin = fn.addr;
-				group.end = fn_end;
-				group.members.push_back(std::move(fn));
-				groups.push_back(std::move(group));
-				continue;
+				index = parents[index] = parents[parents[index]];
 			}
-
-			auto& group = groups.back();
-			group.end = std::max(group.end, fn_end);
+			return index;
+		};
+		for (size_t i = 0; i < sorted.size(); ++i)
+		{
+			const auto& fn = sorted[i];
+			if (i && sorted[i - 1].addr == fn.addr)
+				parents[i] = root(i - 1);
+			const auto add_range = [&](uint32_t addr, uint32_t size)
+			{
+				const uint32_t end = std::min(fn.addr + fn.size, addr + size);
+				if (addr >= fn.addr && addr < end)
+					intervals.push_back({addr, end, i});
+			};
+			if (fn.blocks.empty())
+				add_range(fn.addr, fn.size);
+			for (const auto& [addr, size] : fn.blocks)
+				add_range(addr, size);
+		}
+		std::sort(intervals.begin(), intervals.end(), [](const code_interval& lhs, const code_interval& rhs)
+		{
+			return lhs.begin < rhs.begin;
+		});
+		code_interval furthest{};
+		for (const auto& interval : intervals)
+		{
+			if (interval.begin < furthest.end)
+				parents[root(interval.owner)] = root(furthest.owner);
+			if (interval.end > furthest.end)
+				furthest = interval;
+		}
+		std::map<size_t, merge_group> groups;
+		for (size_t i = 0; i < sorted.size(); ++i)
+		{
+			auto& fn = sorted[i];
+			auto& group = groups[root(i)];
+			if (group.members.empty())
+				group.begin = fn.addr;
+			group.end = std::max(group.end, fn.addr + fn.size);
 			group.members.push_back(std::move(fn));
 		}
+		uint32_t merged = 0;
 
 		std::vector<Function> merged_funcs;
 		merged_funcs.reserve(groups.size());
@@ -74,7 +112,7 @@ namespace ps3recomp
 			merge_groups->reserve(groups.size());
 		}
 
-		for (auto& group : groups)
+		for (auto& [_, group] : groups)
 		{
 			std::map<uint32_t, int> events;
 			std::set<uint32_t> boundaries{group.begin, group.end};
@@ -183,6 +221,10 @@ namespace ps3recomp
 			}
 		}
 
+		std::sort(merged_funcs.begin(), merged_funcs.end(), [](const Function& lhs, const Function& rhs)
+		{
+			return lhs.addr < rhs.addr;
+		});
 		funcs = std::move(merged_funcs);
 		return merged;
 	}

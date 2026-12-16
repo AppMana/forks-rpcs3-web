@@ -3,7 +3,7 @@ import { expect, test } from "@playwright/test";
 test("original RPCS3 unit sources pass in Wasm", async ({ page }) => {
   const browserOutput: string[] = [];
   const filter = process.env.RPCS3_GTEST_FILTER;
-  const expectedTests = 132;
+  const expectedTests = 133;
   page.on("console", (message) => browserOutput.push(`[${message.type()}] ${message.text()}`));
   page.on("pageerror", (error) => browserOutput.push(`[pageerror] ${error.stack || error.message}`));
   await page.goto(filter ? `/units.html?gtest_filter=${encodeURIComponent(filter)}` : "/units.html");
