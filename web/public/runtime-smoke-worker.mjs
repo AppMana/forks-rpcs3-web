@@ -1044,8 +1044,10 @@ scope.addEventListener("message", async (event) => {
       if (!response.ok) throw new Error(`fixture fetch returned ${response.status}`);
       const elf = new Uint8Array(await response.arrayBuffer());
       fixtureBytes = elf.byteLength;
-      // Preserve capture format suffixes so the host selects native RSX replay.
-      const captureSuffix = fixtureUrl.pathname.match(/\.rrc(?:\.gz|\.zst)?$/)?.[0];
+      // Fetch can decode transport compression before we stage the capture.
+      const urlSuffix = fixtureUrl.pathname.match(/\.rrc(?:\.gz|\.zst)?$/i)?.[0].toLowerCase();
+      const uncompressedCapture = elf[0] === 0x52 && elf[1] === 0x52 && elf[2] === 0x43 && elf[3] === 0;
+      const captureSuffix = urlSuffix && uncompressedCapture ? ".rrc" : urlSuffix;
       path = captureSuffix ? `/acceptance-capture${captureSuffix}` : "/acceptance-homebrew.elf";
       module.FS.writeFile(path, elf);
       if (!captureSuffix) stagedElf = elf;
