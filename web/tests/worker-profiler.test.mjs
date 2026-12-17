@@ -129,7 +129,7 @@ describe("benchmark accounting", () => {
       writeFileSync(report, JSON.stringify({ browserConsole: [put,
         "RPCS3 Web PPU descriptor publish history: seq=11 thread=0x1000000 pc=0x00613d1c ea=0x135d0a18 word=0x14248b90 source_ea=0x135d0798 source_word=0x14248b90",
         put,
-        "RPCS3 Web SPU watched EA history: seq=13 direction=GET thread=0x2000000 pc=0x8bd8 ea=0x135d0a18 word=0x3f800000",
+        "RPCS3 Web SPU watched EA history: seq=13 direction=GET thread=0x2000000 pc=0x8bd8 ea=0x135d0a18 word=0x3f800000 code=21a00a5121a00ad333000082",
       ] }));
       const output = execFileSync(process.execPath, [indexer, report, "--descriptor-timeline", "--top", "3"], { encoding: "utf8" });
       expect(JSON.parse(output)).toMatchObject({ records: 3, matches: 3, events: [
@@ -140,7 +140,7 @@ describe("benchmark accounting", () => {
       const paired = execFileSync(process.execPath, [indexer, report, "--descriptor-get-pc", "0x8bd8"], { encoding: "utf8" });
       expect(JSON.parse(paired)).toMatchObject({ records: 3, matches: 1,
         observations: { publishedWord: 0, overwrittenWord: 1 }, reads: [{
-        seq: 13, word: "0x3f800000", publicationsObserved: 1,
+        seq: 13, word: "0x3f800000", code: "21a00a5121a00ad333000082", publicationsObserved: 1,
         priorWrite: { seq: 12, kind: "put", word: "0x3f800000" },
         priorPublication: { seq: 11, kind: "publish", word: "0x14248b90" },
       }] });
@@ -162,14 +162,14 @@ describe("benchmark accounting", () => {
       writeFileSync(log, [
         `RPCS3 native PPU publish probe: pc=0x613d1c ${addr} monotonicUs=80 word=0x34248b90`,
         `RPCS3 native SPU DMA probe: direction=PUT thread=0x2000002 pc=0x7f48 ${addr} ls=0x13f80 size=0xd80 offset=0xa18 monotonicUs=110 word=0x3f800000`,
-        `RPCS3 native SPU DMA probe: direction=GET thread=0x2000000 pc=0x8bd8 ${addr} ls=0x3de90 size=0xf0 offset=0x98 monotonicUs=120 word=0x3f800000`,
+        `RPCS3 native SPU DMA probe: direction=GET thread=0x2000000 pc=0x8bd8 ${addr} ls=0x3de90 size=0xf0 offset=0x98 monotonicUs=120 word=0x3f800000 code=21a00a5121a00ad333000082`,
       ].join("\n"));
       const summary = execFileSync(process.execPath, [indexer, log, "--native-dma-timeline",
         "--state-reference", reference, "--gameplay-start-flip", "2", "--gameplay-end-flip", "2",
         "--descriptor-get-pc", "0x8bd8"], { encoding: "utf8" });
       expect(JSON.parse(summary)).toMatchObject({ records: 3, matches: 1,
         observations: { publishedWord: 0, overwrittenWord: 1, noPublication: 0 },
-        reads: [{ endingFlip: 2, publicationsObserved: 1, priorPublication: { endingFlip: 1 },
+        reads: [{ endingFlip: 2, code: "21a00a5121a00ad333000082", publicationsObserved: 1, priorPublication: { endingFlip: 1 },
           priorWrite: { direction: "PUT", endingFlip: 2 } }],
       });
     } finally {

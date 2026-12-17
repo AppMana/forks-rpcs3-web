@@ -196,11 +196,11 @@ function summarizeDescriptorTimeline(data, result, opts) {
   if (!timeline?.length) {
     const events = new Map();
     for (const line of data.browserConsole ?? []) {
-      const putOrGet = /SPU watched EA history: seq=(\d+) direction=(GET|PUT) thread=(0x[\da-f]+) pc=(0x[\da-f]+) ea=(0x[\da-f]+) word=(0x[\da-f]+)/i.exec(line);
+      const putOrGet = /SPU watched EA history: seq=(\d+) direction=(GET|PUT) thread=(0x[\da-f]+) pc=(0x[\da-f]+) ea=(0x[\da-f]+) word=(0x[\da-f]+)(?: code=([\da-f]{24}))?/i.exec(line);
       const publish = /PPU descriptor publish history: seq=(\d+) thread=(0x[\da-f]+) pc=(0x[\da-f]+) ea=(0x[\da-f]+) word=(0x[\da-f]+)(?: source_ea=(0x[\da-f]+) source_word=(0x[\da-f]+))?/i.exec(line);
       if (putOrGet) {
-        const [, seq, direction, thread, pc, ea, word] = putOrGet;
-        events.set(Number(seq), { seq: Number(seq), kind: direction.toLowerCase(), thread: Number(thread), pc: Number(pc), ea: Number(ea), word: Number(word) });
+        const [, seq, direction, thread, pc, ea, word, code] = putOrGet;
+        events.set(Number(seq), { seq: Number(seq), kind: direction.toLowerCase(), thread: Number(thread), pc: Number(pc), ea: Number(ea), word: Number(word), code });
       } else if (publish) {
         const [, seq, thread, pc, ea, word, sourceEa, sourceWord] = publish;
         events.set(Number(seq), { seq: Number(seq), kind: "publish", thread: Number(thread), pc: Number(pc), ea: Number(ea), word: Number(word),
@@ -211,8 +211,9 @@ function summarizeDescriptorTimeline(data, result, opts) {
   }
   const hex = value => `0x${value.toString(16).padStart(8, "0")}`;
   const filter = opts.search ? new RegExp(opts.search, "i") : null;
-  const format = ({ seq, kind, thread, pc, ea, word, sourceEa, sourceWord }) => ({
+  const format = ({ seq, kind, thread, pc, ea, word, sourceEa, sourceWord, code }) => ({
     seq, kind, thread: hex(thread), pc: hex(pc), ea: hex(ea), word: hex(word),
+    ...(code ? { code } : {}),
     ...(sourceEa ? { sourceEa: hex(sourceEa), sourceWord: hex(sourceWord) } : {}),
   });
   if (opts.descriptorGetPc !== undefined) {
@@ -836,14 +837,14 @@ if (opts.nativeDmaTimeline) {
   }
 
   const records = [];
-  const fields = /native SPU DMA probe: direction=(GET|PUT) thread=(0x[\da-f]+) pc=(0x[\da-f]+) ea=(0x[\da-f]+) ls=(0x[\da-f]+) size=(0x[\da-f]+) offset=(0x[\da-f]+) monotonicUs=([\d.]+) word=(0x[\da-f]+)/i;
+  const fields = /native SPU DMA probe: direction=(GET|PUT) thread=(0x[\da-f]+) pc=(0x[\da-f]+) ea=(0x[\da-f]+) ls=(0x[\da-f]+) size=(0x[\da-f]+) offset=(0x[\da-f]+) monotonicUs=([\d.]+) word=(0x[\da-f]+)(?: code=([\da-f]{24}))?/i;
   const publishFields = /native PPU publish probe: pc=(0x[\da-f]+) ea=(0x[\da-f]+) monotonicUs=([\d.]+) word=(0x[\da-f]+)/i;
   const lines = createInterface({ input: fs.createReadStream(targetFile), crlfDelay: Infinity });
   for await (const line of lines) {
     const match = fields.exec(line);
     if (match) {
-      const [, direction, thread, pc, ea, ls, size, offset, timestamp, word] = match;
-      records.push({ direction, thread, pc, ea, ls, size, offset, monotonicUs: Number(timestamp), word });
+      const [, direction, thread, pc, ea, ls, size, offset, timestamp, word, code] = match;
+      records.push({ direction, thread, pc, ea, ls, size, offset, monotonicUs: Number(timestamp), word, code });
     } else {
       const publish = publishFields.exec(line);
       if (publish) {

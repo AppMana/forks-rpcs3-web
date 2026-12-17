@@ -1560,6 +1560,7 @@ struct spu_web_completed_dma
 	bool is_get;
 	u32 publish_source_ea = 0;
 	u32 publish_source_word = 0;
+	std::array<u32, 3> code{};
 };
 
 static constexpr u32 spu_web_dma_history_size = 16;
@@ -1626,6 +1627,8 @@ static void spu_web_append_descriptor_timeline(std::string& report)
 			transfer.ea + transfer.watched_offset, transfer.watched_word);
 		if (transfer.publish_source_ea)
 			fmt::append(report, R"(,"sourceEa":%u,"sourceWord":%u)", transfer.publish_source_ea, transfer.publish_source_word);
+		if (!ppu_publish)
+			fmt::append(report, R"(,"code":"%08x%08x%08x")", transfer.code[0], transfer.code[1], transfer.code[2]);
 		report += '}';
 		first = false;
 	}
@@ -1781,9 +1784,10 @@ static void spu_web_dump_dma_history(const spu_thread& spu, const char* reason)
 						static_cast<unsigned long long>(sequence), transfer.thread, transfer.pc, transfer.ea, transfer.watched_word, transfer.publish_source_ea, transfer.publish_source_word);
 					continue;
 				}
-				std::fprintf(stderr, "RPCS3 Web SPU watched EA history: seq=%llu direction=%s thread=0x%x pc=0x%05x ea=0x%08x word=0x%08x transfer_ea=0x%08x lsa=0x%05x size=0x%x\n",
+				std::fprintf(stderr, "RPCS3 Web SPU watched EA history: seq=%llu direction=%s thread=0x%x pc=0x%05x ea=0x%08x word=0x%08x code=%08x%08x%08x transfer_ea=0x%08x lsa=0x%05x size=0x%x\n",
 					static_cast<unsigned long long>(sequence), transfer.is_get ? "GET" : "PUT", transfer.thread,
-					transfer.pc, transfer.ea + transfer.watched_offset, transfer.watched_word, transfer.ea, transfer.lsa, transfer.size);
+					transfer.pc, transfer.ea + transfer.watched_offset, transfer.watched_word,
+					transfer.code[0], transfer.code[1], transfer.code[2], transfer.ea, transfer.lsa, transfer.size);
 			}
 		}
 	}
@@ -1859,7 +1863,10 @@ static void spu_web_dump_dma_history(const spu_thread& spu, const char* reason)
 				const u64 sequence = g_spu_web_fault_ea_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
 				be_t<u32> word{};
 				std::memcpy(&word, local_store + offset, sizeof(word));
-				spu_web_record_fault_ea_event(sequence, {spu->id, spu->pc, ea, lsa, size, 0, word, offset, is_get});
+				spu_web_completed_dma transfer{spu->id, spu->pc, ea, lsa, size, 0, word, offset, is_get};
+				for (u32 i = 0; i < transfer.code.size(); ++i)
+					transfer.code[i] = +spu->_ref<be_t<u32>>((spu->pc - 4 + i * 4) & 0x3fffc);
+				spu_web_record_fault_ea_event(sequence, transfer);
 			}
 		}
 	}
@@ -5197,8 +5204,10 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 				return;
 			be_t<u32> value;
 			std::memcpy(&value, word, sizeof(value));
-			std::fprintf(stderr, "RPCS3 native SPU DMA probe: direction=%s thread=0x%x pc=0x%05x ea=0x%08x ls=0x%05x size=0x%x offset=0x%x monotonicUs=%.3f word=0x%08x\n",
-				is_get ? "GET" : "PUT", spu->id, spu->pc, ea, lsa, size, offset, utils::frame_timing::now_us(), +value);
+			const u32 pc = spu->pc;
+			std::fprintf(stderr, "RPCS3 native SPU DMA probe: direction=%s thread=0x%x pc=0x%05x ea=0x%08x ls=0x%05x size=0x%x offset=0x%x monotonicUs=%.3f word=0x%08x code=%08x%08x%08x\n",
+				is_get ? "GET" : "PUT", spu->id, pc, ea, lsa, size, offset, utils::frame_timing::now_us(), +value,
+				+spu->_ref<be_t<u32>>((pc - 4) & 0x3fffc), +spu->_ref<be_t<u32>>(pc & 0x3fffc), +spu->_ref<be_t<u32>>((pc + 4) & 0x3fffc));
 		}
 	} dma_probe{_this, args.eal + watched_offset, args.lsa & (SPU_LS_SIZE - 1), watched_offset, args.size,
 		watched && probe_lsa <= SPU_LS_SIZE - sizeof(u32) ? ls + probe_lsa : nullptr, is_get};
