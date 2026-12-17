@@ -968,12 +968,17 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
       const { mlaaVerification } = JSON.parse(await readFile(browserSummaryPath, "utf8"));
       assert.equal(mlaaVerification?.pixels, pixels.length);
       assert.match(mlaaVerification?.sha256 ?? "", /^[a-f0-9]{64}$/);
+      if (mlaaVerification.inputSha256) {
+        assert.ok(live, "the comparison requires the paired guest framebuffer capture");
+        const inputSha256 = createHash("sha256").update(live.subarray(0, pixels.byteLength)).digest("hex");
+        assert.equal(inputSha256, mlaaVerification.inputSha256, "the report and the paired capture must describe the same input frame");
+      }
       const hash = createHash("sha256");
       for (let row = 0; row < size.height; row++) {
         hash.update(new Uint8Array(output.buffer, output.byteOffset + row * bytesPerRow, size.width * 4));
       }
-      assert.equal(hash.digest("hex"), mlaaVerification.sha256, "Chrome and Dawn produced the same BGRA framebuffer");
-      t.diagnostic(`Chrome and Dawn matched all ${pixels.length} BGRA pixels`);
+      assert.equal(hash.digest("hex"), mlaaVerification.sha256, "live and offline WebGPU produced the same BGRA framebuffer");
+      t.diagnostic(`Live and offline WebGPU matched all ${pixels.length} BGRA pixels`);
     }
     const pairingReferencePath = process.env.RPCS3_TEST_MLAA_REFERENCE_PAIR_BUNDLE;
     if (pairingReferencePath || process.env.RPCS3_TEST_MLAA_COMPARE_SERIAL_PAIRING === "1") {
