@@ -141,6 +141,9 @@ function parseArgs(argv) {
     else if (a === "--spu-wgsl") opts.spuWgsl = true;
     else if (a === "--no-spu-execution-slices") opts.spuExecutionSlices = false;
     else if (a === "--spu-mlaa-mode" && argv[i + 1]) opts.spuMlaaMode = argv[++i];
+    else if (a === "--verify-mlaa-bundle" && argv[i + 1]) opts.mlaaVerifyBundle = path.resolve(argv[++i]);
+    else if (a === "--capture-mlaa-framebuffer" && argv[i + 1]) opts.mlaaFramebufferCapture = path.resolve(argv[++i]);
+    else if (a === "--mlaa-capture-start" && argv[i + 1]) opts.mlaaCaptureStart = Number(argv[++i]);
     else if (a === "--no-spurs-job-chain-hle") opts.spursJobChainHle = false;
     else if (a === "--no-fiber-context-hle") opts.fiberContextHle = false;
     else if (a === "--spu-single-block") opts.spuSingleBlock = true;
@@ -203,6 +206,15 @@ function parseArgs(argv) {
   }
   if (opts.directRenderer && (!opts.jspi || opts.renderer === "null" || opts.pngPath)) {
     throw new Error("--direct-webgpu requires JSPI and a WebGPU renderer without PNG capture");
+  }
+  if (opts.mlaaVerifyBundle || opts.mlaaFramebufferCapture || opts.mlaaCaptureStart !== undefined) {
+    if (!opts.directRenderer || !(opts.mlaaVerifyBundle || opts.mlaaFramebufferCapture)) {
+      throw new Error("MLAA capture requires direct WebGPU and a bundle to verify or a framebuffer capture path");
+    }
+    opts.mlaaCaptureStart ??= 0;
+    if (!Number.isInteger(opts.mlaaCaptureStart) || opts.mlaaCaptureStart < 0 || opts.mlaaCaptureStart > 0xffffffff) {
+      throw new Error("--mlaa-capture-start must be an unsigned frame number");
+    }
   }
   if (opts.gameplayWindow && opts.completion !== "frame") throw new Error("--gameplay-window requires frame completion");
   const watchedFaultAddresses = opts.watchSpuFaultEas;
@@ -331,6 +343,8 @@ async function main() {
     : opts.recompCacheDir;
 
   const extraFiles = new Map();
+  const mlaaBundleUrl = opts.mlaaVerifyBundle ? "/__mounted_mlaa.json" : undefined;
+  if (mlaaBundleUrl) extraFiles.set(mlaaBundleUrl, opts.mlaaVerifyBundle);
   let fixtureUrl;
   if (opts.elfPath) {
     const ext = opts.elfPath.match(/\.rrc(?:\.gz|\.zst)?$/i)?.[0].toLowerCase() ?? (path.extname(opts.elfPath) || ".elf");
@@ -497,6 +511,8 @@ async function main() {
       spuWgsl: opts.spuWgsl,
       spuExecutionSlices: opts.spuExecutionSlices,
       spuMlaaMode: bundleOptions.spuMlaaMode,
+      mlaaVerifyBundle: mlaaBundleUrl ? new URL(mlaaBundleUrl, originUrl).href : undefined,
+      mlaaCaptureStart: opts.mlaaCaptureStart,
       spursJobChainHle: opts.spursJobChainHle,
       fiberContextHle: opts.fiberContextHle,
       spuSingleBlock: opts.spuSingleBlock,
@@ -786,6 +802,25 @@ async function main() {
       report.webgpu.validationError = gpuError ?? null;
       if (gpuError) report.ok = false;
     }
+    const mlaaCapture = shutdown?.mlaaFramebufferCapture;
+    let mlaaError;
+    if (opts.mlaaFramebufferCapture) {
+      if (mlaaCapture?.byteLength === 2 * 1280 * 720 * 4) {
+        fs.writeFileSync(opts.mlaaFramebufferCapture, mlaaCapture, { flag: "wx" });
+        report.mlaaFramebufferGuestAddress = shutdown.mlaaFramebufferGuestAddress;
+      } else {
+        mlaaError = "No paired MLAA framebuffer transfers were captured";
+      }
+    }
+    if (opts.mlaaVerifyBundle) {
+      report.mlaaVerification = shutdown?.mlaaVerification ?? null;
+      if (!report.mlaaVerification) mlaaError ??= "No live WebGPU MLAA comparison completed";
+      else if (report.mlaaVerification.rgbMismatches) mlaaError ??= "WebGPU MLAA output differs from the guest framebuffer";
+    }
+    if (mlaaError) {
+      report.mlaaError = mlaaError;
+      report.ok = false;
+    }
 
     if (opts.jsonPath) {
       fs.mkdirSync(path.dirname(opts.jsonPath), { recursive: true });
@@ -795,6 +830,7 @@ async function main() {
 
     if (gpuError) throw new Error(gpuError);
     if (strictAotError) throw new Error(strictAotError);
+    if (mlaaError) throw new Error(mlaaError);
   } finally {
     if (!shutdownRequested && worker.threadId !== -1) await stopRuntime();
     await worker.terminate().catch(() => {});

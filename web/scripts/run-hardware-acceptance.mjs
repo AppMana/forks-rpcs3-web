@@ -675,6 +675,7 @@ try {
   delete result.spuDmaCapture;
   if (result.shutdown) delete result.shutdown.spuDmaCapture;
   const mlaaCapture = result.shutdown?.mlaaFramebufferCapture;
+  mlaaVerification = result.shutdown?.mlaaVerification ?? mlaaVerification;
   if (result.shutdown) delete result.shutdown.mlaaFramebufferCapture;
   const captureErrors = [];
   if (presentationHashFrame && (presentationHash?.frame !== presentationHashFrame || !/^[0-9a-f]{64}$/.test(presentationHash.sha256))) {

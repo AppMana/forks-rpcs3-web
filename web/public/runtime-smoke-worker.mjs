@@ -797,6 +797,8 @@ scope.addEventListener("message", async (event) => {
       const mlaaFramebufferCapture = mlaaCaptureAddress
         ? module.HEAPU8.slice(mlaaCaptureAddress, mlaaCaptureAddress + 2 * 1280 * 720 * 4) : undefined;
       const mlaaFramebufferGuestAddress = mlaaCaptureAddress ? module._rpcs3_web_mlaa_capture_guest_address?.() >>> 0 : undefined;
+      const mlaaComparison = mlaaCaptureAddress && module._rpcs3_web_mlaa_capture_comparison
+        ? module.ccall("rpcs3_web_mlaa_capture_comparison", "string", [], []) : "";
       const saveState = event.data.saveState === true;
       const stopTimeoutMs = saveState ? 60_000 : 5_000;
       await module?.ccall(saveState ? "rpcs3_web_save_state" : "rpcs3_web_stop", null, [], []);
@@ -887,6 +889,7 @@ scope.addEventListener("message", async (event) => {
         stateProbe,
         mlaaFramebufferCapture,
         mlaaFramebufferGuestAddress,
+        mlaaVerification: mlaaComparison ? JSON.parse(mlaaComparison) : undefined,
         stopMs: performance.now() - stopStartedAt,
         stackReport: shutdownStackReport,
         workingSet: shutdownWorkingSet,

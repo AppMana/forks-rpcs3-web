@@ -394,6 +394,7 @@ namespace
 	constexpr u32 mlaa_capture_height = 720;
 	constexpr u32 mlaa_capture_bytes = mlaa_capture_width * mlaa_capture_height * 4;
 	std::string mlaa_verify_bundle;
+	std::array<char, 256> mlaa_comparison_json{};
 }
 
 EM_JS(void, rpcs3_web_direct_mlaa_prepare, (WGPUDevice device, const char* bundle, u32 width, u32 height), {
@@ -433,7 +434,7 @@ EM_ASYNC_JS(void, rpcs3_web_direct_mlaa_verify, (WGPUDevice device, WGPUTexture 
 	}
 });
 
-EM_ASYNC_JS(void, rpcs3_web_direct_mlaa_compare, (const u8* guest), {
+EM_ASYNC_JS(void, rpcs3_web_direct_mlaa_compare, (const u8* guest, char* output, u32 output_size), {
 	const started = performance.now();
 	const verification = await self.__rpcs3MlaaVerification;
 	const waitMs = Math.round(performance.now() - started);
@@ -443,6 +444,7 @@ EM_ASYNC_JS(void, rpcs3_web_direct_mlaa_compare, (const u8* guest), {
 	let rgbMismatches = 0;
 	const start = guest >>> 2;
 	for (let i = 0; i < gpu.length; i++) rgbMismatches += Number(((gpu[i] ^ HEAPU32[start + i]) & 0xffffff) !== 0);
+	stringToUTF8(JSON.stringify({ rgbMismatches, pixels: gpu.length, sha256: verification.sha256, waitMs }), output, output_size);
 	console.log("RPCS3 MLAA GPU verification", rgbMismatches, "RGB pixel mismatches out of", gpu.length, verification.sha256, waitMs);
 });
 
@@ -958,6 +960,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_mlaa_set_verify_bundle(const char
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_mlaa_capture_arm(u32 enabled, u32 first_frame, u32 sync_spu)
 {
 	mlaa_capture_first_frame = first_frame;
+	mlaa_comparison_json[0] = '\0';
 	mlaa_capture_sync_spu.store(enabled && sync_spu, std::memory_order_release);
 	mlaa_capture_state.store(enabled ? 1 : 0, std::memory_order_release);
 }
@@ -972,6 +975,11 @@ bool rpcs3_web_mlaa_can_capture_spu()
 extern "C" EMSCRIPTEN_KEEPALIVE const u8* rpcs3_web_mlaa_capture_address()
 {
 	return mlaa_capture_state.load(std::memory_order_acquire) == 3 ? mlaa_capture_pixels.data() : nullptr;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE const char* rpcs3_web_mlaa_capture_comparison()
+{
+	return mlaa_capture_state.load(std::memory_order_acquire) == 3 ? mlaa_comparison_json.data() : nullptr;
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_mlaa_capture_guest_address()
@@ -1079,7 +1087,8 @@ bool WebGPUDirectGSRender::scaled_image_from_memory(const rsx::blit_src_info& sr
 				copy_swapped_pixels(mlaa_capture_pixels.data() + mlaa_capture_bytes, src.pixels,
 					mlaa_capture_width * mlaa_capture_height);
 				if (!mlaa_verify_bundle.empty())
-					rpcs3_web_direct_mlaa_compare(mlaa_capture_pixels.data() + mlaa_capture_bytes);
+					rpcs3_web_direct_mlaa_compare(mlaa_capture_pixels.data() + mlaa_capture_bytes,
+						mlaa_comparison_json.data(), static_cast<u32>(mlaa_comparison_json.size()));
 				mlaa_capture_state.store(3, std::memory_order_release);
 			}
 		}
