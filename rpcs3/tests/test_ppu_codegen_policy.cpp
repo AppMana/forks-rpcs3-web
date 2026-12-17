@@ -4,6 +4,7 @@
 #include "Emu/Cell/PPUWasmDispatch.h"
 #include "Emu/Cell/PPUFirmwareScope.h"
 #include "Utilities/PPUCodegenPolicy.h"
+#include "Emu/Cell/Modules/FiberContext.h"
 
 TEST(PpuCodegenPolicy, NativeJitDefaultsToO3AndAllowsInterpretedDebugFallback)
 {
@@ -63,4 +64,57 @@ TEST(PpuCodegenPolicy, NestedSpursResourcesFollowTheResolvedExport)
 		EXPECT_EQ(ppu_firmware_scope::spurs_export(0), 0x1000u);
 	}
 	EXPECT_EQ(ppu_firmware_scope::spurs_export(0), 0u);
+}
+
+TEST(PpuCodegenPolicy, FiberContextSavesNonvolatileRegistersInGuestOrder)
+{
+	struct registers
+	{
+		u64 gpr[32]{}, lr{};
+		f64 fpr[32]{};
+		v128 vr[32]{};
+		u32 vrsave{};
+		struct
+		{
+			u32 bits{};
+			u32 pack() const { return bits; }
+			void unpack(u32 value) { bits = value; }
+		} cr;
+	} source{}, dest{};
+	source.lr = 0x12345678;
+	source.cr.bits = 0x81234567;
+	source.vrsave = 0xface1234;
+	for (unsigned i = 0; i < 32; ++i)
+	{
+		source.gpr[i] = 0x1122334400000000ull + i;
+		source.fpr[i] = std::bit_cast<f64>(0x7ff8000000000000ull + i);
+		source.vr[i] = v128::from64r(0xaabbccdd, i);
+	}
+	fiber_firmware_abi::saved_context context{};
+	context.reserved = 89;
+	context.save(source);
+	const auto* bytes = reinterpret_cast<const u8*>(&context);
+	EXPECT_EQ(bytes[0], 0x11);
+	EXPECT_EQ(bytes[7], 1);
+	EXPECT_EQ(bytes[15], 2);
+	EXPECT_EQ(bytes[31], 14);
+	EXPECT_EQ(bytes[175], 0x78);
+	EXPECT_EQ(bytes[191], 14);
+	EXPECT_EQ(bytes[527], 31);
+	EXPECT_EQ(+context.reserved, 89u);
+	dest.gpr[13] = 0x5a;
+	context.restore(dest);
+	EXPECT_EQ(dest.gpr[13], 0x5au);
+	EXPECT_EQ(dest.gpr[1], source.gpr[1]);
+	EXPECT_EQ(dest.gpr[2], source.gpr[2]);
+	EXPECT_EQ(dest.lr, source.lr);
+	EXPECT_EQ(dest.cr.bits, source.cr.bits);
+	EXPECT_EQ(dest.vrsave, source.vrsave);
+	for (unsigned i = 14; i < 32; ++i)
+	{
+		EXPECT_EQ(dest.gpr[i], source.gpr[i]);
+		EXPECT_EQ(std::bit_cast<u64>(dest.fpr[i]), std::bit_cast<u64>(source.fpr[i]));
+		if (i >= 20)
+			EXPECT_EQ(std::memcmp(&dest.vr[i], &source.vr[i], sizeof(v128)), 0);
+	}
 }
