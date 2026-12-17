@@ -531,6 +531,7 @@ function summarizeReportJson(data, opts) {
     ppuDirectHleCalls: lastFrame?.ppuDirectHleCalls ?? data.ppuDirectHleCallsTotal,
     ppuFirmwareHleCalls: lastFrame?.ppuFirmwareHleCalls ?? data.ppuFirmwareHleCallsTotal,
     spursTasksetHleCreations: lastFrame?.spursTasksetHleCreations ?? data.spursTasksetHleCreations,
+    spursHandlerHleEntries: lastFrame?.spursHandlerHleEntries ?? data.spursHandlerHleEntries,
     spursTasksetAttributeHleCreations: lastFrame?.spursTasksetAttributeHleCreations ?? data.spursTasksetAttributeHleCreations,
     spursJobChainHleCreations: lastFrame?.spursJobChainHleCreations ?? data.spursJobChainHleCreations,
     spursHleInitializations: lastFrame?.spursHleInitializations ?? data.spursHleInitializations,

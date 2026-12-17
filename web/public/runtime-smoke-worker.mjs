@@ -663,6 +663,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     spursTasksetHleCreations: module._rpcs3_web_spurs_taskset_hle_creations?.(0),
     spursTasksetAttributeHleCreations: module._rpcs3_web_spurs_taskset_hle_creations?.(1),
     spursJobChainHleCreations: module._rpcs3_web_spurs_job_chain_hle_creations?.(),
+    spursHandlerHleEntries: module._rpcs3_web_spurs_handler_hle_entries?.(),
     fiberContextHle: module._rpcs3_web_fiber_context_hle_enabled?.(),
     spursHleInitializations: module._rpcs3_web_spurs_hle_initializations?.(),
     spursHleFinalizations: module._rpcs3_web_spurs_hle_finalizations?.(),
@@ -1220,6 +1221,10 @@ scope.addEventListener("message", async (event) => {
       throw new Error("This core does not support the SPURS job-chain AOT control");
     }
     module._rpcs3_web_set_spurs_job_chain_hle?.(event.data.spursJobChainHle === false ? 0 : 1);
+    if (event.data.spursHandlerHle && !module._rpcs3_web_set_spurs_handler_hle) {
+      throw new Error("This core does not support the SPURS scheduler handler HLE");
+    }
+    module._rpcs3_web_set_spurs_handler_hle?.(event.data.spursHandlerHle ? 1 : 0);
     if (event.data.fiberContextHle === false && !module._rpcs3_web_set_fiber_context_hle) {
       throw new Error("The core does not support the Cell Fiber context control");
     }

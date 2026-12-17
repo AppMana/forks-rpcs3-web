@@ -147,6 +147,7 @@ function parseArgs(argv) {
     else if (a === "--mlaa-capture-start" && argv[i + 1]) opts.mlaaCaptureStart = Number(argv[++i]);
     else if (a === "--mlaa-sync-spu-capture") opts.mlaaSyncSpuCapture = true;
     else if (a === "--no-spurs-job-chain-hle") opts.spursJobChainHle = false;
+    else if (a === "--spurs-handler-hle") opts.spursHandlerHle = true;
     else if (a === "--no-fiber-context-hle") opts.fiberContextHle = false;
     else if (a === "--spu-single-block") opts.spuSingleBlock = true;
     else if (a === "--spu-wgsl-min-prefix" && argv[i + 1] !== undefined) opts.spuWgslMinPrefix = Number(argv[++i]);
@@ -525,6 +526,7 @@ async function main() {
       mlaaCaptureStart: opts.mlaaCaptureStart,
       mlaaSyncSpuCapture: opts.mlaaSyncSpuCapture,
       spursJobChainHle: opts.spursJobChainHle,
+      spursHandlerHle: opts.spursHandlerHle,
       fiberContextHle: opts.fiberContextHle,
       spuSingleBlock: opts.spuSingleBlock,
       spuWgslMinPrefix: opts.spuWgslMinPrefix,
@@ -726,6 +728,7 @@ async function main() {
       spursTasksetHleCreations: lastFrameResult.spursTasksetHleCreations,
       spursTasksetAttributeHleCreations: lastFrameResult.spursTasksetAttributeHleCreations,
       spursJobChainHleCreations: lastFrameResult.spursJobChainHleCreations,
+      spursHandlerHleEntries: lastFrameResult.spursHandlerHleEntries,
       fiberContextHle: lastFrameResult.fiberContextHle,
       spursHleInitializations: lastFrameResult.spursHleInitializations,
       spursHleFinalizations: lastFrameResult.spursHleFinalizations,

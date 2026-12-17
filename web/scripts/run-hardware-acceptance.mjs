@@ -26,6 +26,7 @@ import { calibrateCpuProfileClock, createWorkerProfiler, writeCpuProfiles } from
 //   RPCS3_PACKET_TIMEOUT_MS=60000   Maximum time to wait for an individual frame
 //   RPCS3_SPU_PROFILE_START_FLIP=3340   Collect SPU dispatch counters from this flip onward
 //   RPCS3_SPURS_JOB_CHAIN_HLE=0   Run the firmware job-chain constructor through guest AOT
+//   RPCS3_SPURS_HANDLER_HLE=1      Use the host PPU scheduler for resource-backed SPURS
 //   RPCS3_FIBER_CONTEXT_HLE=0     Execute Cell Fiber context routines through guest AOT
 //   RPCS3_SPU_SINGLE_BLOCK=1   Dispatch one compiled SPU entry at a time for fault isolation
 //   RPCS3_DIRECT_BIND_CACHE=1   Reuse direct-renderer WebGPU bind groups
@@ -266,6 +267,7 @@ const runOptions = {
   spuWgsl: env.RPCS3_SPU_WGSL === "1",
   spuMlaaMode: env.RPCS3_SPU_MLAA_MODE,
   spursJobChainHle: env.RPCS3_SPURS_JOB_CHAIN_HLE === "0" ? false : undefined,
+  spursHandlerHle: env.RPCS3_SPURS_HANDLER_HLE === "1",
   fiberContextHle: env.RPCS3_FIBER_CONTEXT_HLE === "0" ? false : undefined,
   spuSingleBlock: env.RPCS3_SPU_SINGLE_BLOCK === "1",
   spuAotRegions: env.RPCS3_SPU_AOT_REGIONS !== "0",

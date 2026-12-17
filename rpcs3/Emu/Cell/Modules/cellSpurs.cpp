@@ -5,6 +5,7 @@
 #include "Emu/Cell/PPUModule.h"
 #ifdef RPCS3_WEB
 #include "Emu/Cell/PPUAnalyser.h"
+#include <emscripten/emscripten.h>
 #endif
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/lv2/sys_lwmutex.h"
@@ -28,6 +29,21 @@ s32 cellSpursFinalize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs);
 #include "util/simd.hpp"
 
 LOG_CHANNEL(cellSpurs);
+
+#ifdef RPCS3_WEB
+static atomic_t<bool> g_spurs_web_handler_hle{false};
+static atomic_t<u32> g_spurs_web_handler_entries{0};
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spurs_handler_hle(u32 enabled)
+{
+	g_spurs_web_handler_hle.release(enabled != 0);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spurs_handler_hle_entries()
+{
+	return g_spurs_web_handler_entries.load();
+}
+#endif
 
 template <>
 void fmt_class_string<CellSpursCoreError>::format(std::string& out, u64 arg)
@@ -193,7 +209,7 @@ namespace _spurs
 	s32 detach_lv2_eq(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u8 spuPort, bool spursCreated);
 
 	// Wait until a workload in the SPURS instance becomes ready
-	void handler_wait_ready(ppu_thread& ppu, vm::ptr<CellSpurs> spurs);
+	bool handler_wait_ready(ppu_thread& ppu, vm::ptr<CellSpurs> spurs);
 
 	// Entry point of the SPURS handler thread. This thread is responsible for starting the SPURS SPU thread group.
 	void handler_entry(ppu_thread& ppu, vm::ptr<CellSpurs> spurs);
@@ -643,10 +659,12 @@ s32 _spurs::detach_lv2_eq(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u8 spuPort,
 	return CELL_OK;
 }
 
-void _spurs::handler_wait_ready(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
+bool _spurs::handler_wait_ready(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 {
-	ensure(ppu_execute<&sys_lwmutex_lock>(ppu, spurs.ptr(&CellSpurs::mutex), 0) == 0);
-	static_cast<void>(ppu.test_stopped());
+	const s32 lock = ppu_execute<&sys_lwmutex_lock>(ppu, spurs.ptr(&CellSpurs::mutex), 0);
+	if (ppu.test_stopped())
+		return false;
+	ensure(lock == 0);
 
 	while (true)
 	{
@@ -654,7 +672,8 @@ void _spurs::handler_wait_ready(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 		{
 			ensure(ppu_execute<&sys_lwmutex_unlock>(ppu, spurs.ptr(&CellSpurs::mutex)) == 0);
 
-			return sys_ppu_thread_exit(ppu, 0);
+			sys_ppu_thread_exit(ppu, 0);
+			return false;
 		}
 
 		// Find a runnable workload
@@ -709,36 +728,48 @@ void _spurs::handler_wait_ready(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 		spurs->handlerWaiting = 1;
 		if (spurs->handlerDirty == 0)
 		{
-			ensure(ppu_execute<&sys_lwcond_wait>(ppu, spurs.ptr(&CellSpurs::cond), 0) == 0);
-			static_cast<void>(ppu.test_stopped());
+			const s32 wait = ppu_execute<&sys_lwcond_wait>(ppu, spurs.ptr(&CellSpurs::cond), 0);
+			if (ppu.test_stopped())
+				return false;
+			ensure(wait == 0);
 		}
 
 		spurs->handlerWaiting = 0;
 	}
 
 	// If we reach here then a runnable workload was found
-	ensure(ppu_execute<&sys_lwmutex_unlock>(ppu, spurs.ptr(&CellSpurs::mutex)) == 0);
-	static_cast<void>(ppu.test_stopped());
+	const s32 unlock = ppu_execute<&sys_lwmutex_unlock>(ppu, spurs.ptr(&CellSpurs::mutex));
+	if (ppu.test_stopped())
+		return false;
+	ensure(unlock == 0);
+	return true;
 }
 
 void _spurs::handler_entry(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 {
+#ifdef RPCS3_WEB
+	g_spurs_web_handler_entries++;
+#endif
 	if (spurs->flags & SAF_UNKNOWN_FLAG_30)
 	{
 		return sys_ppu_thread_exit(ppu, 0);
 	}
 
-	while (true)
+	while (!ppu.test_stopped())
 	{
-		if (spurs->flags1 & SF1_EXIT_IF_NO_WORK)
+		if ((spurs->flags1 & SF1_EXIT_IF_NO_WORK) && !_spurs::handler_wait_ready(ppu, spurs))
 		{
-			_spurs::handler_wait_ready(ppu, spurs);
+			return;
 		}
 
-		ensure(sys_spu_thread_group_start(ppu, spurs->spuTG) == 0);
+		const s32 start = sys_spu_thread_group_start(ppu, spurs->spuTG);
+		if (ppu.test_stopped())
+			return;
+		ensure(start == 0);
 
 		const s32 rc = sys_spu_thread_group_join(ppu, spurs->spuTG, vm::null, vm::null);
-		static_cast<void>(ppu.test_stopped());
+		if (ppu.test_stopped())
+			return;
 
 		if (rc + 0u != CELL_EFAULT)
 		{
@@ -1109,7 +1140,9 @@ s32 _spurs::initialize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 revision, 
 	if (resources && resources->kernel2)
 	{
 		kernel = isSecond ? resources->kernel2 : resources->kernel1;
-		handler_entry = resources->handler_entry;
+		handler_entry = g_spurs_web_handler_hle.load()
+			? g_fxo->get<ppu_function_manager>().func_addr(FIND_FUNC(_spurs::handler_entry))
+			: resources->handler_entry;
 		event_helper_entry = resources->event_helper_entry;
 		system_workload = resources->system_workload;
 		system_workload_size = resources->system_workload_size;
@@ -6074,6 +6107,9 @@ s32 cellSpursSemaphoreGetTasksetAddress()
 
 DECLARE(ppu_module_manager::cellSpurs)("cellSpurs", [](ppu_static_module* _this)
 {
+#ifdef RPCS3_WEB
+	REG_HIDDEN_FUNC(_spurs::handler_entry);
+#endif
 	// Core
 	REG_FUNC(cellSpurs, cellSpursInitialize);
 	REG_FUNC(cellSpurs, cellSpursInitializeWithAttribute);

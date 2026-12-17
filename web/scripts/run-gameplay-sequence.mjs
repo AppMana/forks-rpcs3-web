@@ -28,7 +28,7 @@ const replayKeys = [
   "PPU_RETURN_DISPATCH", "PPU_INLINE_WRITES",
   "SPU_AOT_BUNDLE", "SPU_AOT_REGIONS", "SPU_DISPATCH_CACHE", "SPU_EXECUTION_SLICES", "SPU_WGSL", "SPU_WGSL_MIN_PREFIX",
   "SPU_SINGLE_BLOCK",
-  "ACCURATE_SPU_DMA", "SPU_MLAA_MODE", "SPURS_JOB_CHAIN_HLE", "FIBER_CONTEXT_HLE", "DIRECT_RENDERER",
+  "ACCURATE_SPU_DMA", "SPU_MLAA_MODE", "SPURS_JOB_CHAIN_HLE", "SPURS_HANDLER_HLE", "FIBER_CONTEXT_HLE", "DIRECT_RENDERER",
   "DIRECT_BIND_CACHE", "DIRECT_SUBMIT_DRAWS", "PRESENTATION_YIELD", "CLOCK_SCALE", "RESOLUTION_SCALE",
 ].map((key) => `RPCS3_${key}`);
 const probe = process.argv.includes("--probe");
@@ -230,6 +230,7 @@ const saved = typeof report.result?.shutdown?.savestatePath === "string" &&
   report.result.shutdown.savestatePath.length > 0 && report.result.shutdown.savestateBytes > 0;
 const lastProgress = report.result?.events?.findLast((event) => event.type === "runtime-progress");
 const spursJobChainHleCreations = list.at(-1)?.spursJobChainHleCreations ?? null;
+const spursHandlerHleEntries = list.at(-1)?.spursHandlerHleEntries ?? null;
 const finalReplayFlip = list.at(-1)?.emuFlipId ?? 0;
 const inputEntriesDue = replayInputs?.filter(({ frame }) => frame < finalReplayFlip).length ?? 0;
 const inputEntriesApplied = list.at(-1)?.padScheduleApplied ?? null;
@@ -245,6 +246,7 @@ const summary = {
   ok: runtimeOk && meetsGameplayTarget,
   runtimeOk,
   spursJobChainHleCreations,
+  spursHandlerHleEntries,
   runId,
   out,
   report: reportPath,
