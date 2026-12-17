@@ -6,18 +6,22 @@ import { promisify } from "node:util";
 
 const isState = (file) => typeof file === "string" && /\.SAVESTAT(?:\.zst)?$/i.test(file);
 
-export async function replayTitleBundles(publicDir, directory) {
+export async function replayTitleBundles(publicDir, directory, spuBundle) {
   const titleDir = path.resolve(publicDir, directory);
   const titlePath = path.relative(publicDir, titleDir);
   if (!titlePath || titlePath === ".." || titlePath.startsWith(`..${path.sep}`) || path.isAbsolute(titlePath)) {
     throw new Error("RPCS3_TITLE_AOT_DIR must identify a build directory under web/public");
   }
   const inventory = JSON.parse(await readFile(path.join(titleDir, "inventory.json"), "utf8"));
-  return Object.fromEntries(Object.entries({
+  const bundles = {
     RPCS3_PPU_AOT_BUNDLE: inventory.ppu,
     RPCS3_SPU_AOT_BUNDLE: inventory.spu,
     RPCS3_PRX_AOT_INDEX: inventory.prx,
-  }).map(([setting, entry]) => {
+  };
+  // A PPU-only build has no SPU path relative to this inventory. Keep an
+  // explicitly supplied SPU bundle in the replay environment.
+  if (inventory.spu === null && spuBundle) delete bundles.RPCS3_SPU_AOT_BUNDLE;
+  return Object.fromEntries(Object.entries(bundles).map(([setting, entry]) => {
     if (typeof entry !== "string" || !entry || path.posix.isAbsolute(entry) || entry.includes("\\") || entry.split("/").includes("..")) {
       throw new Error(`Title inventory has an invalid ${setting} path`);
     }

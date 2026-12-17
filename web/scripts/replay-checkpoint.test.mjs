@@ -21,6 +21,13 @@ test("selects all replay bundles from one build inventory", async () => {
     await assert.rejects(replayTitleBundles(publicDir, "../other"), /under web\/public/);
     await writeFile(inventoryPath, JSON.stringify({ ...inventory, spu: "../old/manifest.json" }));
     await assert.rejects(replayTitleBundles(publicDir, directory), /invalid RPCS3_SPU_AOT_BUNDLE/);
+    await assert.rejects(replayTitleBundles(publicDir, directory, "local-aot/stock-spu/spu/manifest.json"), /invalid RPCS3_SPU_AOT_BUNDLE/);
+    await writeFile(inventoryPath, JSON.stringify({ ...inventory, spu: null }));
+    await assert.rejects(replayTitleBundles(publicDir, directory), /invalid RPCS3_SPU_AOT_BUNDLE/);
+    assert.deepEqual(await replayTitleBundles(publicDir, directory, "local-aot/stock-spu/spu/manifest.json"), {
+      RPCS3_PPU_AOT_BUNDLE: "local-aot/title/ppu/module-5/manifest.json",
+      RPCS3_PRX_AOT_INDEX: "local-aot/title/prx.json",
+    });
   } finally {
     await rm(publicDir, { recursive: true, force: true });
   }

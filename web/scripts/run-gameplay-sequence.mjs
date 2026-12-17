@@ -158,7 +158,7 @@ const env = {
 
 const reportPath = path.join(out, "report.json");
 if (process.env.RPCS3_TITLE_AOT_DIR) {
-  Object.assign(env, await replayTitleBundles(path.join(root, "public"), process.env.RPCS3_TITLE_AOT_DIR));
+  Object.assign(env, await replayTitleBundles(path.join(root, "public"), process.env.RPCS3_TITLE_AOT_DIR, env.RPCS3_SPU_AOT_BUNDLE));
 }
 const runner = path.join(here, "run-hardware-acceptance.mjs");
 console.log(`booting ${game} (${frames} frames, trace ${env.RPCS3_INPUT_TRACE}) -> ${reportPath}`);
