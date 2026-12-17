@@ -59,7 +59,6 @@ export async function runtimeOptions(target, overrides = {}, assetBase = import.
   const lbp2 = titleSerial === "BCUS98372" || /(?:^|\/)BCUS98372(?:[./]|$)/i.test(target ?? "");
   if (lbp2 && options.strictAot && options.suspending && options.directRenderer &&
     options.ppuAotBundle && options.spuAotBundle) {
-    options.spuMlaaMode ??= "hle";
     options.directSubmitDraws ??= 96;
     options.accurateSpuDma ??= true;
   }

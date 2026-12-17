@@ -34,7 +34,9 @@ it("uses the verified LBP2 settings for its strict JSPI bundle and honors overri
     { serial: "BCUS98372", ppu: "ppu.json", spu: "spu.json", strictAot: true },
   ] }) })));
   const options = await runtimeOptions(target);
-  expect(options).toMatchObject({ strictAot: true, suspending: true, spuMlaaMode: "hle", directSubmitDraws: 96, accurateSpuDma: true, clockScale: 100 });
+  expect(options).toMatchObject({ strictAot: true, suspending: true, directSubmitDraws: 96, accurateSpuDma: true, clockScale: 100 });
+  expect(options.spuMlaaMode).toBeUndefined();
+  expect((await runtimeOptions(target, { spuMlaaMode: "hle" })).spuMlaaMode).toBe("hle");
   expect(await runtimeOptions(target, { spuMlaaMode: "off", directSubmitDraws: 0, clockScale: 50 }))
     .toMatchObject({ spuMlaaMode: "off", directSubmitDraws: 0, clockScale: 50 });
   expect((await runtimeOptions(target, { suspending: false })).spuMlaaMode).toBeUndefined();
