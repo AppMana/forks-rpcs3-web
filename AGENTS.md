@@ -52,6 +52,8 @@ Run `node web/scripts/query-profile.mjs <link-report.json> --importer EBOOT --to
 
 For the descriptor corruption, compare the **first divergent job** across normal native RPCS3 and browser AOT. Match job identity and generation across relocated memory. Follow publication, dispatch, consumption, completion and reuse. Reduce a confirmed ordering violation to a regression test. Never mask it with a pointer filter, sleep or weaker DMA semantics.
 
+For firmware-only experiments, run `node web/scripts/build-prx-aot-overlay.mjs BASE_INDEX LIBRARY.sprx OUTPUT_DIR`. Point the replay at the new `prx.json` and keep its game PPU and SPU bundles. Use the full stock ISO build for final acceptance.
+
 If an experiment fails to improve frame times or explain a divergence, record the result and change the hypothesis. Revisit individual DMA copies, region sizes or instruction-level GPU dispatch only with new evidence. Keep the firmware implementation work moving while long controls run.
 
 ### Verify the goal
