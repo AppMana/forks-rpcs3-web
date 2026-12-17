@@ -14,6 +14,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
+import { parseSpuCallLsFilter } from "./spu-capture-options.mjs";
 
 if (typeof WebAssembly.Suspending !== "function") {
   const node26 = path.join(os.homedir(), ".nvm", "versions", "node", "v26.12.1", "bin", "node");
@@ -186,6 +187,7 @@ function parseArgs(argv) {
     else if (a === "--capture-spu-live") opts.captureSpuLive = true;
     else if (a === "--capture-spu-entry") opts.captureSpuEntry = true;
     else if (a === "--capture-spu-call") opts.captureSpuCall = true;
+    else if (a === "--capture-spu-call-ls" && argv[i + 1]) opts.captureSpuCallLs = parseSpuCallLsFilter(argv[++i]);
     else if (a === "--capture-spu-call-skip" && argv[i + 1]) {
       opts.captureSpuCallSkip = Number(argv[++i]);
       if (!Number.isInteger(opts.captureSpuCallSkip) || opts.captureSpuCallSkip < 0 || opts.captureSpuCallSkip > 0xffffff) {
@@ -220,6 +222,9 @@ function parseArgs(argv) {
   if (opts.mlaaSyncSpuCapture && (!opts.mlaaFramebufferCapture || !opts.captureSpuDmaPath || !opts.captureSpuCall ||
     opts.watchSpuLs === undefined || opts.captureSpuDmaOpcode === undefined)) {
     throw new Error("--mlaa-sync-spu-capture requires paired framebuffer and SPU call capture options");
+  }
+  if (opts.captureSpuCallLs && !opts.captureSpuCall) {
+    throw new Error("--capture-spu-call-ls requires --capture-spu-call");
   }
   if (opts.gameplayWindow && opts.completion !== "frame") throw new Error("--gameplay-window requires frame completion");
   const watchedFaultAddresses = opts.watchSpuFaultEas;
@@ -556,6 +561,7 @@ async function main() {
       captureSpuLive: opts.captureSpuLive,
       captureSpuEntry: opts.captureSpuEntry,
       captureSpuCall: opts.captureSpuCall,
+      captureSpuCallLs: opts.captureSpuCallLs,
       captureSpuCallSkip: opts.captureSpuCallSkip,
       captureSpuFault: opts.captureSpuFault,
       watchSpuFaultEas: opts.watchSpuFaultEas,

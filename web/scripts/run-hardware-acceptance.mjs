@@ -75,6 +75,7 @@ import { hardwareChromeArgs, useChromeShm } from "./chrome-gpu.mjs";
 import { checkpointPreview } from "./replay-checkpoint.mjs";
 import { chromium } from "playwright";
 import { PNG } from "pngjs";
+import { parseSpuCallLsFilter } from "./spu-capture-options.mjs";
 
 // Local AOT fixtures are fetched from the web server, even when supplied as
 // origin-relative URLs. Other absolute paths refer to the emulator filesystem.
@@ -148,7 +149,8 @@ if (mlaaSyncSpuCapture && (!mlaaFramebufferCapturePath || (!captureSpuCall && en
 }
 const captureSpuCallSkip = Number(env.RPCS3_CAPTURE_SPU_CALL_SKIP ?? 0);
 const captureSpuCallRegisters = env.RPCS3_CAPTURE_SPU_CALL_GPR?.split(",").map(filter => filter.split(":").map(Number));
-const captureSpuCallLs = env.RPCS3_CAPTURE_SPU_CALL_LS?.split(":").map(Number);
+const captureSpuCallLs = env.RPCS3_CAPTURE_SPU_CALL_LS === undefined
+  ? undefined : parseSpuCallLsFilter(env.RPCS3_CAPTURE_SPU_CALL_LS);
 const captureSpuCallReturns = env.RPCS3_CAPTURE_SPU_CALL_RETURN?.split(",").map(filter => filter.split(":").map(Number));
 for (const filter of captureSpuCallReturns ?? []) {
   const [address, word, mask = 0xffffffff] = filter;
@@ -157,13 +159,8 @@ for (const filter of captureSpuCallReturns ?? []) {
     throw new Error("SPU call return capture accepts up to two ADDRESS:WORD[:MASK] filters separated by a comma");
   }
 }
-if (captureSpuCallLs) {
-  const [register, offset, word, mask = 0xffffffff, indirectOffset = 0] = captureSpuCallLs;
-  if (!captureSpuCall || ![3, 4, 5].includes(captureSpuCallLs.length) || !captureSpuCallLs.every(Number.isInteger) ||
-    register < 0 || register > 127 || Math.abs(offset) >= 0x40000 || offset % 4 || word < 0 || word > 0xffffffff ||
-    mask <= 0 || mask > 0xffffffff || Math.abs(indirectOffset) >= 0x40000 || indirectOffset % 4) {
-    throw new Error("SPU local-store call filter requires REGISTER:OFFSET:WORD[:MASK[:INDIRECT_OFFSET]]");
-  }
+if (captureSpuCallLs && !captureSpuCall) {
+  throw new Error("RPCS3_CAPTURE_SPU_CALL_LS requires RPCS3_CAPTURE_SPU_CALL=1");
 }
 if (captureSpuCallRegisters && (!captureSpuCall || captureSpuCallRegisters.length > 2 ||
   captureSpuCallRegisters.some(filter => ![2, 3].includes(filter.length) ||
