@@ -301,8 +301,14 @@ namespace _spurs
 
 namespace _spurs
 {
+	struct workload_initial_state
+	{
+		vm::ptr<u32> owner_id{};
+		vm::ptr<void> exception_handler{};
+	};
+
 	// Add workload
-	s32 add_workload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32> wid, vm::cptr<void> pm, u32 size, u64 data, const u8(&priorityTable)[8], u32 minContention, u32 maxContention, vm::cptr<char> nameClass, vm::cptr<char> nameInstance, vm::ptr<CellSpursShutdownCompletionEventHook> hook, vm::ptr<void> hookArg);
+	s32 add_workload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32> wid, vm::cptr<void> pm, u32 size, u64 data, const u8(&priorityTable)[8], u32 minContention, u32 maxContention, vm::cptr<char> nameClass, vm::cptr<char> nameInstance, vm::ptr<CellSpursShutdownCompletionEventHook> hook, vm::ptr<void> hookArg, workload_initial_state initial = {});
 }
 
 //s32 _cellSpursWorkloadAttributeInitialize(vm::ptr<CellSpursWorkloadAttribute> attr, u32 revision, u32 sdkVersion, vm::cptr<void> pm, u32 size, u64 data, vm::cptr<u8[8]> priority, u32 minCnt, u32 maxCnt);
@@ -2465,9 +2471,9 @@ s32 cellSpursWorkloadAttributeSetShutdownCompletionEventHook(vm::ptr<CellSpursWo
 	return CELL_OK;
 }
 
-s32 _spurs::add_workload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32> wid, vm::cptr<void> pm, u32 size, u64 data, const u8(&priorityTable)[8], u32 minContention, u32 maxContention, vm::cptr<char> nameClass, vm::cptr<char> nameInstance, vm::ptr<CellSpursShutdownCompletionEventHook> hook, vm::ptr<void> hookArg)
+s32 _spurs::add_workload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32> wid, vm::cptr<void> pm, u32 size, u64 data, const u8(&priorityTable)[8], u32 minContention, u32 maxContention, vm::cptr<char> nameClass, vm::cptr<char> nameInstance, vm::ptr<CellSpursShutdownCompletionEventHook> hook, vm::ptr<void> hookArg, workload_initial_state initial)
 {
-	if (!spurs || !wid || !pm)
+	if (!spurs || !wid || !pm || (initial.owner_id && !initial.exception_handler))
 	{
 		return CELL_SPURS_POLICY_MODULE_ERROR_NULL_POINTER;
 	}
@@ -2556,8 +2562,6 @@ s32 _spurs::add_workload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32>
 
 		spurs->wklH1[wnum].nameClass = nameClass;
 		spurs->wklH1[wnum].nameInstance = nameInstance;
-		spurs->wklF1[wnum].exceptionHandler.store(0);
-		spurs->wklF1[wnum].exceptionHandlerArgs.store(0);
 		memset(spurs->wklF1[wnum].unk0, 0, sizeof(spurs->wklF1[wnum].unk0)); // preserve semaphore id
 		memset(&spurs->wklF1[wnum].x28, 0, 0x58);
 
@@ -2592,8 +2596,6 @@ s32 _spurs::add_workload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32>
 
 		spurs->wklH2[index].nameClass = nameClass;
 		spurs->wklH2[index].nameInstance = nameInstance;
-		spurs->wklF2[index].exceptionHandler.store(0);
-		spurs->wklF2[index].exceptionHandlerArgs.store(0);
 		memset(spurs->wklF2[index].unk0, 0, sizeof(spurs->wklF2[index].unk0)); // preserve semaphore id
 		memset(&spurs->wklF2[index].x28, 0, 0x58);
 
@@ -2605,6 +2607,15 @@ s32 _spurs::add_workload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32>
 		}
 	}
 
+	auto& sync = spurs->wklSyncInfo(wnum);
+	sync.exceptionHandlerArgs.store(initial.exception_handler ? 1u : 0u);
+	sync.exceptionHandler.store(initial.exception_handler.addr());
+	if (initial.owner_id)
+	{
+		// A policy module can use its owner and handler as soon as it is runnable.
+		vm::write32(initial.owner_id.addr(), wnum, &ppu);
+		vm::note_write(vm::get_addr(&sync.exceptionHandler), 2 * sizeof(u64));
+	}
 	spurs->readyCount(wnum).release(0);
 
 	spurs->wklMaxContention[index].atomic_op([&](u8& v)
@@ -2680,11 +2691,9 @@ s32 cellSpursAddWorkload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32>
 	return _spurs::add_workload(ppu, spurs, wid, pm, size, data, *priority, minCnt, maxCnt, vm::null, vm::null, vm::null, vm::null);
 }
 
-/// Add workload
-s32 cellSpursAddWorkloadWithAttribute(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32> wid, vm::cptr<CellSpursWorkloadAttribute> attr)
+static s32 spurs_add_workload_with_attribute(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32> wid,
+	vm::cptr<CellSpursWorkloadAttribute> attr, _spurs::workload_initial_state initial = {})
 {
-	cellSpurs.trace("cellSpursAddWorkloadWithAttribute(spurs=*0x%x, wid=*0x%x, attr=*0x%x)", spurs, wid, attr);
-
 	if (!attr)
 	{
 		return CELL_SPURS_POLICY_MODULE_ERROR_NULL_POINTER;
@@ -2700,7 +2709,13 @@ s32 cellSpursAddWorkloadWithAttribute(ppu_thread& ppu, vm::ptr<CellSpurs> spurs,
 		return CELL_SPURS_POLICY_MODULE_ERROR_INVAL;
 	}
 
-	return _spurs::add_workload(ppu, spurs, wid, attr->pm, attr->size, attr->data, attr->priority, attr->minContention, attr->maxContention, attr->nameClass, attr->nameInstance, attr->hook, attr->hookArg);
+	return _spurs::add_workload(ppu, spurs, wid, attr->pm, attr->size, attr->data, attr->priority, attr->minContention, attr->maxContention, attr->nameClass, attr->nameInstance, attr->hook, attr->hookArg, initial);
+}
+
+s32 cellSpursAddWorkloadWithAttribute(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32> wid, vm::cptr<CellSpursWorkloadAttribute> attr)
+{
+	cellSpurs.trace("cellSpursAddWorkloadWithAttribute(spurs=*0x%x, wid=*0x%x, attr=*0x%x)", spurs, wid, attr);
+	return spurs_add_workload_with_attribute(ppu, spurs, wid, attr);
 }
 
 /// Request workload shutdown
@@ -4182,13 +4197,10 @@ s32 _spurs::create_taskset(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<Ce
 		attr->hook = vm::ptr<CellSpursShutdownCompletionEventHook>::make(resources->shutdown_callback);
 		attr->hookArg = taskset;
 
-		vm::var<u32> wid;
-		if (const s32 rc = cellSpursAddWorkloadWithAttribute(ppu, spurs, wid, attr))
-			return task_error(rc);
-
 		taskset->wkl_flag_wait_task = 0x80;
-		taskset->wid = *wid;
-		if (const s32 rc = cellSpursSetExceptionEventHandler(ppu, spurs, *wid, vm::ptr<void>::make(resources->exception_callback)))
+		vm::var<u32> wid;
+		if (const s32 rc = spurs_add_workload_with_attribute(ppu, spurs, wid, attr,
+			{taskset.ptr(&CellSpursTaskset::wid), vm::ptr<void>::make(resources->exception_callback)}))
 			return task_error(rc);
 		g_spurs_taskset_hle_creations.fetch_add(1, std::memory_order_relaxed);
 		return CELL_OK;
@@ -5340,8 +5352,19 @@ s32 _spurs::create_job_chain(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<
 		ppu_execute<&cellSpursWorkloadAttributeSetName>(ppu, +attr_wkl, +vm::make_str("JobChain"), name);
 	}
 
-	const s32 add_result = policy ? cellSpursAddWorkloadWithAttribute(ppu, spurs, +wid, +attr_wkl)
-		: ppu_execute<&cellSpursAddWorkloadWithAttribute>(ppu, spurs, +wid, +attr_wkl);
+#ifdef RPCS3_WEB
+	if (policy)
+	{
+		jobChain->cause = vm::null;
+		jobChain->error = 0;
+		if (const s32 rc = spurs_add_workload_with_attribute(ppu, spurs, wid, attr_wkl,
+			{jobChain.ptr(&CellSpursJobChain::workloadId), vm::ptr<void>::make(resources->job_exception_callback)}))
+			return as_job_error(rc);
+		g_spurs_job_chain_hle_creations.fetch_add(1, std::memory_order_relaxed);
+		return CELL_OK;
+	}
+#endif
+	const s32 add_result = ppu_execute<&cellSpursAddWorkloadWithAttribute>(ppu, spurs, +wid, +attr_wkl);
 	if (add_result)
 	{
 		return as_job_error(add_result);
@@ -5350,14 +5373,6 @@ s32 _spurs::create_job_chain(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<
 	jobChain->cause = vm::null;
 	jobChain->error = 0;
 	jobChain->workloadId = *wid;
-#ifdef RPCS3_WEB
-	if (policy)
-	{
-		if (const s32 rc = cellSpursSetExceptionEventHandler(ppu, spurs, *wid, vm::ptr<void>::make(resources->job_exception_callback)))
-			return rc;
-		g_spurs_job_chain_hle_creations.fetch_add(1, std::memory_order_relaxed);
-	}
-#endif
 	return CELL_OK;
 }
 
