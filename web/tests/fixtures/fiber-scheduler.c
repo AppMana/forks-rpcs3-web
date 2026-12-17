@@ -185,6 +185,14 @@ static s32 wait_for_signal(u64 arg)
 	return 17;
 }
 
+static s32 wait_for_two_signals(u64 arg)
+{
+	wait_for_signal(arg);
+	check("RPCS3-DISPATCH/1 FAIL second-wait-result\n", fiber_wait_signal(), 0);
+	fiber_phase = 3;
+	return 17;
+}
+
 static s32 wait_concurrently(u64 index)
 {
 	check("RPCS3-DISPATCH/1 FAIL fiber-self-before-wait\n", fiber_self() == concurrent_fibers[index], 1);
@@ -321,10 +329,15 @@ void fixture_main(void)
 	check("RPCS3-DISPATCH/1 FAIL waiting-fiber-status\n", status, 17);
 
 	fiber_phase = 0;
-	check("RPCS3-DISPATCH/1 FAIL create-presignaled-fiber\n", fiber_create(running_scheduler, presignaled_fiber, entry, 0xc0ffee, 1, presignaled_stack, sizeof(presignaled_stack), NULL), 0);
+	const u64* presignaled_callback = (const u64*)(uintptr_t)wait_for_two_signals;
+	const u32 presignaled_entry[] = {(u32)presignaled_callback[0], (u32)presignaled_callback[1]};
+	check("RPCS3-DISPATCH/1 FAIL create-presignaled-fiber\n", fiber_create(running_scheduler, presignaled_fiber, presignaled_entry, 0xc0ffee, 1, presignaled_stack, sizeof(presignaled_stack), NULL), 0);
 	check("RPCS3-DISPATCH/1 FAIL signal-before-wait\n", fiber_signal(presignaled_fiber, NULL), 0);
 	check("RPCS3-DISPATCH/1 FAIL run-presignaled-fiber\n", fiber_run(running_scheduler), 0);
-	check("RPCS3-DISPATCH/1 FAIL presignaled-fiber-blocked\n", fiber_phase, 2);
+	check("RPCS3-DISPATCH/1 FAIL presignal-not-consumed-once\n", fiber_phase, 2);
+	check("RPCS3-DISPATCH/1 FAIL signal-second-wait\n", fiber_signal(presignaled_fiber, NULL), 0);
+	check("RPCS3-DISPATCH/1 FAIL run-after-second-signal\n", fiber_run(running_scheduler), 0);
+	check("RPCS3-DISPATCH/1 FAIL second-wait-did-not-resume\n", fiber_phase, 3);
 	check("RPCS3-DISPATCH/1 FAIL join-presignaled-fiber\n", fiber_join(presignaled_fiber, &status), 0);
 	check("RPCS3-DISPATCH/1 FAIL presignaled-fiber-status\n", status, 17);
 

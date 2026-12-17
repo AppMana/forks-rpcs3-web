@@ -889,7 +889,6 @@ error_code cellFiberPpuSendSignal([[maybe_unused]] ppu_thread& ppu, vm::ptr<Cell
 		};
 		constexpr u32 ready = 0x1;
 		constexpr u32 waiting_for_signal = 0x8;
-		constexpr u32 signal_pending = 0x10;
 		constexpr u32 finished = 0x40;
 
 		if (!vm::try_access(fiber.addr(), &link, sizeof(link), false))
@@ -915,7 +914,7 @@ error_code cellFiberPpuSendSignal([[maybe_unused]] ppu_thread& ppu, vm::ptr<Cell
 			if (enqueue)
 				flags = (flags & ~waiting_for_signal) | ready;
 			else
-				flags |= signal_pending;
+				flags |= fiber_firmware_abi::signal_pending;
 			return true;
 		}))
 			return CELL_FIBER_ERROR_STAT;
@@ -967,6 +966,29 @@ s64 cellFiberPpuWaitSignal([[maybe_unused]] ppu_thread& ppu)
 		running_fiber fiber{};
 		if (const s32 error = read_running_fiber(ppu, scheduler, fiber))
 			return error;
+
+		// A signal posted before the wait is consumed without blocking.
+		// If a sender races this check, the firmware continuation checks
+		// the same bit again before it can put the fiber to sleep.
+		using fiber_firmware_abi::signal_pending;
+		be_t<u32> observed{};
+		if (!(fiber.address & 3) && vm::try_access(fiber.address, &observed, sizeof(observed), false) &&
+			(observed & signal_pending) && vm::check_addr(fiber.address, vm::page_writable, sizeof(observed)))
+		{
+			const auto state = vm::ptr<u32>::make(fiber.address);
+			ppu.state += cpu_flag::wait;
+			if (vm::reservation_op<true>(ppu, state, [](be_t<u32>& flags)
+			{
+				if (!(flags & signal_pending))
+					return false;
+				flags &= ~signal_pending;
+				return true;
+			}))
+			{
+				std::atomic_thread_fence(std::memory_order_acq_rel);
+				return CELL_OK;
+			}
+		}
 
 		if (!ppu_web_stage_hle_transfer(ppu, scheduler.wait_signal_pc))
 			return static_cast<s32>(CELL_FIBER_ERROR_STAT);

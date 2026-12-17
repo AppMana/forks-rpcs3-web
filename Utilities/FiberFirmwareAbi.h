@@ -13,6 +13,7 @@ namespace fiber_firmware_abi
 	inline constexpr unsigned tls_word_toc_displacement = 32656;
 	inline constexpr unsigned wait_signal_toc_displacement = 32712;
 	inline constexpr unsigned wait_signal_continuation = 0x34a4;
+	inline constexpr std::uint32_t signal_pending = 0x10;
 	inline constexpr unsigned scheduler_call = 0x748;
 	inline constexpr unsigned context_save = 0x008;
 	inline constexpr unsigned context_restore = 0x128;
