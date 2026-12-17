@@ -220,3 +220,23 @@ TEST(SpursPolicy, WorkloadFlagAndInvalidTransition)
 	EXPECT_FALSE(apply(SPURS_TASKSET_REQUEST_SELECT_TASK).valid);
 	EXPECT_EQ(std::memcmp(&state, &original, sizeof(state)), 0);
 }
+
+TEST(SpursPolicy, OnlyLastSpuPublishesShutdown)
+{
+	spurs_wkl_state_op line{};
+	line.wklState1[0] = line.wklState2[15] = SPURS_WKL_STATE_RUNNABLE;
+	EXPECT_EQ(line.activate(0, true).runnable, 0x80000001u);
+	EXPECT_EQ(line.activate(5, true).runnable, 0x80000001u);
+	line.wklEvent1[0] = 0x10;
+	line.wklEvent2[15] = 0x02;
+	line.wklState1[0] = line.wklState2[15] = SPURS_WKL_STATE_SHUTTING_DOWN;
+	EXPECT_EQ(line.activate(5, true).notify, 0u);
+	EXPECT_EQ(line.wklState1[0], SPURS_WKL_STATE_SHUTTING_DOWN);
+	EXPECT_EQ(line.activate(0, false).notify, 0x80000000u);
+	EXPECT_EQ(line.wklEvent1[0], 0x11);
+	EXPECT_EQ(line.wklEvent2[15], 0x02);
+	EXPECT_EQ(line.activate(0, true).notify, 1u);
+	EXPECT_EQ(line.wklState2[15], SPURS_WKL_STATE_REMOVABLE);
+	EXPECT_EQ(line.wklEvent2[15], 0x03);
+	EXPECT_EQ(line.activate(0, true).notify, 0u);
+}

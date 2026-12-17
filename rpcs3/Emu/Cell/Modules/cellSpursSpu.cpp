@@ -53,7 +53,7 @@ static void spursSysServiceMain(spu_thread& spu, u32 pollStatus);
 static void spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt);
 static void spursSysServiceActivateWorkload(spu_thread& spu, SpursKernelContext* ctxt);
 // TODO: Deactivate workload
-static void spursSysServiceUpdateShutdownCompletionEvents(spu_thread& spu, SpursKernelContext* ctxt, u32 wklShutdownBitSet);
+
 static void spursSysServiceTraceSaveCount(spu_thread& spu, SpursKernelContext* ctxt);
 static void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt, u32 arg2, u32 arg3, u32 forceNotify);
 // TODO: Deactivate trace
@@ -1034,9 +1034,7 @@ void spursSysServiceActivateWorkload(spu_thread& spu, SpursKernelContext* ctxt)
 		std::memcpy(spu._ptr<void>(0x30200), ctxt->spurs->wklInfo2, 0x200);
 	}
 
-	u32 wklShutdownBitSet = 0;
-	ctxt->wklRunnable1 = 0;
-	ctxt->wklRunnable2 = 0;
+
 	for (u32 i = 0; i < CELL_SPURS_MAX_WORKLOAD; i++)
 	{
 		const auto wklInfo1 = spu._ptr<CellSpurs::WorkloadInfo>(0x30000);
@@ -1057,111 +1055,27 @@ void spursSysServiceActivateWorkload(spu_thread& spu, SpursKernelContext* ctxt)
 		}
 	}
 
-	//vm::reservation_op(ctxt->spurs.ptr(&CellSpurs::wklState1).addr(), 128, [&]()
+	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt->spurs.addr()));
+	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	const bool extended = (owner->flags1 & SF1_32_WORKLOADS) != 0;
+	spurs_wkl_state_op::activation result;
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
 	{
-		auto spurs = ctxt->spurs.get_ptr();
+		result = state.activate(ctxt->spuNum, extended);
+		std::memcpy(spu._ptr<void>(0x2D80), &state, sizeof(state));
+	});
 
-		for (u32 i = 0; i < CELL_SPURS_MAX_WORKLOAD; i++)
+	ctxt->wklRunnable1 = static_cast<u16>(result.runnable >> 16);
+	ctxt->wklRunnable2 = static_cast<u16>(result.runnable);
+	if (result.notify)
+	{
+		// The event handler consumes data0 == 0 and a 32-bit workload
+		// mask. A mailbox operation can block, so release the line first.
+		if (const s32 rc = sys_spu_thread_send_event(spu, owner->spuPort, 0, result.notify))
 		{
-			// Update workload status and runnable flag based on the workload state
-			auto wklStatus = spurs->wklStatus1[i];
-			if (spurs->wklState1[i] == SPURS_WKL_STATE_RUNNABLE)
-			{
-				spurs->wklStatus1[i] |= 1 << ctxt->spuNum;
-				ctxt->wklRunnable1 |= 0x8000 >> i;
-			}
-			else
-			{
-				spurs->wklStatus1[i] &= ~(1 << ctxt->spuNum);
-			}
-
-			// If the workload is shutting down and if this is the last SPU from which it is being removed then
-			// add it to the shutdown bit set
-			if (spurs->wklState1[i] == SPURS_WKL_STATE_SHUTTING_DOWN)
-			{
-				if (((wklStatus & (1 << ctxt->spuNum)) != 0) && (spurs->wklStatus1[i] == 0))
-				{
-					spurs->wklState1[i] = SPURS_WKL_STATE_REMOVABLE;
-					wklShutdownBitSet |= 0x80000000u >> i;
-				}
-			}
-
-			if (spurs->flags1 & SF1_32_WORKLOADS)
-			{
-				// Update workload status and runnable flag based on the workload state
-				wklStatus = spurs->wklStatus2[i];
-				if (spurs->wklState2[i] == SPURS_WKL_STATE_RUNNABLE)
-				{
-					spurs->wklStatus2[i] |= 1 << ctxt->spuNum;
-					ctxt->wklRunnable2 |= 0x8000 >> i;
-				}
-				else
-				{
-					spurs->wklStatus2[i] &= ~(1 << ctxt->spuNum);
-				}
-
-				// If the workload is shutting down and if this is the last SPU from which it is being removed then
-				// add it to the shutdown bit set
-				if (spurs->wklState2[i] == SPURS_WKL_STATE_SHUTTING_DOWN)
-				{
-					if (((wklStatus & (1 << ctxt->spuNum)) != 0) && (spurs->wklStatus2[i] == 0))
-					{
-						spurs->wklState2[i] = SPURS_WKL_STATE_REMOVABLE;
-						wklShutdownBitSet |= 0x8000 >> i;
-					}
-				}
-			}
+			spu_log.error("SPURS shutdown notification failed (0x%x)", rc);
+			spursHalt(spu);
 		}
-
-		std::memcpy(spu._ptr<void>(0x2D80), spurs->wklState1, 128);
-	}//);
-
-	if (wklShutdownBitSet)
-	{
-		spursSysServiceUpdateShutdownCompletionEvents(spu, ctxt, wklShutdownBitSet);
-	}
-}
-
-// Update shutdown completion events
-void spursSysServiceUpdateShutdownCompletionEvents(spu_thread& spu, SpursKernelContext* ctxt, u32 wklShutdownBitSet)
-{
-	// Mark the workloads in wklShutdownBitSet as completed and also generate a bit set of the completed
-	// workloads that have a shutdown completion hook registered
-	u32 wklNotifyBitSet;
-	[[maybe_unused]] u8 spuPort;
-	//vm::reservation_op(ctxt->spurs.ptr(&CellSpurs::wklState1).addr(), 128, [&]()
-	{
-		auto spurs = ctxt->spurs.get_ptr();
-
-		wklNotifyBitSet = 0;
-		spuPort = spurs->spuPort;
-		for (u32 i = 0; i < CELL_SPURS_MAX_WORKLOAD; i++)
-		{
-			if (wklShutdownBitSet & (0x80000000u >> i))
-			{
-				spurs->wklEvent1[i] |= 0x01;
-				if (spurs->wklEvent1[i] & 0x02 || spurs->wklEvent1[i] & 0x10)
-				{
-					wklNotifyBitSet |= 0x80000000u >> i;
-				}
-			}
-
-			if (wklShutdownBitSet & (0x8000 >> i))
-			{
-				spurs->wklEvent2[i] |= 0x01;
-				if (spurs->wklEvent2[i] & 0x02 || spurs->wklEvent2[i] & 0x10)
-				{
-					wklNotifyBitSet |= 0x8000 >> i;
-				}
-			}
-		}
-
-		std::memcpy(spu._ptr<void>(0x2D80), spurs->wklState1, 128);
-	}//);
-
-	if (wklNotifyBitSet)
-	{
-		// TODO: sys_spu_thread_send_event(spuPort, 0, wklNotifyMask);
 	}
 }
 

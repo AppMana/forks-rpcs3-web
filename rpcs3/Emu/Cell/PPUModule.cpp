@@ -16,6 +16,7 @@
 #include "Emu/Cell/PPUOpcodes.h"
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/PPUAnalyser.h"
+#include "Emu/Cell/PPUFirmwareScope.h"
 #include "Emu/Cell/timers.hpp"
 
 #include "Emu/Cell/lv2/sys_process.h"
@@ -95,6 +96,7 @@ namespace
 
 std::shared_ptr<const ppu_spurs_firmware_resources> ppu_web_find_spurs_firmware_resources(u32 export_opd)
 {
+	export_opd = ppu_firmware_scope::spurs_export(export_opd);
 	auto [prx, resources] = idm::select<lv2_obj, lv2_prx>([export_opd](u32, lv2_prx& prx) -> std::shared_ptr<const ppu_spurs_firmware_resources>
 	{
 		auto resources = std::atomic_load(&prx.spurs_firmware_resources);
@@ -165,7 +167,7 @@ fiber_firmware_abi::scheduler_view ppu_web_find_fiber_scheduler(u32 export_opd)
 		code + exit_return, code + join_lock, code + join_unlock, bootstrap, code + run_call, code + run_return};
 }
 
-extern std::optional<u32> ppu_web_find_forced_import_hle(u32 faddr, u32 fnid, u32 export_opd, bool& fixed, bool& allow_transfer)
+extern std::optional<u32> ppu_web_find_forced_import_hle(u32 faddr, u32 fnid, u32 export_opd, bool& fixed, bool& allow_transfer, bool& uses_spurs)
 {
 	u32 index = 0;
 	bool needs_exit_code = false;
@@ -209,7 +211,10 @@ extern std::optional<u32> ppu_web_find_forced_import_hle(u32 faddr, u32 fnid, u3
 		const auto resources = ppu_web_find_spurs_firmware_resources(export_opd);
 		if (resources && (!needs_exit_code || resources->exit_code_program) && (!needs_job_policy || resources->job_policy_module)
 			&& (!needs_kernel || resources->kernel2) && (!needs_system_teardown || resources->stop_default_system_workload_pc))
+		{
+			uses_spurs = true;
 			return index;
+		}
 	}
 	return {};
 }

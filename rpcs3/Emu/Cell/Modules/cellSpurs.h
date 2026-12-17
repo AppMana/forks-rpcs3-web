@@ -1301,6 +1301,44 @@ struct alignas(128) spurs_wkl_state_op
 	SpursWorkloadState wklState2[0x10]; // 0x50
 	u8 wklStatus2[0x10];                // 0x60
 	u8 wklEvent2[0x10];                 // 0x70
+
+	// The PPU shutdown waiter uses this same reservation line. Publish
+	// completion and retire the last active SPU in one transaction.
+	struct activation
+	{
+		u32 runnable = 0;
+		u32 notify = 0;
+	};
+
+	activation activate(u32 spu, bool extended)
+	{
+		activation result;
+		const u8 bit = static_cast<u8>(1u << spu);
+		for (u32 wid = 0; wid < (extended ? 32u : 16u); ++wid)
+		{
+			auto& state = wid < 16 ? wklState1[wid] : wklState2[wid - 16];
+			auto& status = wid < 16 ? wklStatus1[wid] : wklStatus2[wid - 16];
+			auto& event = wid < 16 ? wklEvent1[wid] : wklEvent2[wid - 16];
+			const u32 mask = 0x80000000u >> wid;
+			if (state == SPURS_WKL_STATE_RUNNABLE)
+			{
+				status |= bit;
+				result.runnable |= mask;
+			}
+			else if (status & bit)
+			{
+				status &= ~bit;
+				if (!status && state == SPURS_WKL_STATE_SHUTTING_DOWN)
+				{
+					state = SPURS_WKL_STATE_REMOVABLE;
+					event |= 1;
+					if (event & 0x12)
+						result.notify |= mask;
+				}
+			}
+		}
+		return result;
+	}
 };
 
 struct alignas(128) CellSpursTaskset2

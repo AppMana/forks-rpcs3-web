@@ -881,6 +881,8 @@ void spu_web_dispatch_cache_enable(bool enabled)
 
 void spu_web_dispatch_profile_enable()
 {
+	extern void ppu_web_profile_imports_enable();
+	ppu_web_profile_imports_enable();
 	g_spu_web_dispatch_profile.store(true);
 }
 
@@ -927,6 +929,8 @@ std::string spu_web_dispatch_profile_report()
 		chain_exits[SPU_CHAIN_BUDGET], chain_exits[SPU_CHAIN_REJECTED], chain_exits[SPU_CHAIN_INTERPRET], chain_exits[SPU_CHAIN_STATE],
 		chain_exits[SPU_CHAIN_MISS], chain_exits[SPU_CHAIN_OTHER_MODULE], chain_exits[SPU_CHAIN_RESUME], chain_exits[SPU_CHAIN_WGSL]);
 	fmt::append(report, R"(,"wgslAttempts":%u,"wgslInterruptSkips":%u)", wgsl_attempts, wgsl_interrupt_skips);
+	extern void ppu_web_append_import_profile(std::string&);
+	ppu_web_append_import_profile(report);
 	fmt::append(report, R"(,"wgslWaitUs":%u,"wgslRejected":%u,"wgslRollbacks":%u)", wgsl_wait_us, wgsl_rejected, wgsl_rollbacks);
 	fmt::append(report, R"(,"dmaCopySizes":{"upperBytes":[16,128,512,4096,16384],"get":[)");
 	for (u32 direction = 0; direction < 2; ++direction)

@@ -50,3 +50,28 @@ export function firmwareOperation({ module, name, policy, providers }) {
   }
   return { coverage, ...operation, ...(stub && { incompleteImplementation: true }) };
 }
+
+// Counters are process-wide. Never attribute one NID's calls to every
+// importing executable or guess between modules that share a symbol.
+export function rankImportCalls(modules, profile, { search, top }) {
+  if (!Array.isArray(profile?.calls)) throw new Error("Missing importProfile, collect RPCS3_SPU_PROFILE_START_FLIP");
+  const symbols = new Map();
+  for (const { imports } of modules) {
+    for (const entry of imports) {
+      const candidates = symbols.get(entry.fnid) ?? new Map();
+      candidates.set(entry.module, entry);
+      symbols.set(entry.fnid, candidates);
+    }
+  }
+  const rows = profile.calls.map(call => {
+    const entries = [...(symbols.get(call.fnid)?.values() ?? [])];
+    const candidates = entries.map(({ module, name }) => [module, name].filter(Boolean).join("."));
+    return { ...call, candidates, ...(entries.length === 1 && { audit: firmwareOperation(entries[0]) }) };
+  }).filter(row => !search || search.test([row.fnid, ...row.candidates, row.audit?.dependency].join(" ")));
+  rows.sort((a, b) => (b.guest + b.hle) - (a.guest + a.hle) || a.fnid - b.fnid);
+  const sum = key => rows.reduce((n, row) => n + row[key], 0);
+  return { type: "rpcs3-observed-imports", dropped: profile.dropped, symbols: rows.length,
+    unmatched: rows.filter(row => !row.candidates.length).length,
+    ambiguous: rows.filter(row => row.candidates.length > 1).length,
+    hle: sum("hle"), guest: sum("guest"), transfers: sum("transfers"), calls: rows.slice(0, top) };
+}

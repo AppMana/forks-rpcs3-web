@@ -20,6 +20,7 @@
 #include "PPUWasmDispatch.h"
 #include "PPUInterpreter.h"
 #include "PPUAnalyser.h"
+#include "PPUFirmwareScope.h"
 #include "PPUModule.h"
 #include "PPUDisAsm.h"
 #include "SPURecompiler.h"
@@ -225,7 +226,7 @@ extern void ppu_web_recomp_module_sync(const ppu_module<lv2_obj>& info);
 extern bool ppu_web_jit_compile_sync(u32 addr);
 extern u32 ppu_web_codegen_fail_closed();
 extern atomic_t<bool> g_web_strict_aot;
-extern std::optional<u32> ppu_web_find_forced_import_hle(u32 faddr, u32 fnid, u32 export_opd, bool& fixed, bool& allow_transfer);
+extern std::optional<u32> ppu_web_find_forced_import_hle(u32 faddr, u32 fnid, u32 export_opd, bool& fixed, bool& allow_transfer, bool& uses_spurs);
 extern void sys_initialize_tls(ppu_thread&, u64, u32, u32, u32);
 extern std::string ppu_web_describe_import(u32 stub, u32 descriptor);
 extern u32 ppu_web_auto_recomp_enabled();
@@ -693,6 +694,55 @@ u64 ppu_web_direct_hle_call_count()
 }
 std::atomic<u64> g_ppu_web_unregistered_hle_calls{0};
 std::atomic<u64> g_ppu_web_firmware_hle_call_count{0};
+
+// Diagnostic only. Count the actual post-resolution route, including cache
+// hits. The NID alone is not a binding key, so consumers must flag aliases.
+namespace
+{
+	struct import_sample
+	{
+		std::atomic<u32> nid{0};
+		std::atomic<u64> hle{0}, guest{0}, transfers{0};
+	};
+
+	std::array<import_sample, 2048> import_samples{};
+	std::atomic<bool> profile_imports{false};
+	std::atomic<u64> dropped_imports{0};
+
+	import_sample* sample_import(u32 nid)
+	{
+		for (u32 probe = 0; probe < import_samples.size(); ++probe)
+		{
+			auto& slot = import_samples[(nid + probe) % import_samples.size()];
+			u32 key = slot.nid.load(std::memory_order_relaxed);
+			if ((!key && slot.nid.compare_exchange_strong(key, nid, std::memory_order_relaxed)) || key == nid)
+				return &slot;
+		}
+		dropped_imports.fetch_add(1, std::memory_order_relaxed);
+		return nullptr;
+	}
+}
+
+void ppu_web_profile_imports_enable()
+{
+	profile_imports.store(true, std::memory_order_relaxed);
+}
+
+void ppu_web_append_import_profile(std::string& report)
+{
+	fmt::append(report, R"(,"importProfile":{"dropped":%u,"calls":[)", dropped_imports.load());
+	bool first = true;
+	for (const auto& slot : import_samples)
+	{
+		if (const u32 nid = slot.nid.load())
+		{
+			fmt::append(report, R"(%s{"fnid":%u,"hle":%u,"guest":%u,"transfers":%u})",
+				first ? "" : ",", nid, slot.hle.load(), slot.guest.load(), slot.transfers.load());
+			first = false;
+		}
+	}
+	report += "]}";
+}
 static atomic_t<bool> g_ppu_web_batched_diagnostics{true};
 static atomic_t<bool> g_ppu_web_boundary_history{false};
 static std::mutex g_ppu_web_instance_spans_mutex;
@@ -2045,6 +2095,7 @@ namespace
 		ppu_intrp_func_t hle_hook = nullptr;
 		bool forced_hle = false;
 		bool allow_transfer = false;
+		bool uses_spurs = false;
 		bool writes_thread_pointer = false;
 		bool logged_unresolved = false;
 		bool logged_return_mismatch = false;
@@ -2199,6 +2250,7 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 		bool logged_return_mismatch = false;
 		bool forced_hle = false;
 		bool allow_transfer = false;
+		bool uses_spurs = false;
 
 		if (is_faddr && live_opd && vm::check_addr(live_opd + 4, vm::page_readable))
 		{
@@ -2207,7 +2259,7 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 		}
 		if (hle_base && fnid && is_faddr)
 		{
-			const auto index = ppu_web_find_forced_import_hle(faddr, fnid, live_opd, forced_hle, allow_transfer);
+			const auto index = ppu_web_find_forced_import_hle(faddr, fnid, live_opd, forced_hle, allow_transfer, uses_spurs);
 			if (index && *index < funcs.size() && funcs[*index])
 			{
 				exec_pc = hle_base + *index * 8 + 4;
@@ -2259,6 +2311,7 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 		entry.hle_hook = hle_hook;
 		entry.forced_hle = forced_hle;
 		entry.allow_transfer = allow_transfer;
+		entry.uses_spurs = uses_spurs;
 		entry.writes_thread_pointer = hle_hook && exec_pc == hle_base + FIND_FUNC(sys_initialize_tls) * 8 + 4;
 		entry.logged_unresolved = logged_unresolved;
 		entry.logged_return_mismatch = logged_return_mismatch;
@@ -2275,6 +2328,9 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 		}
 		if (is_faddr && entry.opd_addr && entry.exec_pc)
 		{
+			if (profile_imports.load(std::memory_order_relaxed) && fnid) [[unlikely]]
+				if (auto* sample = sample_import(fnid))
+					sample->guest.fetch_add(1, std::memory_order_relaxed);
 			ppu.gpr[12] = entry.opd_addr;
 			ppu.gpr[0] = entry.exec_pc;
 			ppu.gpr[2] = entry.lle_r2;
@@ -2376,10 +2432,20 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 	if (!is_faddr && fnid)
 		g_ppu_web_firmware_hle_call_count.fetch_add(1, std::memory_order_relaxed);
 	ppu_web_hle_transfer_scope transfer(entry.allow_transfer ? &ppu : nullptr);
+	ppu_firmware_scope provider(entry.uses_spurs ? entry.opd_addr : 0);
 	// TLS initialization returns the guest thread pointer in R13. Other HLE
 	// calls keep it callee-saved. Read this before a callback can replace the cache slot.
 	const u32 first_restored_gpr = entry.writes_thread_pointer ? 14 : 13;
+	import_sample* sample = nullptr;
+	if (profile_imports.load(std::memory_order_relaxed) && fnid) [[unlikely]]
+	{
+		sample = sample_import(fnid);
+		if (sample)
+			sample->hle.fetch_add(1, std::memory_order_relaxed);
+	}
 	entry.hle_hook(ppu, {entry.opcode}, entry.op, &ppu_ret);
+	if (sample && transfer.continuation)
+		sample->transfers.fetch_add(1, std::memory_order_relaxed);
 	if (transfer.continuation)
 	{
 		// The hook has supplied the destination register state. Returning zero

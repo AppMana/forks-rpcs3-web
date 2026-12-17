@@ -2,6 +2,7 @@
 
 #include "Emu/Cell/PPUOpcodes.h"
 #include "Emu/Cell/PPUWasmDispatch.h"
+#include "Emu/Cell/PPUFirmwareScope.h"
 #include "Utilities/PPUCodegenPolicy.h"
 
 TEST(PpuCodegenPolicy, NativeJitDefaultsToO3AndAllowsInterpretedDebugFallback)
@@ -44,4 +45,22 @@ TEST(PpuCodegenPolicy, MoveAliasEncodingPreservesOrSourceSemantics)
 	const u64 source = 0x1234'5678'9abc'def0;
 	const u64 result = ppu_or_is_move(op) ? source : (source | source);
 	EXPECT_EQ(result, source);
+}
+
+TEST(PpuCodegenPolicy, NestedSpursResourcesFollowTheResolvedExport)
+{
+	EXPECT_EQ(ppu_firmware_scope::spurs_export(0), 0u);
+	{
+		ppu_firmware_scope outer(0x1000);
+		EXPECT_EQ(ppu_firmware_scope::spurs_export(0), 0x1000u);
+		EXPECT_EQ(ppu_firmware_scope::spurs_export(0x2000), 0x2000u);
+		{
+			ppu_firmware_scope inner(0x2000);
+			EXPECT_EQ(ppu_firmware_scope::spurs_export(0), 0x2000u);
+			ppu_firmware_scope unbound(0);
+			EXPECT_EQ(ppu_firmware_scope::spurs_export(0), 0u);
+		}
+		EXPECT_EQ(ppu_firmware_scope::spurs_export(0), 0x1000u);
+	}
+	EXPECT_EQ(ppu_firmware_scope::spurs_export(0), 0u);
 }

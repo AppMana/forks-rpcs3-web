@@ -24,6 +24,7 @@
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 4613 --gameplay-end-flip 4702
 //   node web/scripts/query-profile.mjs link-report.json --search "cellSpurs|cellFiber" --top 8
 //   node web/scripts/query-profile.mjs link-report.json --importer 'EBOOT' --link-policy guest-aot --top 8
+//   node web/scripts/query-profile.mjs link-report.json --observed-imports gameplay-summary.json --search spurs --top 8
 //   node web/scripts/query-profile.mjs spu-edge-profile.json --search '0x07820' --top 8
 //   node web/scripts/query-profile.mjs cold-edge-profile.json --edge-baseline quick-edge-profile.json --top 8
 //   Add --spu-catalog spu-program-catalog.json to compare transitions by source image.
@@ -32,7 +33,7 @@
 //   node web/scripts/query-profile.mjs native.log --native-dma-timeline --state-reference native-flips.json --gameplay-start-flip 4601
 //   node web/scripts/query-profile.mjs capture.ls --spu-call
 import fs from "node:fs";
-import { firmwareOperation } from "./firmware-operations.mjs";
+import { firmwareOperation, rankImportCalls } from "./firmware-operations.mjs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import {
@@ -85,6 +86,7 @@ function parseArgs(argv) {
     else if (a === "--search" || a === "--grep") opts.search = argv[++i];
     else if (a === "--importer") opts.importer = new RegExp(argv[++i], "i");
     else if (a === "--link-policy") opts.linkPolicy = argv[++i];
+    else if (a === "--observed-imports") opts.observedImports = argv[++i];
     else if (a === "--callers") opts.callers = argv[++i];
     else if (a === "--callers-regex") {
       const pattern = argv[++i];
@@ -696,6 +698,11 @@ function analyzeTraceJson(data, opts) {
 
 function summarizeLinkReport(report, opts) {
   const search = opts.search && new RegExp(opts.search, "i");
+  if (opts.observedImports) {
+    if (opts.importer || opts.linkPolicy) throw new Error("Observed NID counters are global, use --search to filter");
+    const summary = JSON.parse(fs.readFileSync(opts.observedImports, "utf8"));
+    return rankImportCalls(report.modules, summary.spuDispatchProfile?.importProfile, { search, top: opts.top });
+  }
   const counts = { hle: 0, "hle-with-firmware-resources": 0, "guest-aot": 0, "runtime-binding": 0, unresolved: 0 };
   const coverage = {};
   const dependencies = {};
