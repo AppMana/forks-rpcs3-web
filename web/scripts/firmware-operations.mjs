@@ -26,6 +26,8 @@ register("cellFiber", "ResumeFiber", "fiber.scheduler", [
   "cellFiberPpuRunFibers", "cellFiberPpuYield", "cellFiberPpuExit",
   "cellFiberPpuWaitFlag", "cellFiberPpuWaitSignal",
 ]);
+register("cellFiber", "CreateFiber", "fiber.scheduler", ["cellFiberPpuCreateFiber"]);
+register("cellFiber", "JoinFiber", "fiber.scheduler", ["cellFiberPpuJoinFiber"]);
 register("cellGcmSys", "InitializeGraphics", "gcm.sharedState", [
   "_cellGcmInitBody", "_cellGcmFunc15", "cellGcmSetDefaultFifoSize",
   "cellGcmGetDefaultCommandWordSize", "cellGcmGetDefaultSegmentWordSize",
@@ -74,4 +76,33 @@ export function rankImportCalls(modules, profile, { search, top }) {
     unmatched: rows.filter(row => !row.candidates.length).length,
     ambiguous: rows.filter(row => row.candidates.length > 1).length,
     hle: sum("hle"), guest: sum("guest"), transfers: sum("transfers"), calls: rows.slice(0, top) };
+}
+
+// Only join explicit resource images. The resident kernel and shared
+// fragments can also appear under another image in the symbol catalog.
+export function summarizeSpuPolicies(modules, comparison) {
+  if (comparison.type !== "rpcs3-spu-edge-comparison" || !Array.isArray(comparison.sources))
+    throw new Error("Expected an edge comparison with --spu-catalog");
+  for (const key of ["baselineSamples", "currentSamples"]) {
+    if (comparison.sources.reduce((sum, row) => sum + row[key], 0) !== comparison[key])
+      throw new Error("Incomplete source list, remove --search and increase --top for the edge comparison");
+  }
+  const policies = [];
+  for (const { kind, file, firmwareResources: resources } of modules) {
+    if (kind !== "firmware" || !resources) continue;
+    for (const [policy, image] of [
+      ["spurs.systemService", resources.spursInitialization?.systemWorkload],
+      ["spurs.tasksetPolicy", resources.spursTaskset?.policyModule],
+      ["spurs.exitCode", resources.spursTaskset?.exitCodeProgram],
+      ["spurs.jobPolicy", resources.spursJobChain?.policyModule],
+    ]) {
+      if (image?.segment !== 0 || !Number.isInteger(image.offset)) continue;
+      const source = kind + "/" + file + " overlay 0x" + image.offset.toString(16);
+      const attributed = comparison.sources.filter(row => row.source.startsWith(source + "/"));
+      const sum = key => attributed.reduce((count, row) => count + row[key], 0);
+      policies.push({ policy, source, baselineSamples: sum("baselineSamples"), currentSamples: sum("currentSamples") });
+    }
+  }
+  const { baselineSamples, currentSamples, baselineDropped, currentDropped } = comparison;
+  return { baselineSamples, currentSamples, baselineDropped, currentDropped, policies };
 }

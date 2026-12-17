@@ -25,6 +25,7 @@
 //   node web/scripts/query-profile.mjs link-report.json --search "cellSpurs|cellFiber" --top 8
 //   node web/scripts/query-profile.mjs link-report.json --importer 'EBOOT' --link-policy guest-aot --top 8
 //   node web/scripts/query-profile.mjs link-report.json --observed-imports gameplay-summary.json --search spurs --top 8
+//   node web/scripts/query-profile.mjs link-report.json --spu-policies edge-comparison.summary.json
 //   node web/scripts/query-profile.mjs spu-edge-profile.json --search '0x07820' --top 8
 //   node web/scripts/query-profile.mjs cold-edge-profile.json --edge-baseline quick-edge-profile.json --top 8
 //   Add --spu-catalog spu-program-catalog.json to compare transitions by source image.
@@ -33,7 +34,7 @@
 //   node web/scripts/query-profile.mjs native.log --native-dma-timeline --state-reference native-flips.json --gameplay-start-flip 4601
 //   node web/scripts/query-profile.mjs capture.ls --spu-call
 import fs from "node:fs";
-import { firmwareOperation, rankImportCalls } from "./firmware-operations.mjs";
+import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import {
@@ -87,6 +88,7 @@ function parseArgs(argv) {
     else if (a === "--importer") opts.importer = new RegExp(argv[++i], "i");
     else if (a === "--link-policy") opts.linkPolicy = argv[++i];
     else if (a === "--observed-imports") opts.observedImports = argv[++i];
+    else if (a === "--spu-policies") opts.spuPolicies = argv[++i];
     else if (a === "--callers") opts.callers = argv[++i];
     else if (a === "--callers-regex") {
       const pattern = argv[++i];
@@ -698,6 +700,10 @@ function analyzeTraceJson(data, opts) {
 
 function summarizeLinkReport(report, opts) {
   const search = opts.search && new RegExp(opts.search, "i");
+  if (opts.spuPolicies) {
+    const comparison = JSON.parse(fs.readFileSync(opts.spuPolicies, "utf8"));
+    return summarizeSpuPolicies(report.modules, comparison);
+  }
   if (opts.observedImports) {
     if (opts.importer || opts.linkPolicy) throw new Error("Observed NID counters are global, use --search to filter");
     const summary = JSON.parse(fs.readFileSync(opts.observedImports, "utf8"));
@@ -1036,15 +1042,15 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
       baselineWindow: [baseline.beginFrames, baseline.endFrames], currentWindow: [raw.beginFrames, raw.endFrames], changes,
       ...(images ? { sources } : {}),
     }, null, 2));
-    process.exit(0);
+  } else {
+    const matches = raw.edges.filter(({ from, to }) => !search || search.test(`${from.symbol} ${to.symbol}`));
+    console.log(JSON.stringify({ type: "rpcs3-spu-edge-profile", samples: raw.samples, dropped: raw.dropped,
+      matchingSamples: matches.reduce((total, edge) => total + edge.samples, 0),
+      matches: matches.slice(0, opts.top).map(({ from, to, samples, observedSourceShare }) => ({
+        from: from.symbol, to: to.symbol, samples, observedSourceShare,
+      })),
+    }, null, 2));
   }
-  const matches = raw.edges.filter(({ from, to }) => !search || search.test(`${from.symbol} ${to.symbol}`));
-  console.log(JSON.stringify({ type: "rpcs3-spu-edge-profile", samples: raw.samples, dropped: raw.dropped,
-    matchingSamples: matches.reduce((total, edge) => total + edge.samples, 0),
-    matches: matches.slice(0, opts.top).map(({ from, to, samples, observedSourceShare }) => ({
-      from: from.symbol, to: to.symbol, samples, observedSourceShare,
-    })),
-  }, null, 2));
 } else if (raw?.version === 1 && Array.isArray(raw.modules) && raw.modules.every((module) => Array.isArray(module.imports))) {
   console.log(JSON.stringify(summarizeLinkReport(raw, opts), null, 2));
 } else {

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { firmwareOperation, rankImportCalls } from "../scripts/firmware-operations.mjs";
+import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "../scripts/firmware-operations.mjs";
 
 it("distinguishes a linked PPU wrapper from its SPU execution", () => {
   expect(firmwareOperation({ module: "cellSpurs", name: "cellSpursCreateJobChainWithAttribute", policy: "hle-with-firmware-resources" }))
@@ -36,4 +36,22 @@ it("does not duplicate observed NIDs or infer ambiguous providers", () => {
   expect(result.calls[1].audit.operation).toBe("SubmitJobChain");
   expect(rankImportCalls(modules, profile, { search: /jobPolicy/, top: 2 }).symbols).toBe(1);
   expect(() => rankImportCalls(modules, undefined, {})).toThrow(/Missing importProfile/);
+});
+
+it("uses exact resource offsets and combines all kernel variants of a policy", () => {
+  const modules = [{ kind: "firmware", file: "libsre.sprx", firmwareResources: {
+    spursJobChain: { policyModule: { segment: 0, offset: 16 } },
+    spursTaskset: { policyModule: { segment: 0, offset: 1 } },
+  } }];
+  const comparison = { type: "rpcs3-spu-edge-comparison", baselineSamples: 15, currentSamples: 3, sources: [
+    { source: "firmware/libsre.sprx overlay 0x10/a", baselineSamples: 2, currentSamples: 1 },
+    { source: "firmware/libsre.sprx overlay 0x10/b", baselineSamples: 5, currentSamples: 2 },
+    { source: "disc/EBOOT overlay 0x10/a", baselineSamples: 8, currentSamples: 0 },
+  ] };
+  expect(summarizeSpuPolicies(modules, comparison).policies).toMatchObject([
+    { policy: "spurs.tasksetPolicy", baselineSamples: 0, currentSamples: 0 },
+    { policy: "spurs.jobPolicy", baselineSamples: 7, currentSamples: 3 },
+  ]);
+  expect(() => summarizeSpuPolicies(modules, {})).toThrow(/spu-catalog/);
+  expect(() => summarizeSpuPolicies(modules, { ...comparison, baselineSamples: 16 })).toThrow(/Incomplete source/);
 });
