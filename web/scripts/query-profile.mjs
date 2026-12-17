@@ -10,6 +10,7 @@
 //   node web/scripts/query-profile.mjs run.cpuprofile --combine-workers --window-sec 30 --top 5
 //   --trailing-sec removes time from the end of that window, such as shutdown.
 //   node web/scripts/query-profile.mjs run.cpuprofile --combine-workers --cpu-report report.json --gameplay-start-flip 4613 --gameplay-end-flip 4702
+//   node web/scripts/query-profile.mjs run.cpuprofile --combine-workers --cpu-report report.json --gameplay-start-flip 4613 --gameplay-end-flip 4702 --semaphore-address 0x20300580 --semaphore-span
 //   Add --min-flip-ms or --max-flip-ms to select frames by RSX flip interval.
 //   node web/scripts/query-profile.mjs run.cpuprofile --category spu --window-sec 15
 //   node web/scripts/query-profile.mjs run.cpuprofile --search "cellGcm|sys_lwmutex|spu_"
@@ -89,6 +90,14 @@ function parseArgs(argv) {
     else if (a === "--link-policy") opts.linkPolicy = argv[++i];
     else if (a === "--observed-imports") opts.observedImports = argv[++i];
     else if (a === "--spu-policies") opts.spuPolicies = argv[++i];
+    else if (a === "--semaphore-address") {
+      const address = argv[++i] === undefined ? NaN : Number(argv[i]);
+      if (!Number.isInteger(address) || address < 0 || address > 0xffffffff) {
+        throw new Error("--semaphore-address requires a 32-bit address");
+      }
+      opts.semaphoreAddress = address;
+    }
+    else if (a === "--semaphore-span") opts.semaphoreSpan = true;
     else if (a === "--callers") opts.callers = argv[++i];
     else if (a === "--callers-regex") {
       const pattern = argv[++i];
@@ -923,6 +932,9 @@ if (opts.watchWriters) {
 const raw = JSON.parse(fs.readFileSync(targetFile, "utf8"));
 
 if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
+  if (opts.semaphoreSpan && opts.semaphoreAddress === undefined) {
+    throw new Error("--semaphore-span requires --semaphore-address");
+  }
   const targetsPath = `${targetFile}.targets.json`;
   const meta = (opts.allWorkers || opts.cpuReport) && fs.existsSync(targetsPath)
     ? JSON.parse(fs.readFileSync(targetsPath, "utf8")) : undefined;
@@ -954,21 +966,35 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
       elapsedMs: Math.round(close - open),
       clockUncertaintyUs: Math.round(clock.uncertaintyUs),
     };
-    if (opts.minFlipMs !== undefined || opts.maxFlipMs !== undefined) {
-      const times = new Map((result.flipTimings ?? []).map(timing => [flip(timing), timing.hostTimeMs]));
+    if (opts.minFlipMs !== undefined || opts.maxFlipMs !== undefined || opts.semaphoreAddress !== undefined) {
+      const timings = new Map((result.flipTimings ?? []).map(timing => [flip(timing), timing]));
       const intervals = [];
       let elapsedMs = 0;
       for (let frame = opts.gameplayStartFlip; frame <= opts.gameplayEndFlip; frame++) {
-        const start = times.get(frame - 1);
-        const end = times.get(frame);
+        const timing = timings.get(frame);
+        const start = timings.get(frame - 1)?.hostTimeMs;
+        const end = timing?.hostTimeMs;
         if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
           throw new Error(`CPU profile flip filtering requires consecutive RSX timestamps through flip ${frame}`);
         }
         const duration = end - start;
-        if (duration > (opts.minFlipMs ?? 0) && duration <= (opts.maxFlipMs ?? Infinity)) {
-          intervals.push([start * 1000 + clock.offsetUs, end * 1000 + clock.offsetUs]);
-          elapsedMs += duration;
+        if (duration <= (opts.minFlipMs ?? 0) || duration > (opts.maxFlipMs ?? Infinity)) continue;
+        const stall = timing.longestSemaphore;
+        if (opts.semaphoreAddress !== undefined &&
+            (stall?.address !== opts.semaphoreAddress || !(stall.durationUs > 0))) continue;
+        let intervalStart = start * 1000;
+        let intervalEnd = end * 1000;
+        if (opts.semaphoreSpan) {
+          if (!Number.isFinite(stall.startedUs) || !Number.isFinite(timing.monotonicUs)) {
+            throw new Error("Semaphore spans require a capture with both wait and flip timestamps");
+          }
+          const waitStart = intervalEnd + stall.startedUs - timing.monotonicUs;
+          intervalStart = Math.max(intervalStart, waitStart);
+          intervalEnd = Math.min(intervalEnd, waitStart + stall.durationUs);
+          if (intervalStart >= intervalEnd) continue;
         }
+        intervals.push([intervalStart + clock.offsetUs, intervalEnd + clock.offsetUs]);
+        elapsedMs += (intervalEnd - intervalStart) / 1000;
       }
       if (!intervals.length) throw new Error("No measured flip intervals matched the duration filter");
       opts.flipIntervals = intervals;
@@ -977,9 +1003,10 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
         elapsedMs: Math.round(elapsedMs),
         minFlipMs: opts.minFlipMs,
         maxFlipMs: opts.maxFlipMs,
+        ...(opts.semaphoreAddress !== undefined && { semaphoreAddress: opts.semaphoreAddress, semaphoreSpan: !!opts.semaphoreSpan }),
       });
     }
-  } else if (opts.minFlipMs !== undefined || opts.maxFlipMs !== undefined) {
+  } else if (opts.minFlipMs !== undefined || opts.maxFlipMs !== undefined || opts.semaphoreAddress !== undefined) {
     throw new Error("CPU profile flip filtering requires --cpu-report");
   }
   if (opts.allWorkers && meta) {

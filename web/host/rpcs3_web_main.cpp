@@ -2736,8 +2736,8 @@ extern "C"
 			}
 			result += '}';
 			if (sample.longest_semaphore.duration_us > 0)
-				fmt::append(result, ",\"longestSemaphore\":{\"address\":%u,\"durationUs\":%.3f}",
-					sample.longest_semaphore.address, sample.longest_semaphore.duration_us);
+				fmt::append(result, ",\"longestSemaphore\":{\"address\":%u,\"durationUs\":%.3f,\"startedUs\":%.3f}",
+					sample.longest_semaphore.address, sample.longest_semaphore.duration_us, sample.longest_semaphore.started_us);
 			result += '}';
 		}
 		result += fmt::format("],\"dropped\":%u,\"nowUs\":%.3f}", batch.dropped, utils::frame_timing::now_us());

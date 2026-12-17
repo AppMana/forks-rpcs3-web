@@ -37,6 +37,7 @@ namespace utils::frame_timing
 	{
 		std::uint32_t address = 0;
 		double duration_us = 0;
+		double started_us = 0;
 	};
 	inline semaphore_stall pending_longest_semaphore{};
 
@@ -143,7 +144,7 @@ namespace utils::frame_timing
 			const double elapsed = now_us() - started;
 			add_phase_us(phase::semaphore_wait, elapsed);
 			if (elapsed > pending_longest_semaphore.duration_us)
-				pending_longest_semaphore = {address, elapsed};
+				pending_longest_semaphore = {address, elapsed, started};
 		}
 	};
 

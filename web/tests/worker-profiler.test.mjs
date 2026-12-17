@@ -223,7 +223,11 @@ describe("benchmark accounting", () => {
       }));
       writeFileSync(`${target}.targets.json`, JSON.stringify({ clock: { offsetUs: 0, uncertaintyUs: 0 } }));
       writeFileSync(report, JSON.stringify({ result: {
-        flipTimings: [0, 30, 80, 105, 150].map((hostTimeMs, emuFlipId) => ({ hostTimeMs, emuFlipId })),
+        flipTimings: [0, 30, 80, 105, 150].map((hostTimeMs, emuFlipId) => ({
+          hostTimeMs, emuFlipId, monotonicUs: hostTimeMs * 1000 + 1000,
+          ...(emuFlipId === 2 ? { longestSemaphore: { address: 0x20300580, durationUs: 10000, startedUs: 36000 } } : {}),
+          ...(emuFlipId === 4 ? { longestSemaphore: { address: 0x20300590, durationUs: 10000, startedUs: 140000 } } : {}),
+        })),
       } }));
       const indexer = fileURLToPath(new URL("../scripts/query-profile.mjs", import.meta.url));
       const summary = execFileSync(process.execPath, [indexer, target, "--cpu-report", report,
@@ -240,6 +244,16 @@ describe("benchmark accounting", () => {
       expect(JSON.parse(ranking)).toMatchObject({
         totalSamples: 4,
         topFunctions: [{ name: "guest", samples: 4, pct: 100 }],
+      });
+      const semaphore = [indexer, target, "--cpu-report", report, "--gameplay-start-flip", "1",
+        "--gameplay-end-flip", "4", "--semaphore-address", "0x20300580"];
+      expect(JSON.parse(execFileSync(process.execPath, semaphore, { encoding: "utf8" }))).toMatchObject({
+        window: { flips: 1, elapsedMs: 50, semaphoreAddress: 0x20300580 },
+        totalSamples: 2,
+      });
+      expect(JSON.parse(execFileSync(process.execPath, [...semaphore, "--semaphore-span"], { encoding: "utf8" }))).toMatchObject({
+        window: { flips: 1, elapsedMs: 10, semaphoreSpan: true },
+        totalSamples: 1,
       });
     } finally {
       rmSync(directory, { recursive: true, force: true });
