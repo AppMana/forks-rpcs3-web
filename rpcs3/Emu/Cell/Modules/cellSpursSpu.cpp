@@ -5,6 +5,7 @@
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/SPURecompiler.h"
 #include "cellSpurs.h"
+#include "SpursPolicy.h"
 
 #include "util/asm.hpp"
 #include "util/v128.hpp"
@@ -73,7 +74,7 @@ static void spursTasksetExit(spu_thread& spu);
 static void spursTasksetOnTaskExit(spu_thread& spu, u64 addr, u32 taskId, s32 exitCode, u64 args);
 static s32 spursTasketSaveTaskContext(spu_thread& spu);
 static void spursTasksetDispatch(spu_thread& spu);
-static s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args);
+static s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args, bool& switched);
 static void spursTasksetInit(spu_thread& spu, u32 pollStatus);
 static s32 spursTasksetLoadElf(spu_thread& spu, u32* entryPoint, u32* lowestLoadAddr, u64 elfAddr, bool skipWriteableSegments);
 
@@ -1301,17 +1302,7 @@ void spursSysServiceCleanupAfterSystemWorkload(spu_thread& spu, SpursKernelConte
 // SPURS taskset policy module functions
 //----------------------------------------------------------------------------
 
-enum SpursTasksetRequest
-{
-	SPURS_TASKSET_REQUEST_POLL_SIGNAL = -1,
-	SPURS_TASKSET_REQUEST_DESTROY_TASK = 0,
-	SPURS_TASKSET_REQUEST_YIELD_TASK = 1,
-	SPURS_TASKSET_REQUEST_WAIT_SIGNAL = 2,
-	SPURS_TASKSET_REQUEST_POLL = 3,
-	SPURS_TASKSET_REQUEST_WAIT_WKL_FLAG = 4,
-	SPURS_TASKSET_REQUEST_SELECT_TASK = 5,
-	SPURS_TASKSET_REQUEST_RECV_WKL_FLAG = 6,
-};
+
 
 // Taskset PM entry point
 bool spursTasksetEntry(spu_thread& spu)
@@ -1363,13 +1354,13 @@ bool spursTasksetSyscallEntry(spu_thread& spu)
 		}
 
 		// Handle the syscall
-		spu.gpr[3]._u32[3] = spursTasksetProcessSyscall(spu, spu.gpr[3]._u32[3], spu.gpr[4]._u32[3]);
-
-		// Resume the previously executing task if the syscall did not cause a context switch
-		fmt::throw_exception("Broken (TODO)");
-		//if (spu.m_is_branch == false) {
-		//    spursTasksetResumeTask(spu);
-		//}
+		bool switched = false;
+		const s32 result = spursTasksetProcessSyscall(spu, spu.gpr[3]._u32[3], spu.gpr[4]._u32[3], switched);
+		if (!switched)
+		{
+			spu.gpr[3]._u32[3] = result;
+			spursTasksetResumeTask(spu);
+		}
 	}
 
 	return false;
@@ -1416,192 +1407,27 @@ s32 spursTasksetProcessRequest(spu_thread& spu, s32 request, u32* taskId, u32* i
 	auto ctxt = spu._ptr<SpursTasksetContext>(0x2700);
 
 	s32 rc = CELL_OK;
-	s32 numNewlyReadyTasks = 0;
-
-	//vm::reservation_op(vm::cast(ctxt->taskset.addr()), 128, [&]()
+	spurs_policy::transition change;
+	const auto line = vm::ptr<spurs_taskset_signal_op>::make(vm::cast(ctxt->taskset.addr()));
+	vm::reservation_op<true>(spu, line, [&](spurs_taskset_signal_op& state)
 	{
-		auto taskset = ctxt->taskset;
-		v128 waiting = vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::waiting));
-		v128 running = vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::running));
-		v128 ready = vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::ready));
-		v128 pready = vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::pending_ready));
-		v128 enabled = vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::enabled));
-		v128 signalled = vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::signalled));
-
-		// Verify taskset state is valid
-		if ((waiting & running) != v128{} || (ready & pready) != v128{} ||
-			(gv_andn(enabled, running | ready | pready | signalled | waiting) != v128{}))
-		{
-			spu_log.error("Invalid taskset state");
-			spursHalt(spu);
-		}
-
-		// Find the number of tasks that have become ready since the last iteration
-		{
-			v128 newlyReadyTasks = gv_andn(ready, signalled | pready);
-
-			numNewlyReadyTasks = utils::popcnt128(newlyReadyTasks._u);
-		}
-
-		v128 readyButNotRunning;
-		u8   selectedTaskId;
-		v128 signalled0 = (signalled & (ready | pready));
-		v128 ready0 = (signalled | ready | pready);
-
-		u128 ctxtTaskIdMask = u128{1} << +(~ctxt->taskId & 127);
-
-		switch (request)
-		{
-		case SPURS_TASKSET_REQUEST_POLL_SIGNAL:
-		{
-			rc = signalled0._u & ctxtTaskIdMask ? 1 : 0;
-			signalled0._u &= ~ctxtTaskIdMask;
-			break;
-		}
-		case SPURS_TASKSET_REQUEST_DESTROY_TASK:
-		{
-			numNewlyReadyTasks--;
-			running._u &= ~ctxtTaskIdMask;
-			enabled._u &= ~ctxtTaskIdMask;
-			signalled0._u &= ~ctxtTaskIdMask;
-			ready0._u &= ~ctxtTaskIdMask;
-			break;
-		}
-		case SPURS_TASKSET_REQUEST_YIELD_TASK:
-		{
-			running._u &= ~ctxtTaskIdMask;
-			waiting._u |= ctxtTaskIdMask;
-			break;
-		}
-		case SPURS_TASKSET_REQUEST_WAIT_SIGNAL:
-		{
-			if (!(signalled0._u & ctxtTaskIdMask))
-			{
-				numNewlyReadyTasks--;
-				running._u &= ~ctxtTaskIdMask;
-				waiting._u |= ctxtTaskIdMask;
-				signalled0._u &= ~ctxtTaskIdMask;
-				ready0._u &= ~ctxtTaskIdMask;
-			}
-			break;
-		}
-		case SPURS_TASKSET_REQUEST_POLL:
-		{
-			readyButNotRunning = gv_andn(running, ready0);
-			if (taskset->wkl_flag_wait_task < CELL_SPURS_MAX_TASK)
-			{
-				readyButNotRunning._u &= ~(u128{1} << (~taskset->wkl_flag_wait_task & 127));
-			}
-
-			rc = readyButNotRunning._u ? 1 : 0;
-			break;
-		}
-		case SPURS_TASKSET_REQUEST_WAIT_WKL_FLAG:
-		{
-			if (taskset->wkl_flag_wait_task == 0x81)
-			{
-				// A workload flag is already pending so consume it
-				taskset->wkl_flag_wait_task = 0x80;
-				rc = 0;
-			}
-			else if (taskset->wkl_flag_wait_task == 0x80)
-			{
-				// No tasks are waiting for the workload flag. Mark this task as waiting for the workload flag.
-				taskset->wkl_flag_wait_task = ctxt->taskId;
-				running._u &= ~ctxtTaskIdMask;
-				waiting._u |= ctxtTaskIdMask;
-				rc = 1;
-				numNewlyReadyTasks--;
-			}
-			else
-			{
-				// Another task is already waiting for the workload signal
-				rc = CELL_SPURS_TASK_ERROR_BUSY;
-			}
-			break;
-		}
-		case SPURS_TASKSET_REQUEST_SELECT_TASK:
-		{
-			readyButNotRunning = gv_andn(running, ready0);
-			if (taskset->wkl_flag_wait_task < CELL_SPURS_MAX_TASK)
-			{
-				readyButNotRunning._u &= ~(u128{1} << (~taskset->wkl_flag_wait_task & 127));
-			}
-
-			// Select a task from the readyButNotRunning set to run. Start from the task after the last scheduled task to ensure fairness.
-			for (selectedTaskId = taskset->last_scheduled_task + 1; selectedTaskId < 128; selectedTaskId++)
-			{
-				if (readyButNotRunning._u & (u128{1} << (~selectedTaskId & 127)))
-				{
-					break;
-				}
-			}
-
-			if (selectedTaskId == 128)
-			{
-				for (selectedTaskId = 0; selectedTaskId < taskset->last_scheduled_task + 1; selectedTaskId++)
-				{
-					if (readyButNotRunning._u & (u128{1} << (~selectedTaskId & 127)))
-					{
-						break;
-					}
-				}
-
-				if (selectedTaskId == taskset->last_scheduled_task + 1)
-				{
-					selectedTaskId = CELL_SPURS_MAX_TASK;
-				}
-			}
-
-			*taskId = selectedTaskId;
-
-			if (selectedTaskId != CELL_SPURS_MAX_TASK)
-			{
-				const u128 selectedTaskIdMask = u128{1} << (~selectedTaskId & 127);
-
-				*isWaiting = waiting._u & selectedTaskIdMask ? 1 : 0;
-				taskset->last_scheduled_task = selectedTaskId;
-				running._u |= selectedTaskIdMask;
-				waiting._u &= ~selectedTaskIdMask;
-			}
-			else
-			{
-				*isWaiting = waiting._u & (u128{1} << 127) ? 1 : 0;
-			}
-
-			break;
-		}
-		case SPURS_TASKSET_REQUEST_RECV_WKL_FLAG:
-		{
-			if (taskset->wkl_flag_wait_task < CELL_SPURS_MAX_TASK)
-			{
-				// There is a task waiting for the workload flag
-				taskset->wkl_flag_wait_task = 0x80;
-				rc = 1;
-				numNewlyReadyTasks++;
-			}
-			else
-			{
-				// No tasks are waiting for the workload flag
-				taskset->wkl_flag_wait_task = 0x81;
-				rc = 0;
-			}
-			break;
-		}
-		default:
-			spu_log.error("Unknown taskset request");
-			spursHalt(spu);
-		}
-
-		// vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::waiting)) = waiting;
-		// vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::running)) = running;
-		// vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::ready)) = ready;
-		// vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::pending_ready)) = v128{};
-		// vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::enabled)) = enabled;
-		// vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::signalled)) = signalled;
-
-		std::memcpy(spu._ptr<void>(0x2700), spu._ptr<void>(0x100), 128); // Copy data
-	}//);
+		change = spurs_policy::schedule(state, request, ctxt->taskId, static_cast<s32>(CELL_SPURS_TASK_ERROR_BUSY));
+		if (!change.valid)
+			return false;
+		std::memcpy(spu._ptr<void>(0x2700), &state, sizeof(state));
+		return true;
+	});
+	if (!change.valid)
+	{
+		spursHalt(spu);
+		return CELL_SPURS_TASK_ERROR_STAT;
+	}
+	if (taskId)
+		*taskId = change.selected;
+	if (isWaiting)
+		*isWaiting = change.resume;
+	const s32 numNewlyReadyTasks = change.ready_delta;
+	rc = change.result;
 
 	// Increment the ready count of the workload by the number of tasks that have become ready
 	if (numNewlyReadyTasks)
@@ -1679,6 +1505,13 @@ void spursTasksetOnTaskExit(spu_thread& spu, u64 addr, u32 taskId, s32 exitCode,
 	spu.fast_call(0x10000);
 }
 
+static spurs_policy::task_context spurs_context_layout(const CellSpursTaskset::TaskInfo& info)
+{
+	static_assert(CELL_SPURS_TASK_TOP == 0x3000 && CELL_SPURS_TASK_EXECUTION_CONTEXT_SIZE == 0x400);
+	const auto& words = info.ls_pattern._u32;
+	return {info.context_save_storage_and_alloc_ls_blocks, {words[0], words[1], words[2], words[3]}};
+}
+
 // Save the context of a task
 s32 spursTasketSaveTaskContext(spu_thread& spu)
 {
@@ -1692,15 +1525,11 @@ s32 spursTasketSaveTaskContext(spu_thread& spu)
 		return CELL_SPURS_TASK_ERROR_STAT;
 	}
 
-	u32 allocLsBlocks = static_cast<u32>(taskInfo->context_save_storage_and_alloc_ls_blocks & 0x7F);
-	v128 ls_pattern = v128::from64r(taskInfo->ls_pattern._u64[0], taskInfo->ls_pattern._u64[1]);
-
-	const u32 lsBlocks = utils::popcnt128(ls_pattern._u);
-
-	if (lsBlocks > allocLsBlocks)
-	{
+	const auto layout = spurs_context_layout(*taskInfo);
+	if (!layout.valid())
 		return CELL_SPURS_TASK_ERROR_STAT;
-	}
+
+	const v128 ls_pattern = v128::from64r(taskInfo->ls_pattern._u64[0], taskInfo->ls_pattern._u64[1]);
 
 	// Make sure the stack is area is specified in the ls pattern
 	for (auto i = (ctxt->savedContextSp.value()._u32[3]) >> 11; i < 128; i++)
@@ -1718,21 +1547,11 @@ s32 spursTasketSaveTaskContext(spu_thread& spu)
 	ctxt->savedSpuWriteEventMask = static_cast<u32>(spu.get_ch_value(SPU_RdEventMask));
 	ctxt->savedWriteTagGroupQueryMask = static_cast<u32>(spu.get_ch_value(MFC_RdTagMask));
 
-	// Store the processor context
-	const u32 contextSaveStorage = vm::cast(taskInfo->context_save_storage_and_alloc_ls_blocks & -0x80);
-	std::memcpy(vm::base(contextSaveStorage), spu._ptr<void>(0x2C80), 0x380);
-
-	// Save LS context
-	for (auto i = 6; i < 128; i++)
+	if (!layout.transfer([&](u32 lsa, u32 ea, u32 bytes)
 	{
-		if (ls_pattern._u & (u128{1} << (i ^ 127)))
-		{
-			// TODO: Combine DMA requests for consecutive blocks into a single request
-			std::memcpy(vm::base(contextSaveStorage + 0x400 + ((i - 6) << 11)), spu._ptr<void>(CELL_SPURS_TASK_TOP + ((i - 6) << 11)), 0x800);
-		}
-	}
-
-	//spursDmaWaitForCompletion(spu, 1 << ctxt->dmaTagId);
+		return vm::try_access(ea, spu._ptr<void>(lsa), bytes, true);
+	}))
+		return CELL_SPURS_TASK_ERROR_FAULT;
 	return CELL_OK;
 }
 
@@ -1828,19 +1647,14 @@ void spursTasksetDispatch(spu_thread& spu)
 			}
 		}
 
-		// Load saved context from main memory to LS
-		const u32 contextSaveStorage = vm::cast(taskInfo->context_save_storage_and_alloc_ls_blocks & -0x80);
-		std::memcpy(spu._ptr<void>(0x2C80), vm::base(contextSaveStorage), 0x380);
-		for (auto i = 6; i < 128; i++)
+		if (!spurs_context_layout(*taskInfo).transfer([&](u32 lsa, u32 ea, u32 bytes)
 		{
-			if (ls_pattern._u & (u128{1} << (i ^ 127)))
-			{
-				// TODO: Combine DMA requests for consecutive blocks into a single request
-				std::memcpy(spu._ptr<void>(CELL_SPURS_TASK_TOP + ((i - 6) << 11)), vm::base(contextSaveStorage + 0x400 + ((i - 6) << 11)), 0x800);
-			}
+			return vm::try_access(ea, spu._ptr<void>(lsa), bytes, false);
+		}))
+		{
+			spursHalt(spu);
+			return;
 		}
-
-		//spursDmaWaitForCompletion(spu, 1 << ctxt->dmaTagId);
 
 		// Restore saved registers
 		spu.fpscr.Write(ctxt->savedContextFpscr.value());
@@ -1865,7 +1679,7 @@ void spursTasksetDispatch(spu_thread& spu)
 }
 
 // Process a syscall request
-s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args)
+s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args, bool& switched)
 {
 	auto ctxt = spu._ptr<SpursTasksetContext>(0x2700);
 	auto taskset = spu._ptr<CellSpursTaskset>(0x2700);
@@ -1875,7 +1689,7 @@ s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args)
 	// for DMA completion
 	if ((syscallNum & 0x10) == 0)
 	{
-		//spursDmaWaitForCompletion(spu, 0xFFFFFFFF);
+		spursDmaWaitForCompletion(spu, 0xFFFFFFFF);
 	}
 
 	s32 rc = 0;
@@ -1934,12 +1748,14 @@ s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args)
 			//spursHalt(spu);
 		}
 
-		if (spursTasksetPollStatus(spu) || spursTasksetProcessRequest(spu, SPURS_TASKSET_REQUEST_WAIT_WKL_FLAG, nullptr, nullptr) != 1)
+		rc = spursTasketSaveTaskContext(spu);
+		if (rc == CELL_OK)
 		{
-			rc = spursTasketSaveTaskContext(spu);
-			if (rc == CELL_OK)
+			rc = spursTasksetProcessRequest(spu, SPURS_TASKSET_REQUEST_WAIT_WKL_FLAG, nullptr, nullptr);
+			if (rc == 1)
 			{
 				incident = CELL_SPURS_TRACE_TASK_WAIT;
+				rc = CELL_OK;
 			}
 		}
 		break;
@@ -1950,6 +1766,7 @@ s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args)
 
 	if (incident)
 	{
+		switched = true;
 		// Trace - TASK
 		CellSpursTracePacket pkt{};
 		pkt.header.tag = CELL_SPURS_TRACE_TAG_TASK;
@@ -2073,32 +1890,11 @@ void spursJobchainPopUrgentCommand(spu_thread& spu)
 	const auto jc = vm::unsafe_ptr_cast<CellSpursJobChain_x00>(+ctxt->jobChain);
 
 	const bool alterQueue = ctxt->unkFlag0;
-	vm::reservation_op(spu, jc, [&](CellSpursJobChain_x00& op)
+	vm::reservation_op<true>(spu, jc, [&](CellSpursJobChain_x00& op)
 	{
-		const auto ls = reinterpret_cast<CellSpursJobChain_x00*>(ctxt->tempAreaJobChain);
-
-		struct alignas(16) { v128 first, second; } data;
-		std::memcpy(&data, &op.urgentCmds, sizeof(op.urgentCmds));
-
-		if (!alterQueue)
-		{
-			// Read the queue, do not modify it
-		}
-		else
-		{
-			// Move FIFO queue contents one command up
-			data.first._u64[0] = data.first._u64[1];
-			data.first._u64[1] = data.second._u64[0];
-			data.second._u64[0] = data.second._u64[1];
-			data.second._u64[1] = 0;
-		}
-
-		// Writeback
-		std::memcpy(&ls->urgentCmds, &data, sizeof(op.urgentCmds));
-
-		std::memcpy(&ls->isHalted, &op.unk0[0], 1); // Maybe intended to set it to false
-		ls->unk5 = 0;
-		ls->sizeJobDescriptor = op.maxGrabbedJob;
-		std::memcpy(&op, ls, 128);
+		// Keep the fetched command in local store. Only the queue belongs
+		// to this operation, never publish unrelated scratch data to EA.
+		std::memcpy(ctxt->tempAreaJobChain, &op, sizeof(op));
+		return spurs_policy::consume_urgent(op.urgentCmds, alterQueue);
 	});
 }

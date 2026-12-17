@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "Emu/Cell/Modules/cellSpurs.h"
+#include "Emu/Cell/Modules/SpursPolicy.h"
 
 #include <gtest/gtest.h>
 
@@ -122,4 +123,100 @@ TEST(SpursTaskset, DecodesGuidFromTaskElfInstructions)
 	code[3] = 0u;
 	EXPECT_FALSE(task.set_guid_from_code(code));
 	EXPECT_TRUE(std::equal(std::begin(guid), std::end(guid), task.guid));
+}
+
+TEST(SpursPolicy, PacksSparseStackAtEndOfContext)
+{
+	const spurs_policy::task_context layout{0x10002, {0x02000000, 0, 0, 1}};
+	unsigned index = 0;
+	ASSERT_TRUE(layout.transfer([&](u32 ls, u32 ea, u32 bytes)
+	{
+		constexpr u32 expected[][3] = {{0x2c80, 0x10000, 0x380}, {0x3000, 0x10400, 0x800}, {0x3f800, 0x10c00, 0x800}};
+		if (index >= 3)
+			return false;
+		EXPECT_EQ(ls, expected[index][0]);
+		EXPECT_EQ(ea, expected[index][1]);
+		EXPECT_EQ(bytes, expected[index][2]);
+		++index;
+		return true;
+	}));
+	EXPECT_EQ(index, 3u);
+}
+
+TEST(SpursPolicy, RejectsInvalidContextBeforeWriting)
+{
+	for (const spurs_policy::task_context layout : std::array<spurs_policy::task_context, 5>{{
+		{1, {0, 0, 0, 1}}, {0x10001, {0x04000000, 0, 0, 0}},
+		{0x10001, {0, 0, 0, 3}}, {0xfffffc01, {0, 0, 0, 1}}, {0x100000001ull, {0, 0, 0, 1}}
+	}})
+	{
+		EXPECT_FALSE(layout.transfer([](u32, u32, u32) { ADD_FAILURE(); return true; }));
+	}
+}
+
+TEST(SpursPolicy, PeekAndPopPreserveChainState)
+{
+	CellSpursJobChain_x00 chain{};
+	chain.workloadId = 17;
+	chain.maxGrabbedJob = 2;
+	chain.sizeJobDescriptor = 256;
+	for (u32 i = 0; i < 4; ++i)
+		chain.urgentCmds[i] = i + 1;
+	const auto original = chain;
+	EXPECT_FALSE(spurs_policy::consume_urgent(chain.urgentCmds, false));
+	EXPECT_EQ(std::memcmp(&chain, &original, sizeof(chain)), 0);
+	for (u32 i = 1; i <= 4; ++i)
+	{
+		EXPECT_EQ(+chain.urgentCmds[0], i);
+		EXPECT_TRUE(spurs_policy::consume_urgent(chain.urgentCmds, true));
+		EXPECT_EQ(+chain.urgentCmds[3], 0u);
+	}
+	EXPECT_FALSE(spurs_policy::consume_urgent(chain.urgentCmds, true));
+	EXPECT_EQ(+chain.workloadId, 17u);
+	EXPECT_EQ(+chain.maxGrabbedJob, 2u);
+	EXPECT_EQ(+chain.sizeJobDescriptor, 256u);
+}
+
+TEST(SpursPolicy, SelectsAcrossWordsAndConsumesSignalsExactlyOnce)
+{
+	spurs_taskset_signal_op state{};
+	state.wkl_flag_wait_task = 128;
+	state.last_scheduled_task = 126;
+	state.enabled[3] = state.pending_ready[3] = 1;
+	state.enabled[0] = state.pending_ready[0] = 0x80000000u;
+	const auto apply = [&](int op, u32 id = 128) { return spurs_policy::schedule(state, op, id, -2); };
+	const auto start = apply(SPURS_TASKSET_REQUEST_SELECT_TASK);
+	EXPECT_EQ(start.selected, 127u);
+	EXPECT_EQ(start.ready_delta, 2);
+	EXPECT_FALSE(start.resume);
+	EXPECT_EQ(apply(SPURS_TASKSET_REQUEST_WAIT_SIGNAL, 127).ready_delta, -1);
+	EXPECT_EQ(apply(SPURS_TASKSET_REQUEST_SELECT_TASK).selected, 0u);
+	EXPECT_EQ(apply(SPURS_TASKSET_REQUEST_SELECT_TASK).selected, 128u);
+	state.signalled[3] = 1;
+	const auto resume = apply(SPURS_TASKSET_REQUEST_SELECT_TASK);
+	EXPECT_EQ(resume.selected, 127u);
+	EXPECT_EQ(resume.ready_delta, 1);
+	EXPECT_TRUE(resume.resume);
+	state.signalled[3] = 1;
+	EXPECT_EQ(apply(SPURS_TASKSET_REQUEST_WAIT_SIGNAL, 127).result, 1);
+	EXPECT_EQ(apply(SPURS_TASKSET_REQUEST_POLL_SIGNAL, 127).result, 0);
+	EXPECT_EQ(+state.running[3], 1u);
+	EXPECT_EQ(apply(SPURS_TASKSET_REQUEST_DESTROY_TASK, 127).ready_delta, -1);
+	EXPECT_EQ(+state.enabled[3], 0u);
+}
+
+TEST(SpursPolicy, WorkloadFlagAndInvalidTransition)
+{
+	spurs_taskset_signal_op state{};
+	state.enabled[1] = state.ready[1] = state.running[1] = 1;
+	state.wkl_flag_wait_task = 128;
+	const auto apply = [&](int op) { return spurs_policy::schedule(state, op, 63, -2); };
+	EXPECT_EQ(apply(SPURS_TASKSET_REQUEST_WAIT_WKL_FLAG).ready_delta, -1);
+	EXPECT_EQ(apply(SPURS_TASKSET_REQUEST_POLL).result, 0);
+	EXPECT_EQ(apply(SPURS_TASKSET_REQUEST_RECV_WKL_FLAG).ready_delta, 1);
+	EXPECT_TRUE(apply(SPURS_TASKSET_REQUEST_SELECT_TASK).resume);
+	state.waiting[1] = 1;
+	const auto original = state;
+	EXPECT_FALSE(apply(SPURS_TASKSET_REQUEST_SELECT_TASK).valid);
+	EXPECT_EQ(std::memcmp(&state, &original, sizeof(state)), 0);
 }
