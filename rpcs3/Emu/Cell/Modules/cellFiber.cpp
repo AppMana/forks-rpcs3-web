@@ -13,6 +13,47 @@ LOG_CHANNEL(cellFiber);
 extern fiber_firmware_abi::scheduler_view ppu_web_find_fiber_scheduler(u32 export_opd);
 extern bool ppu_web_stage_hle_transfer(ppu_thread& ppu, u32 continuation);
 extern atomic_t<bool> g_web_strict_aot;
+
+bool ppu_web_fiber_call_on_stack(ppu_thread& ppu, u32 firmware_pc)
+{
+	const u64 old_stack = ppu.gpr[1];
+	const u64 new_stack = ppu.gpr[5];
+	const u32 opd = static_cast<u32>(ppu.gpr[3]);
+	if (!old_stack || !new_stack || (old_stack & 15) || (new_stack & 15) || (opd & 3) ||
+		old_stack > u32{umax} - 24u || new_stack > u32{umax} - 48u || !opd || opd > u32{umax} - 8u)
+		return false;
+
+	// The firmware writes its stack frame before reading the descriptor.
+	// Leave aliased or inaccessible inputs to the compiled implementation.
+	const auto overlaps = [opd](u64 start, u32 size)
+	{
+		return start < opd + 8 && opd < start + size;
+	};
+	if (overlaps(old_stack + 16, 8) || overlaps(new_stack, 8) || overlaps(new_stack + 40, 8) ||
+		!vm::check_addr(static_cast<u32>(old_stack) + 16, vm::page_writable, 8) ||
+		!vm::check_addr(static_cast<u32>(new_stack), vm::page_writable, 48))
+		return false;
+	std::array<be_t<u32>, 2> callback{};
+	if (!vm::try_access(opd, callback.data(), sizeof(callback), false) ||
+		!vm::check_addr<4>(callback[0] & ~3u, vm::page_executable))
+		return false;
+
+	// The original return sequence restores the caller's TOC, SP and LR.
+	vm::write64(static_cast<u32>(new_stack), old_stack, &ppu);
+	vm::write64(static_cast<u32>(old_stack) + 16, ppu.lr, &ppu);
+	vm::write64(static_cast<u32>(new_stack) + 40, ppu.gpr[2], &ppu);
+	ppu.gpr[0] = callback[0];
+	ppu.gpr[1] = new_stack;
+	ppu.gpr[2] = callback[1];
+	ppu.gpr[3] = ppu.gpr[4];
+	ppu.gpr[7] = opd;
+	ppu.gpr[8] = old_stack;
+	ppu.gpr[9] = new_stack - old_stack;
+	ppu.ctr = callback[0];
+	ppu.lr = firmware_pc + fiber_firmware_abi::call_on_stack_return_offset;
+	ppu.cia = callback[0] & ~3u;
+	return true;
+}
 #endif
 
 namespace

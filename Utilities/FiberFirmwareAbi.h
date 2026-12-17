@@ -17,9 +17,12 @@ namespace fiber_firmware_abi
 	inline constexpr unsigned scheduler_call = 0x748;
 	inline constexpr unsigned context_save = 0x008;
 	inline constexpr unsigned context_restore = 0x128;
+	inline constexpr unsigned call_on_stack = 0x2a0;
+	inline constexpr unsigned call_on_stack_return_offset = 0x30;
 	// Internal AOT operations carried by the same bridge as direct PRX calls.
 	inline constexpr std::uint32_t context_save_operation = 0xf1be0001;
 	inline constexpr std::uint32_t context_restore_operation = 0xf1be0002;
+	inline constexpr std::uint32_t call_on_stack_operation = 0xf1be0003;
 	inline constexpr unsigned scheduler_argument_toc_displacement = 32708;
 	inline constexpr unsigned fiber_bootstrap_toc_displacement = 32680;
 	inline constexpr unsigned yield_return = 0x345c;

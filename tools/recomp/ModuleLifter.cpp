@@ -765,6 +765,7 @@ namespace ps3recomp
 				const auto text = desc.segments.front().vaddr;
 				hle_exports.emplace(text + fiber_firmware_abi::context_save, fiber_firmware_abi::context_save_operation);
 				hle_exports.emplace(text + fiber_firmware_abi::context_restore, fiber_firmware_abi::context_restore_operation);
+				hle_exports.emplace(text + fiber_firmware_abi::call_on_stack, fiber_firmware_abi::call_on_stack_operation);
 			}
 		}
 		std::vector<BlockPlanEntry> all_blocks;

@@ -2215,6 +2215,15 @@ bool ppu_web_stage_hle_transfer(ppu_thread& ppu, u32 continuation)
 extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32 return_pc)
 {
 	using namespace fiber_firmware_abi;
+	if (!(target_pc & 0x80000000u) && fnid == call_on_stack_operation) [[unlikely]]
+	{
+		extern bool ppu_web_fiber_call_on_stack(ppu_thread&, u32);
+		if (fiber_context_hle.load() && !ppu.state.load() && ppu_web_fiber_call_on_stack(ppu, target_pc) &&
+			profile_imports.load(std::memory_order_relaxed))
+			if (auto* sample = sample_import(fnid))
+				sample->hle.fetch_add(1, std::memory_order_relaxed);
+		return 0;
+	}
 	if (!(target_pc & 0x80000000u) &&
 		(fnid == context_save_operation || fnid == context_restore_operation)) [[unlikely]]
 	{

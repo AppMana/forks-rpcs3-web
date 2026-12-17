@@ -60,7 +60,8 @@ it("reports internal Fiber operations separately from import NIDs", () => {
   const result = rankImportCalls([], { dropped: 0, calls: [
     { fnid: 0xf1be0001, hle: 3, guest: 0, transfers: 0 },
     { fnid: 0xf1be0002, hle: 2, guest: 0, transfers: 0 },
-  ] }, { search: /cellFiber/i, top: 2 });
-  expect(result).toMatchObject({ symbols: 2, unmatched: 0, hle: 5 });
-  expect(result.calls.map(call => call.audit.operation)).toEqual(["SaveFiberContext", "RestoreFiberContext"]);
+    { fnid: 0xf1be0003, hle: 1, guest: 0, transfers: 0 },
+  ] }, { search: /cellFiber/i, top: 3 });
+  expect(result).toMatchObject({ symbols: 3, unmatched: 0, hle: 6 });
+  expect(result.calls.map(call => call.audit.operation)).toEqual(["SaveFiberContext", "RestoreFiberContext", "CallOnFiberStack"]);
 });

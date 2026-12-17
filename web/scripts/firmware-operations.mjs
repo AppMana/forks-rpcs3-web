@@ -66,8 +66,8 @@ export function rankImportCalls(modules, profile, { search, top }) {
     }
   }
   const rows = profile.calls.map(call => {
-    if (call.fnid === 0xf1be0001 || call.fnid === 0xf1be0002) {
-      const operation = call.fnid === 0xf1be0001 ? "SaveFiberContext" : "RestoreFiberContext";
+    const operation = fiberContextOperations.get(call.fnid);
+    if (operation) {
       return { ...call, candidates: ["cellFiber." + operation], audit: { operation, coverage: "hle" } };
     }
     const entries = [...(symbols.get(call.fnid)?.values() ?? [])];
@@ -81,6 +81,12 @@ export function rankImportCalls(modules, profile, { search, top }) {
     ambiguous: rows.filter(row => row.candidates.length > 1).length,
     hle: sum("hle"), guest: sum("guest"), transfers: sum("transfers"), calls: rows.slice(0, top) };
 }
+
+const fiberContextOperations = new Map([
+  [0xf1be0001, "SaveFiberContext"],
+  [0xf1be0002, "RestoreFiberContext"],
+  [0xf1be0003, "CallOnFiberStack"],
+]);
 
 // Only join explicit resource images. The resident kernel and shared
 // fragments can also appear under another image in the symbol catalog.
