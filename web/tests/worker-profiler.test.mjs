@@ -138,11 +138,40 @@ describe("benchmark accounting", () => {
         { seq: 13, kind: "get", word: "0x3f800000" },
       ] });
       const paired = execFileSync(process.execPath, [indexer, report, "--descriptor-get-pc", "0x8bd8"], { encoding: "utf8" });
-      expect(JSON.parse(paired)).toMatchObject({ records: 3, matches: 1, reads: [{
-        seq: 13, word: "0x3f800000",
+      expect(JSON.parse(paired)).toMatchObject({ records: 3, matches: 1,
+        observations: { publishedWord: 0, overwrittenWord: 1 }, reads: [{
+        seq: 13, word: "0x3f800000", publicationsObserved: 1,
         priorWrite: { seq: 12, kind: "put", word: "0x3f800000" },
         priorPublication: { seq: 11, kind: "publish", word: "0x14248b90" },
       }] });
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("pairs native reads with publications outside the selected flip window", () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "rpcs3-native-descriptor-"));
+    try {
+      const log = path.join(directory, "native.log");
+      const reference = path.join(directory, "flips.json");
+      const indexer = fileURLToPath(new URL("../scripts/query-profile.mjs", import.meta.url));
+      writeFileSync(reference, JSON.stringify({ frames: [
+        { emuFlipId: 1, monotonicUs: 100 }, { emuFlipId: 2, monotonicUs: 200 },
+      ] }));
+      const addr = "ea=0x335d0a18";
+      writeFileSync(log, [
+        `RPCS3 native PPU publish probe: pc=0x613d1c ${addr} monotonicUs=80 word=0x34248b90`,
+        `RPCS3 native SPU DMA probe: direction=PUT thread=0x2000002 pc=0x7f48 ${addr} ls=0x13f80 size=0xd80 offset=0xa18 monotonicUs=110 word=0x3f800000`,
+        `RPCS3 native SPU DMA probe: direction=GET thread=0x2000000 pc=0x8bd8 ${addr} ls=0x3de90 size=0xf0 offset=0x98 monotonicUs=120 word=0x3f800000`,
+      ].join("\n"));
+      const summary = execFileSync(process.execPath, [indexer, log, "--native-dma-timeline",
+        "--state-reference", reference, "--gameplay-start-flip", "2", "--gameplay-end-flip", "2",
+        "--descriptor-get-pc", "0x8bd8"], { encoding: "utf8" });
+      expect(JSON.parse(summary)).toMatchObject({ records: 3, matches: 1,
+        observations: { publishedWord: 0, overwrittenWord: 1, noPublication: 0 },
+        reads: [{ endingFlip: 2, publicationsObserved: 1, priorPublication: { endingFlip: 1 },
+          priorWrite: { direction: "PUT", endingFlip: 2 } }],
+      });
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

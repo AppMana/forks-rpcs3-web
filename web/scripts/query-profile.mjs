@@ -162,6 +162,35 @@ function categorizeFunction(fn = "", url = "") {
   return "other";
 }
 
+function pairDescriptorReads(events, opts, format, inWindow = () => true) {
+  const filter = opts.search ? new RegExp(opts.search, "i") : null;
+  const priorWrites = new Map();
+  const priorPublications = new Map();
+  const publicationCounts = new Map();
+  const reads = [];
+  const observations = { publishedWord: 0, overwrittenWord: 0, otherWord: 0, noPublication: 0 };
+  for (const event of events) {
+    const { ea, kind, pc } = event;
+    if (kind === "publish") {
+      priorPublications.set(ea, event);
+      publicationCounts.set(ea, (publicationCounts.get(ea) ?? 0) + 1);
+    }
+    if (kind === "publish" || kind === "put") priorWrites.set(ea, event);
+    if (kind !== "get" || pc !== opts.descriptorGetPc || !inWindow(event)) continue;
+    const observed = format(event);
+    if (filter && !filter.test(JSON.stringify(observed))) continue;
+    const write = priorWrites.get(ea);
+    const publication = priorPublications.get(ea);
+    if (!publication) observations.noPublication++;
+    else if (event.word === publication.word) observations.publishedWord++;
+    else if (write?.kind === "put" && event.word === write.word) observations.overwrittenWord++;
+    else observations.otherWord++;
+    reads.push({ ...observed, publicationsObserved: publicationCounts.get(ea) ?? 0, priorWrite: write ? format(write) : null,
+      priorPublication: publication ? format(publication) : null });
+  }
+  return { records: events.length, matches: reads.length, observations, reads: reads.slice(-Math.max(1, opts.top)) };
+}
+
 function summarizeDescriptorTimeline(data, result, opts) {
   let timeline = result.shutdown?.descriptorTimeline ?? result.spuDispatchProfile?.descriptorTimeline ?? result.descriptorTimeline;
   if (!timeline?.length) {
@@ -187,22 +216,7 @@ function summarizeDescriptorTimeline(data, result, opts) {
     ...(sourceEa ? { sourceEa: hex(sourceEa), sourceWord: hex(sourceWord) } : {}),
   });
   if (opts.descriptorGetPc !== undefined) {
-    const priorWrites = new Map();
-    const priorPublications = new Map();
-    const reads = [];
-    for (const event of [...timeline].sort((a, b) => a.seq - b.seq)) {
-      const { ea, kind, pc } = event;
-      if (kind === "publish") priorPublications.set(ea, event);
-      if (kind === "publish" || kind === "put") priorWrites.set(ea, event);
-      if (kind !== "get" || pc !== opts.descriptorGetPc) continue;
-      const observed = format(event);
-      if (filter && !filter.test(JSON.stringify(observed))) continue;
-      const write = priorWrites.get(ea);
-      const publication = priorPublications.get(ea);
-      reads.push({ ...observed, priorWrite: write ? format(write) : null,
-        priorPublication: publication ? format(publication) : null });
-    }
-    return { records: timeline.length, matches: reads.length, reads: reads.slice(-Math.max(1, opts.top)) };
+    return pairDescriptorReads([...timeline].sort((a, b) => a.seq - b.seq), opts, format);
   }
   const matches = timeline.map(format).filter(event => !filter || filter.test(JSON.stringify(event)));
   return { records: timeline.length, matches: matches.length, events: matches.slice(-Math.max(1, opts.top)) };
@@ -842,19 +856,30 @@ if (opts.nativeDmaTimeline) {
 
   const search = opts.search ? new RegExp(opts.search, "i") : null;
   let flipIndex = 0;
-  const matched = records.filter(record => {
-    if (reference) {
+  if (reference) {
+    for (const record of records) {
       while (flipIndex < flips.length && flips[flipIndex].monotonicUs < record.monotonicUs) flipIndex++;
       record.endingFlip = flips[flipIndex]?.emuFlipId ?? null;
-      if (record.endingFlip === null || record.endingFlip < opts.gameplayStartFlip || record.endingFlip > opts.gameplayEndFlip) {
-        return false;
-      }
     }
-    return !search || search.test(JSON.stringify(record));
+  }
+  const inWindow = record => !reference || (record.endingFlip !== null &&
+    record.endingFlip >= opts.gameplayStartFlip && record.endingFlip <= opts.gameplayEndFlip);
+  let output;
+  if (opts.descriptorGetPc !== undefined) {
+    const events = records.map(record => ({
+      kind: record.direction.toLowerCase(), ea: Number(record.ea), pc: Number(record.pc), word: Number(record.word),
+      endingFlip: record.endingFlip, record,
+    }));
+    output = pairDescriptorReads(events, opts, ({ record }) => record, inWindow);
+  } else {
+    const matched = records.filter(record => inWindow(record) && (!search || search.test(JSON.stringify(record))));
+    const words = {};
+    for (const { word } of matched) words[word] = (words[word] ?? 0) + 1;
+    output = { records: records.length, matches: matched.length, words, events: matched.slice(-opts.top) };
+  }
+  await new Promise((resolve, reject) => {
+    process.stdout.write(JSON.stringify(output, null, 2) + "\n", error => error ? reject(error) : resolve());
   });
-  const words = {};
-  for (const { word } of matched) words[word] = (words[word] ?? 0) + 1;
-  console.log(JSON.stringify({ records: records.length, matches: matched.length, words, events: matched.slice(-opts.top) }, null, 2));
   process.exit(0);
 }
 
