@@ -21,6 +21,8 @@
 #include "PPUInterpreter.h"
 #include "PPUAnalyser.h"
 #include "PPUFirmwareScope.h"
+#include "Modules/FiberContext.h"
+#include "Utilities/FiberFirmwareAbi.h"
 #include "PPUModule.h"
 #include "PPUDisAsm.h"
 #include "SPURecompiler.h"
@@ -2201,6 +2203,51 @@ bool ppu_web_stage_hle_transfer(ppu_thread& ppu, u32 continuation)
 
 extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32 return_pc)
 {
+	using namespace fiber_firmware_abi;
+	if (!(target_pc & 0x80000000u) &&
+		(fnid == context_save_operation || fnid == context_restore_operation)) [[unlikely]]
+	{
+		if (ppu.state.load())
+			return 0;
+		const u64 aligned = (ppu.gpr[3] + 15) & ~u64{15};
+		saved_context context{};
+		if (!aligned || aligned > (1ull << 32) - sizeof(context))
+			return 0;
+		const auto address = static_cast<u32>(aligned);
+		if (fnid == context_save_operation)
+		{
+			if (!vm::check_addr(address, vm::page_writable, sizeof(context)))
+				return 0;
+			context.save(ppu);
+			// The firmware leaves the reserved slot alone.
+			constexpr u32 after_reserved = offsetof(saved_context, gpr);
+			if (!vm::try_access(address, &context, offsetof(saved_context, reserved), true) ||
+				!vm::try_access(address + after_reserved, reinterpret_cast<u8*>(&context) + after_reserved,
+					sizeof(context) - after_reserved, true))
+				return 0;
+			ppu.gpr[0] = ppu.vrsave;
+			for (u32 i = 0; i < 4; ++i)
+				ppu.gpr[4 + i] = aligned + 464 + 16 * i;
+			ppu.gpr[3] = 0;
+		}
+		else
+		{
+			if (!vm::try_access(address, &context, sizeof(context), false))
+				return 0;
+			const u64 value = ppu.gpr[4];
+			context.restore(ppu);
+			ppu.gpr[0] = 0 - value;
+			for (u32 i = 0; i < 4; ++i)
+				ppu.gpr[5 + i] = aligned + 464 + 16 * i;
+			ppu.gpr[3] = value ? value : 1;
+			ppu.xer.ca = false;
+		}
+		if (profile_imports.load(std::memory_order_relaxed))
+			if (auto* sample = sample_import(fnid))
+				sample->hle.fetch_add(1, std::memory_order_relaxed);
+		ppu.cia = static_cast<u32>(ppu.lr) & ~3u;
+		return ppu.cia;
+	}
 	auto& entry = tl_ppu_hle_target_cache[((target_pc >> 2) ^ (fnid * 2654435761u)) & 2047];
 	const auto state = ppu.state.load();
 	if (!target_pc || state) [[unlikely]]

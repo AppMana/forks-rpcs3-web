@@ -8,6 +8,7 @@
 #include "Emu/Cell/PPUTranslator.h"
 #include "Emu/Cell/lv2/sys_sync.h"
 #include "Utilities/File.h"
+#include "Utilities/FiberFirmwareAbi.h"
 #include "Utilities/JIT.h"
 
 #include "llvm/IR/Constants.h"
@@ -758,6 +759,12 @@ namespace ps3recomp
 				const auto function = functions.find(symbol.fnid);
 				if (function != functions.end() && (function->second.flags & ppu_web_aot_hle_flags))
 					hle_exports.try_emplace(symbol.entry_pc, symbol.fnid);
+			}
+			if (desc.sha1_hex == fiber_firmware_abi::sha1 && !desc.segments.empty())
+			{
+				const auto text = desc.segments.front().vaddr;
+				hle_exports.emplace(text + fiber_firmware_abi::context_save, fiber_firmware_abi::context_save_operation);
+				hle_exports.emplace(text + fiber_firmware_abi::context_restore, fiber_firmware_abi::context_restore_operation);
 			}
 		}
 		std::vector<BlockPlanEntry> all_blocks;

@@ -66,6 +66,10 @@ export function rankImportCalls(modules, profile, { search, top }) {
     }
   }
   const rows = profile.calls.map(call => {
+    if (call.fnid === 0xf1be0001 || call.fnid === 0xf1be0002) {
+      const operation = call.fnid === 0xf1be0001 ? "SaveFiberContext" : "RestoreFiberContext";
+      return { ...call, candidates: ["cellFiber." + operation], audit: { operation, coverage: "hle" } };
+    }
     const entries = [...(symbols.get(call.fnid)?.values() ?? [])];
     const candidates = entries.map(({ module, name }) => [module, name].filter(Boolean).join("."));
     return { ...call, candidates, ...(entries.length === 1 && { audit: firmwareOperation(entries[0]) }) };
