@@ -2679,6 +2679,12 @@ s32 _spurs::add_workload(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, vm::ptr<u32>
 	ensure((res_wkl <= 31));
 	vm::light_op<true>(spurs->sysSrvMsgUpdateWorkload, [](atomic_t<u8>& v){ v.release(0xff); });
 	vm::light_op<true>(spurs->sysSrvMessage, [](atomic_t<u8>& v){ v.release(0xff); });
+	if (initial.owner_id)
+	{
+		// Resource-backed constructors used to process the wait state when
+		// registering their exception handler after workload creation.
+		static_cast<void>(ppu.test_stopped());
+	}
 	return CELL_OK;
 }
 
