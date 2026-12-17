@@ -144,6 +144,7 @@ function parseArgs(argv) {
     else if (a === "--verify-mlaa-bundle" && argv[i + 1]) opts.mlaaVerifyBundle = path.resolve(argv[++i]);
     else if (a === "--capture-mlaa-framebuffer" && argv[i + 1]) opts.mlaaFramebufferCapture = path.resolve(argv[++i]);
     else if (a === "--mlaa-capture-start" && argv[i + 1]) opts.mlaaCaptureStart = Number(argv[++i]);
+    else if (a === "--mlaa-sync-spu-capture") opts.mlaaSyncSpuCapture = true;
     else if (a === "--no-spurs-job-chain-hle") opts.spursJobChainHle = false;
     else if (a === "--no-fiber-context-hle") opts.fiberContextHle = false;
     else if (a === "--spu-single-block") opts.spuSingleBlock = true;
@@ -215,6 +216,10 @@ function parseArgs(argv) {
     if (!Number.isInteger(opts.mlaaCaptureStart) || opts.mlaaCaptureStart < 0 || opts.mlaaCaptureStart > 0xffffffff) {
       throw new Error("--mlaa-capture-start must be an unsigned frame number");
     }
+  }
+  if (opts.mlaaSyncSpuCapture && (!opts.mlaaFramebufferCapture || !opts.captureSpuDmaPath || !opts.captureSpuCall ||
+    opts.watchSpuLs === undefined || opts.captureSpuDmaOpcode === undefined)) {
+    throw new Error("--mlaa-sync-spu-capture requires paired framebuffer and SPU call capture options");
   }
   if (opts.gameplayWindow && opts.completion !== "frame") throw new Error("--gameplay-window requires frame completion");
   const watchedFaultAddresses = opts.watchSpuFaultEas;
@@ -513,6 +518,7 @@ async function main() {
       spuMlaaMode: bundleOptions.spuMlaaMode,
       mlaaVerifyBundle: mlaaBundleUrl ? new URL(mlaaBundleUrl, originUrl).href : undefined,
       mlaaCaptureStart: opts.mlaaCaptureStart,
+      mlaaSyncSpuCapture: opts.mlaaSyncSpuCapture,
       spursJobChainHle: opts.spursJobChainHle,
       fiberContextHle: opts.fiberContextHle,
       spuSingleBlock: opts.spuSingleBlock,
@@ -811,6 +817,9 @@ async function main() {
       } else {
         mlaaError = "No paired MLAA framebuffer transfers were captured";
       }
+    }
+    if (opts.mlaaSyncSpuCapture && shutdown?.spuDmaCapture?.bytes?.byteLength !== 2 * 0x40000) {
+      mlaaError ??= "No paired SPU call was captured with the MLAA framebuffer";
     }
     if (opts.mlaaVerifyBundle) {
       report.mlaaVerification = shutdown?.mlaaVerification ?? null;
