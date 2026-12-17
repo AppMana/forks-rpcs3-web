@@ -142,6 +142,7 @@ function parseArgs(argv) {
     else if (a === "--no-spu-execution-slices") opts.spuExecutionSlices = false;
     else if (a === "--spu-mlaa-mode" && argv[i + 1]) opts.spuMlaaMode = argv[++i];
     else if (a === "--no-spurs-job-chain-hle") opts.spursJobChainHle = false;
+    else if (a === "--no-fiber-context-hle") opts.fiberContextHle = false;
     else if (a === "--spu-single-block") opts.spuSingleBlock = true;
     else if (a === "--spu-wgsl-min-prefix" && argv[i + 1] !== undefined) opts.spuWgslMinPrefix = Number(argv[++i]);
     else if (a === "--spu-profile-start-flip" && argv[i + 1] !== undefined) {
@@ -497,6 +498,7 @@ async function main() {
       spuExecutionSlices: opts.spuExecutionSlices,
       spuMlaaMode: bundleOptions.spuMlaaMode,
       spursJobChainHle: opts.spursJobChainHle,
+      fiberContextHle: opts.fiberContextHle,
       spuSingleBlock: opts.spuSingleBlock,
       spuWgslMinPrefix: opts.spuWgslMinPrefix,
       spuProfileStartFlip: opts.spuProfileStartFlip,
@@ -696,6 +698,7 @@ async function main() {
       spursTasksetHleCreations: lastFrameResult.spursTasksetHleCreations,
       spursTasksetAttributeHleCreations: lastFrameResult.spursTasksetAttributeHleCreations,
       spursJobChainHleCreations: lastFrameResult.spursJobChainHleCreations,
+      fiberContextHle: lastFrameResult.fiberContextHle,
       spursHleInitializations: lastFrameResult.spursHleInitializations,
       spursHleFinalizations: lastFrameResult.spursHleFinalizations,
       spuAotDispatchesTotal: lastFrameResult.spuAotTable?.dispatches,
@@ -774,6 +777,10 @@ async function main() {
         strictAotError = `Strict AOT verification failed (${errors.join(", ")})`;
         report.ok = false;
       }
+    }
+    if (opts.fiberContextHle === false && report.fiberContextHle !== 0) {
+      strictAotError = [strictAotError, "The core did not disable Cell Fiber context HLE"].filter(Boolean).join(". ");
+      report.ok = false;
     }
     if (opts.directRenderer) {
       report.webgpu.validationError = gpuError ?? null;

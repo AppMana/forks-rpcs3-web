@@ -28,7 +28,7 @@ const replayKeys = [
   "PPU_RETURN_DISPATCH", "PPU_INLINE_WRITES",
   "SPU_AOT_BUNDLE", "SPU_AOT_REGIONS", "SPU_DISPATCH_CACHE", "SPU_EXECUTION_SLICES", "SPU_WGSL", "SPU_WGSL_MIN_PREFIX",
   "SPU_SINGLE_BLOCK",
-  "ACCURATE_SPU_DMA", "SPU_MLAA_MODE", "SPURS_JOB_CHAIN_HLE", "DIRECT_RENDERER",
+  "ACCURATE_SPU_DMA", "SPU_MLAA_MODE", "SPURS_JOB_CHAIN_HLE", "FIBER_CONTEXT_HLE", "DIRECT_RENDERER",
   "DIRECT_BIND_CACHE", "DIRECT_SUBMIT_DRAWS", "PRESENTATION_YIELD", "CLOCK_SCALE", "RESOLUTION_SCALE",
 ].map((key) => `RPCS3_${key}`);
 const probe = process.argv.includes("--probe");
@@ -235,7 +235,9 @@ const inputEntriesDue = replayInputs?.filter(({ frame }) => frame < finalReplayF
 const inputEntriesApplied = list.at(-1)?.padScheduleApplied ?? null;
 const replayInputVerified = inputEntriesDue === 0 || inputEntriesApplied >= inputEntriesDue;
 const verifiedSpursControl = env.RPCS3_SPURS_JOB_CHAIN_HLE !== "0" || spursJobChainHleCreations === 0;
-const runtimeOk = code === 0 && verifiedSpursControl && replayInputVerified &&
+const fiberContextHle = list.at(-1)?.fiberContextHle ?? null;
+const verifiedFiberControl = env.RPCS3_FIBER_CONTEXT_HLE !== "0" || fiberContextHle === 0;
+const runtimeOk = code === 0 && verifiedSpursControl && verifiedFiberControl && replayInputVerified &&
   (env.RPCS3_STRICT_AOT !== "1" || strictAotVerified) && (env.RPCS3_SAVE_STATE !== "1" || saved);
 const wallMs = Math.round(performance.now() - startedAt);
 const sampleReadyMs = lastGameplay ? Math.round(lastGameplay.hostTimeMs - performance.timeOrigin - startedAt) : undefined;
@@ -305,6 +307,7 @@ const summary = {
   droppedPackets,
   stoppedCleanly,
   spuDispatchProfile: report.result?.spuDispatchProfile ?? null,
+  fiberContextHle,
   descriptorTimeline: report.result?.shutdown?.descriptorTimeline,
   accurateSpuDma: env.RPCS3_ACCURATE_SPU_DMA === undefined ? null : env.RPCS3_ACCURATE_SPU_DMA === "1",
   spuAotRegions: env.RPCS3_SPU_AOT_REGIONS !== "0",

@@ -449,6 +449,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       spuWgsl: options.spuWgsl === true,
       spuMlaaMode: options.spuMlaaMode,
       spursJobChainHle: options.spursJobChainHle,
+      fiberContextHle: options.fiberContextHle,
       spuSingleBlock: options.spuSingleBlock,
       spuAotRegions: options.spuAotRegions,
       spuWgslMinPrefix: options.spuWgslMinPrefix,

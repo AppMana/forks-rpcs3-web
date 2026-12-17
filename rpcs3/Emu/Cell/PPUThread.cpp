@@ -2169,6 +2169,7 @@ static void ppu_far_jump(ppu_thread& ppu, ppu_opcode_t, be_t<u32>* this_op, ppu_
 namespace
 {
 	struct ppu_web_hle_transfer_scope;
+	atomic_t<bool> fiber_context_hle{true};
 	thread_local ppu_web_hle_transfer_scope* current_hle_transfer = nullptr;
 
 	struct ppu_web_hle_transfer_scope
@@ -2192,6 +2193,16 @@ namespace
 	};
 }
 
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_fiber_context_hle(u32 enabled)
+{
+	fiber_context_hle.release(enabled != 0);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_fiber_context_hle_enabled()
+{
+	return fiber_context_hle.load();
+}
+
 bool ppu_web_stage_hle_transfer(ppu_thread& ppu, u32 continuation)
 {
 	if (!current_hle_transfer || current_hle_transfer->thread != &ppu || !continuation ||
@@ -2207,7 +2218,7 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 	if (!(target_pc & 0x80000000u) &&
 		(fnid == context_save_operation || fnid == context_restore_operation)) [[unlikely]]
 	{
-		if (ppu.state.load())
+		if (!fiber_context_hle.load() || ppu.state.load())
 			return 0;
 		const u64 aligned = (ppu.gpr[3] + 15) & ~u64{15};
 		saved_context context{};
