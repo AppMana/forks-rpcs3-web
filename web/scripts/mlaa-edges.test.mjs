@@ -266,8 +266,11 @@ async function assertCapturedSpuLeaf(entry, capturePath) {
   const state = new Uint32Array(SPU_LEAF_STATE_BYTES / 4);
   const registerWords = 512;
   const image = state.subarray(registerWords, -4);
+  assert.equal(snapshots.byteLength, 2 * image.byteLength, "paired local-store snapshots");
+  assert.equal(registers.byteLength, 2 * registerWords * 4, "paired register snapshots");
   for (let i = 0; i < registerWords; i++) state[i] = registers.readUInt32LE((i ^ 3) * 4);
   for (let i = 0; i < image.length; i++) image[i] = snapshots.readUInt32BE(i * 4);
+  const returnPc = state[0] & 0x3fffc;
 
   const gpu = create(["backend=vulkan"]);
   const adapter = await gpu.requestAdapter();
@@ -285,6 +288,8 @@ async function assertCapturedSpuLeaf(entry, capturePath) {
     device.queue.submit([encoder.finish()]);
     await readback.mapAsync(globals.GPUMapMode.READ);
     const actual = new Uint32Array(readback.getMappedRange());
+    assert.equal(actual.at(-3), 0, "SPU leaf status");
+    assert.equal(actual.at(-4), returnPc, "SPU leaf return PC");
     for (let i = 0; i < registerWords; i++) {
       assert.equal(actual[i], registers.readUInt32LE((registerWords + (i ^ 3)) * 4), `r${i >> 2} lane ${i & 3}`);
     }
@@ -302,6 +307,15 @@ test("the AOT WGSL transpose reproduces captured SPU registers and local store",
 const interpolationCapturePath = process.env.RPCS3_TEST_SPU_INTERPOLATION_CAPTURE;
 test("the AOT WGSL interpolation reproduces captured SPU registers and local store", { skip: !interpolationCapturePath },
   () => assertCapturedSpuLeaf(0x7b28, interpolationCapturePath));
+
+const leafCapturePath = process.env.RPCS3_TEST_SPU_LEAF_CAPTURE;
+test("the AOT WGSL leaf reproduces a captured SPU call", { skip: !leafCapturePath }, async () => {
+  const entryArg = process.env.RPCS3_TEST_SPU_LEAF_ENTRY;
+  const entry = Number(entryArg);
+  assert.ok(entryArg && Number.isInteger(entry) && entry >= 0 && entry < 0x40000 && entry % 4 === 0,
+    "RPCS3_TEST_SPU_LEAF_ENTRY must specify an aligned local-store address");
+  await assertCapturedSpuLeaf(entry, leafCapturePath);
+});
 
 const transposeReference = process.env.RPCS3_TEST_MLAA_TRANSPOSE_WASM;
 const transposeImage = process.env.RPCS3_TEST_MLAA_TRANSPOSE_LS;
