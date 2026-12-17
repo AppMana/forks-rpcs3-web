@@ -39,10 +39,14 @@
 ### Pick and implement a firmware operation
 
 1. Start with a cold interactive 3D profile. For each expensive frame, trace the waiting consumer to the producer that releases it. Attribute work to firmware, embedded SDK code, game code or the host. Rank operations by time they can remove from the frame, including p95/p99 stalls. A DMA sample or guest PC alone cannot establish ownership.
-2. Start with the SPURS taskset transfer routine in `libsre`, then the kernel2 workload loader (profile in commit `0fe2051e0`). Inspect `rpcs3/Emu/Cell/Modules/cellSpurs.cpp` and `cellSpursSpu.cpp`, including `spursDma` and tag completion helpers. Confirm which paths actually run. If transfer time is mostly waiting for work, move up to job dispatch, scheduling and completion. Reorder candidates when a new profile warrants it.
+2. Start with the SPURS job manager, kernel scheduling, taskset dispatch and system service as a whole. Recover operations such as submit, select, run, wait and retire before instruction lowering. Preserve game jobs on offline AOT. Then address fiber scheduling, LV2 synchronization, GCM shared state and RSX batch submission in measured order. Include statically linked SDK routines when identity and semantics are verified. Do not assume a PPU import eliminates the SPU policy behind it.
 3. Define the operation's inputs, outputs, errors, shared state and synchronization from the guest implementation and normal RPCS3. Implement the complete operation at the highest verified boundary. For SPURS, preserve descriptor ownership, local store, transfer order, tags, fences, signals and wakeups. For GCM, migrate shared mapping and FIFO state together with the APIs that read and write it.
 4. Bind by verified module/export or SDK program identity and ABI. Keep unsupported variants on offline guest AOT. Never patch generated outputs, special-case game addresses or input values, invent successful returns, skip jobs or introduce runtime compilation. Use WebGPU for substantial parallel operations, accounting for staging, synchronization and readback.
 5. Prove the call was replaced. Check the link result, count actual HLE calls and remaining guest executions, and compare outputs and side effects against guest AOT with the HLE disabled. Add regression tests for normal, boundary, error and concurrency cases. Record any remaining guest dependencies and the next missing behavior.
+
+### Audit before activating a provider
+
+Run `node web/scripts/query-profile.mjs <link-report.json> --importer EBOOT --top 5`. Compare binding counts with downstream dependencies and actual execution. Unverified HLE needs an audit. Inspect stubs, ignored errors, missing wakeups, disabled registrations, partial state writes, resource ownership and calls back into firmware. Audit the affected ABI across PPU, SPU and RSX together. Keep incomplete paths disabled until differential tests pass. Recheck the first divergent job if the cold and restored workloads differ.
 
 ### Keep correctness investigations focused
 

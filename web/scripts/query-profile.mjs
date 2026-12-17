@@ -32,6 +32,7 @@
 //   node web/scripts/query-profile.mjs native.log --native-dma-timeline --state-reference native-flips.json --gameplay-start-flip 4601
 //   node web/scripts/query-profile.mjs capture.ls --spu-call
 import fs from "node:fs";
+import { firmwareOperation } from "./firmware-operations.mjs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import {
@@ -696,6 +697,9 @@ function analyzeTraceJson(data, opts) {
 function summarizeLinkReport(report, opts) {
   const search = opts.search && new RegExp(opts.search, "i");
   const counts = { hle: 0, "hle-with-firmware-resources": 0, "guest-aot": 0, "runtime-binding": 0, unresolved: 0 };
+  const coverage = {};
+  const dependencies = {};
+  let incompleteImplementations = 0;
   if (opts.linkPolicy && !Object.hasOwn(counts, opts.linkPolicy)) {
     throw new Error(`Unknown AOT link policy: ${opts.linkPolicy}`);
   }
@@ -713,8 +717,12 @@ function summarizeLinkReport(report, opts) {
       seen.add(key);
       if (!Object.hasOwn(counts, policy)) throw new Error(`Unknown AOT link policy for ${module}:${fnid}: ${policy}`);
       counts[policy]++;
+      const audit = firmwareOperation({ module, fnid, name, policy, providers });
+      coverage[audit.coverage] = (coverage[audit.coverage] ?? 0) + 1;
+      if (audit.dependency) dependencies[audit.dependency] = (dependencies[audit.dependency] ?? 0) + 1;
+      if (audit.incompleteImplementation) incompleteImplementations++;
       if ((search || opts.importer || opts.linkPolicy) && matches.length < opts.top) {
-        matches.push({ module, fnid, name, policy, importer, ...(providers?.length ? { providers } : {}) });
+        matches.push({ module, fnid, name, policy, importer, audit, ...(providers?.length ? { providers } : {}) });
       }
       if (policy !== "hle" && policy !== "hle-with-firmware-resources") {
         const entry = remaining.get(module) ?? { module, guestAot: 0, runtimeBinding: 0, unresolved: 0 };
@@ -728,6 +736,7 @@ function summarizeLinkReport(report, opts) {
   const total = ({ guestAot, runtimeBinding, unresolved }) => guestAot + runtimeBinding + unresolved;
   return {
     type: "rpcs3-aot-link-report",
+    coverage, dependencies, incompleteImplementations,
     distinctSymbols: seen.size,
     counts,
     ...(search || opts.importer || opts.linkPolicy ? { matches } : {}),

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { firmwareOperation } from "./firmware-operations.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -204,6 +205,7 @@ function writeLinkReport(modules, registeredHle, guestProviders) {
       } else {
         entry.policy = registeredHle.has(symbol) ? "runtime-binding" : "unresolved";
       }
+      entry.audit = firmwareOperation(entry);
     }
   }
   mkdirSync(output, { recursive: true });
