@@ -179,6 +179,7 @@ async function captureDispatch(expectedVerdict = "", timeoutMs = 30_000) {
     dispatchLines,
     verdict,
     expectedVerdict,
+    fiberContextHle: module._rpcs3_web_fiber_context_hle_enabled?.(),
     spursHleInitializations: module._rpcs3_web_spurs_hle_initializations?.(),
     spursHleFinalizations: module._rpcs3_web_spurs_hle_finalizations?.(),
     ppuInstructions,

@@ -687,7 +687,8 @@ s64 cellFiberPpuCreateFiber([[maybe_unused]] ppu_thread& ppu, vm::ptr<CellFiberP
 		std::memset(context.name, 0, sizeof(context.name));
 		std::memcpy(context.name, options.name, strnlen(options.name, sizeof(context.name) - 1));
 
-		std::array<be_t<u32>, 4> guard{0xdeadbeef, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef};
+		// The verified libfiber image uses 0xdeadbeaf for all four guard words.
+		std::array<be_t<u32>, 4> guard{0xdeadbeaf, 0xdeadbeaf, 0xdeadbeaf, 0xdeadbeaf};
 		if (!vm::try_access(eaStack.addr(), guard.data(), sizeof(guard), true) ||
 			!vm::try_access(fiber_addr, &record, sizeof(record), true))
 			return finish(static_cast<s32>(CELL_EFAULT));

@@ -407,7 +407,10 @@ void fixture_main(void)
 	const u32 record_entry[] = {(u32)record_descriptor[0], (u32)record_descriptor[1]};
 	check("RPCS3-DISPATCH/1 FAIL create-first-ready-fiber\n",
 		fiber_create(running_scheduler, exiting_fiber, record_entry, 1, 2, exiting_stack, sizeof(exiting_stack), NULL), 0);
-	check("RPCS3-DISPATCH/1 FAIL initialize-stack-guard\n", exiting_stack[0] == 0xde && exiting_stack[15] == 0xef, 1);
+	for (unsigned i = 0; i < 16; i += 4)
+		check("RPCS3-DISPATCH/1 FAIL initialize-stack-guard\n",
+			exiting_stack[i] == 0xde && exiting_stack[i + 1] == 0xad &&
+			exiting_stack[i + 2] == 0xbe && exiting_stack[i + 3] == 0xaf, 1);
 	check("RPCS3-DISPATCH/1 FAIL create-second-ready-fiber\n",
 		fiber_create(running_scheduler, joining_fiber, record_entry, 2, 2, joining_stack, sizeof(joining_stack), NULL), 0);
 	check("RPCS3-DISPATCH/1 FAIL create-higher-priority-fiber\n",
