@@ -715,15 +715,22 @@ error_code cellPadGetData(u32 port_no, vm::ptr<CellPadData> data)
 	std::lock_guard lock(pad::g_pad_mutex);
 
 	auto& config = g_fxo->get<pad_info>();
+	const auto delivery_sequence = port_no == 0 ? injected_pad::delivery_sequence() : std::nullopt;
+	const auto unavailable = [&](error_code result)
+	{
+		if (delivery_sequence)
+			injected_pad::record_delivery(*delivery_sequence, nullptr);
+		return result;
+	};
 
 	if (!config.max_connect)
-		return CELL_PAD_ERROR_UNINITIALIZED;
+		return unavailable(CELL_PAD_ERROR_UNINITIALIZED);
 
 	if (port_no >= CELL_MAX_PADS || !data)
 		return CELL_PAD_ERROR_INVALID_PARAMETER;
 
 	if (port_no >= config.get_max_connect())
-		return CELL_PAD_ERROR_NO_DEVICE;
+		return unavailable(CELL_PAD_ERROR_NO_DEVICE);
 
 	const auto handler = pad::get_pad_thread();
 	sync_injected_pad_if_active(handler);
@@ -731,9 +738,11 @@ error_code cellPadGetData(u32 port_no, vm::ptr<CellPadData> data)
 	const auto& pad = pads[port_no];
 
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
-		return not_an_error(CELL_PAD_ERROR_NO_DEVICE);
+		return unavailable(not_an_error(CELL_PAD_ERROR_NO_DEVICE));
 
 	pad_get_data(port_no, data.get_ptr());
+	if (delivery_sequence)
+		injected_pad::record_delivery(*delivery_sequence, data.get_ptr());
 
 	if (g_cfg.io.pad_debug_overlay && !g_cfg.video.debug_overlay && port_no == 0)
 	{

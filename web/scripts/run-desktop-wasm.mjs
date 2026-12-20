@@ -605,6 +605,7 @@ async function main() {
       clockScale: bundleOptions.clockScale,
       accurateSpuDma: bundleOptions.accurateSpuDma,
       inputTrace,
+      tracePadDelivery: process.env.RPCS3_TRACE_PAD_DELIVERY === "1",
       tracePc: opts.tracePc,
       watchAddress: opts.watchAddress,
       watchTocThread: opts.watchTocThread,
@@ -885,6 +886,7 @@ async function main() {
     report.shutdown = {
       stoppedCleanly: shutdown?.stoppedCleanly === true,
       stopMs: shutdown?.stopMs,
+      padDelivery: shutdown?.padDelivery,
       descriptorTimeline: shutdown?.descriptorTimeline,
       savestatePath: shutdown?.savestatePath,
       savestateBytes: shutdown?.savestateBytes,

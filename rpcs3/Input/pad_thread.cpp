@@ -1,6 +1,9 @@
 #include "stdafx.h"
 #include "pad_thread.h"
 #include "product_info.h"
+#ifdef RPCS3_WEB
+#include <emscripten.h>
+#endif
 #ifndef RPCS3_WEB
 #include "ds3_pad_handler.h"
 #include "ds4_pad_handler.h"
@@ -109,16 +112,98 @@ namespace injected_pad
 	static std::atomic<u32> s_frame{0};
 	static std::atomic<bool> s_replaying{false};
 	static std::atomic<u32> s_applied{0};
+	struct delivery_sample
+	{
+		scheduled_state requested;
+		u32 applied_frame;
+		u32 sequence;
+		u32 unavailable = 0;
+		u32 unchanged = 0;
+		u32 reports = 0;
+		std::optional<scheduled_state> first_report;
+	};
+	static std::atomic<bool> s_trace_delivery{false};
+	static std::vector<delivery_sample> s_deliveries;
 
 	bool replaying() { return s_replaying.load(std::memory_order_acquire); }
 	u32 applied() { return s_applied.load(std::memory_order_relaxed); }
 	u32 frame() { return s_frame.load(std::memory_order_relaxed); }
 	u32 sequence() { return s_sequence.load(std::memory_order_acquire); }
+	void enable_delivery_trace(bool enabled)
+	{
+		std::lock_guard lock(s_schedule_mutex);
+		s_deliveries.clear();
+		s_trace_delivery.store(enabled, std::memory_order_relaxed);
+	}
+
+	std::optional<u32> delivery_sequence()
+	{
+		if (!s_trace_delivery.load(std::memory_order_relaxed))
+			return {};
+
+		const u32 seq = sequence();
+		if (seq & 1)
+			return {};
+		return seq;
+	}
+
+	void record_delivery(u32 seq, const CellPadData* data)
+	{
+		std::lock_guard lock(s_schedule_mutex);
+		if (s_deliveries.empty() || s_deliveries.back().sequence != seq || sequence() != seq)
+			return;
+
+		auto& sample = s_deliveries.back();
+		if (!data)
+			sample.unavailable++;
+		else if (data->len <= CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y)
+			sample.unchanged++;
+		else
+		{
+			sample.reports++;
+			if (!sample.first_report)
+			{
+				sample.first_report = scheduled_state{frame(),
+					data->button[CELL_PAD_BTN_OFFSET_DIGITAL1], data->button[CELL_PAD_BTN_OFFSET_DIGITAL2],
+					data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X], data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y],
+					data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X], data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y]};
+			}
+		}
+	}
+
+	std::string delivery_report()
+	{
+		std::lock_guard lock(s_schedule_mutex);
+		std::string result = "[";
+		const auto append_state = [&](const scheduled_state& sample)
+		{
+			fmt::append(result, R"({"frame":%u,"digital1":%u,"digital2":%u,"leftX":%u,"leftY":%u,"rightX":%u,"rightY":%u})",
+				sample.frame, sample.digital1, sample.digital2, sample.left_x, sample.left_y, sample.right_x, sample.right_y);
+		};
+		const char* separator = "";
+		for (const auto& sample : s_deliveries)
+		{
+			fmt::append(result, R"(%s{"appliedFrame":%u,"unavailable":%u,"unchanged":%u,"reports":%u,"requested":)",
+				separator, sample.applied_frame, sample.unavailable, sample.unchanged, sample.reports);
+			append_state(sample.requested);
+			if (sample.first_report)
+			{
+				result += R"(,"firstReport":)";
+				append_state(*sample.first_report);
+			}
+			result += '}';
+			separator = ",";
+		}
+		result += ']';
+		return result;
+	}
+
 	void reset_frame()
 	{
 		std::lock_guard lock(s_schedule_mutex);
 		s_frame.store(0, std::memory_order_relaxed);
 		s_cursor = 0;
+		s_deliveries.clear();
 		s_applied.store(0, std::memory_order_relaxed);
 	}
 
@@ -126,6 +211,7 @@ namespace injected_pad
 	{
 		std::lock_guard lock(s_schedule_mutex);
 		s_schedule.clear();
+		s_deliveries.clear();
 		s_cursor = 0;
 		s_frame.store(0, std::memory_order_relaxed);
 		s_applied = 0;
@@ -151,6 +237,8 @@ namespace injected_pad
 		{
 			const auto& e = s_schedule[s_cursor++];
 			set_state(e.digital1, e.digital2, e.left_x, e.left_y, e.right_x, e.right_y);
+			if (s_trace_delivery.load(std::memory_order_relaxed))
+				s_deliveries.push_back({e, cur_frame, sequence()});
 			++s_applied;
 		}
 	}
@@ -183,6 +271,20 @@ namespace injected_pad
 		return result;
 	}
 }
+
+#ifdef RPCS3_WEB
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_trace_pad_delivery(u32 enabled)
+{
+	injected_pad::enable_delivery_trace(enabled != 0);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE const char* rpcs3_web_pad_delivery_report()
+{
+	thread_local std::string report;
+	report = injected_pad::delivery_report();
+	return report.c_str();
+}
+#endif
 
 class injected_pad_handler final : public PadHandlerBase
 {

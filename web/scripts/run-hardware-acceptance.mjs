@@ -64,6 +64,7 @@ import { calibrateCpuProfileClock, createWorkerProfiler, writeCpuProfiles } from
 //   RPCS3_MLAA_VERIFY_BUNDLE=/local-aot/mlaa.json   Compare the live framebuffer with the offline WebGPU pass
 //   RPCS3_MLAA_CAPTURE_START=N  Start looking for the paired transfers after N rendered frames
 //   RPCS3_INPUT_TRACE=/path/trace.json   frame-indexed pad states recorded on play.html
+//   RPCS3_TRACE_PAD_DELIVERY=1   record the first guest response to each scheduled input
 //   RPCS3_SAVE_STATE=1   Save the guest state at the end of a successful replay
 //   RPCS3_EXPORT_REPLAY_STATE=/path/checkpoint.SAVESTAT.zst   Export the input checkpoint from browser storage for desktop replay
 //   RPCS3_EXPORT_REPLAY_SOURCE=/opfs/path   Export a checkpoint dependency in place of the input checkpoint
@@ -341,6 +342,7 @@ const runOptions = {
   captureSpuPutTransition,
   debugAddresses: env.RPCS3_DEBUG_ADDRESSES ? env.RPCS3_DEBUG_ADDRESSES.split(",").map((value) => Number(value)) : [],
   readColorBuffers: env.RPCS3_READ_COLOR_BUFFERS === "1",
+  tracePadDelivery: env.RPCS3_TRACE_PAD_DELIVERY === "1",
   progressIntervalMs: 1_000,
 };
 // Same flags and rejection rule as playwright.gpu.config.ts / the GPU specs.

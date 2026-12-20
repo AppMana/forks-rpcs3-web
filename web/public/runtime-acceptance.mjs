@@ -512,6 +512,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       mlaaVerifyBundle: options.mlaaVerifyBundle,
       directSubmitDraws: options.directSubmitDraws,
       readColorBuffers: options.readColorBuffers,
+      tracePadDelivery: options.tracePadDelivery,
       captureSpuFault: options.captureSpuFault,
       packetTimeoutMs: options.packetTimeoutMs ?? Math.max(1_000, timeoutMs - 5_000),
       progressIntervalMs: options.progressIntervalMs,

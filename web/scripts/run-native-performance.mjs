@@ -46,6 +46,7 @@ if (perfFromFrame) {
 const inputTracePath = process.env.RPCS3_INPUT_TRACE && path.resolve(process.env.RPCS3_INPUT_TRACE);
 const inputEntries = inputTracePath ? JSON.parse(await readFile(inputTracePath, "utf8")).entries : [];
 if (inputTracePath) args.push("--input-trace", inputTracePath);
+if (process.env.RPCS3_TRACE_PAD_DELIVERY === "1") args.push("--trace-pad-delivery");
 const captureFrame = Number(process.env.RPCS3_CAPTURE_RSX_FRAME || 0);
 const stateFrame = process.env.RPCS3_STATE_PROBE_FRAME;
 if (stateFrame) args.push("--benchmark-state-frame", stateFrame, "--benchmark-state-addresses", process.env.RPCS3_DEBUG_ADDRESSES ?? "");

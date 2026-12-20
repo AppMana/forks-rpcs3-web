@@ -131,7 +131,7 @@ const url = process.env.RPCS3_WEB_URL || "https://rpcs3.appmana.com";
 const profile = process.env.RPCS3_CHROME_PROFILE || path.join(homedir(), ".cache", "rpcs3-web-chrome-profile");
 
 // Deterministic, frame-indexed intro skip. Cross (digital2 0x40) pulses through the
-// movie/menu; START (digital1 0x08) confirms the level. All pad fields are 0..255 so the
+// movie/menu; a single START (digital1 0x08) confirms the level. All pad fields are 0..255 so the
 // input protocol stays valid, and the whole trace is replayed on exact guest frames.
 const entries = [];
 const cross = 0x40;
@@ -144,7 +144,7 @@ for (let frame = 20; frame < 3000; frame += 90) {
 }
 entries.push(padAt(3300, start), padAt(3340));
 for (let frame = 3380; frame + 48 <= menuRetryUntil; frame += 90) {
-  entries.push(padAt(frame, start), padAt(frame + 8), padAt(frame + 40, 0, cross), padAt(frame + 48));
+  entries.push(padAt(frame + 40, 0, cross), padAt(frame + 48));
 }
 
 const tracePath = path.join(out, "trace.json");
@@ -311,6 +311,7 @@ const summary = {
   inputEntriesDue,
   inputEntriesApplied,
   replayInputVerified,
+  padDelivery: report.result?.shutdown?.padDelivery,
   gameplayFrames: gameplay.length,
   gameplayFlips,
   gameplayDraws: Math.round(gameplayDraws),

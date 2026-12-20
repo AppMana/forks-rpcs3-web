@@ -10,6 +10,7 @@
 
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <string>
 
@@ -132,6 +133,10 @@ namespace injected_pad
 	void clear_schedule();
 	void add_schedule(scheduled_state entry);
 	void advance_replay();
+	void enable_delivery_trace(bool enabled);
+	std::optional<u32> delivery_sequence();
+	void record_delivery(u32 sequence, const CellPadData* data);
+	std::string delivery_report();
 
 	void set_state(u32 digital1, u32 digital2, u32 left_x, u32 left_y, u32 right_x, u32 right_y);
 }

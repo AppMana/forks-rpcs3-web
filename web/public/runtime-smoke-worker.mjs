@@ -23,6 +23,7 @@ let watchSpuDmaAddress = 0;
 let watchSpuDmaLs;
 let descriptorTraceEnabled = false;
 let stateProbeEnabled = false;
+let padDeliveryTraceEnabled = false;
 
 function setSpuDmaWatch(armed) {
   if (watchSpuDmaLs !== undefined) module._rpcs3_web_set_spu_dma_watch_ls?.(armed ? watchSpuDmaLs : 0xffffffff);
@@ -887,6 +888,8 @@ scope.addEventListener("message", async (event) => {
         ? JSON.parse(module.ccall("rpcs3_web_state_probe_report", "string", [], [])) : undefined;
       const stoppedGuestFlip = stoppedCleanly && savestateBytes > 0
         ? module?._rpcs3_web_pad_schedule_frame?.() >>> 0 : 0;
+      const padDelivery = padDeliveryTraceEnabled && module
+        ? JSON.parse(module.ccall("rpcs3_web_pad_delivery_report", "string", [], [])) : undefined;
       const liveThreadNames = module ? module.ccall("rpcs3_web_live_thread_names", "string", [], []).split("\n").filter(Boolean) : [];
       const keepRuntime = event.data.keepRuntime === true && stoppedCleanly;
       if (!keepRuntime) module?.PThread?.terminateAllThreads();
@@ -898,6 +901,7 @@ scope.addEventListener("message", async (event) => {
         savestatePath,
         savestateBytes,
         savestateFlip: stoppedGuestFlip || undefined,
+        padDelivery,
         spuDmaCapture,
         descriptorTimeline,
         stateProbe,
@@ -1290,6 +1294,11 @@ scope.addEventListener("message", async (event) => {
       ...pendingScheduledInput.splice(0),
     ];
     module.ccall("rpcs3_web_pad_schedule_clear", null, [], []);
+    padDeliveryTraceEnabled = event.data.tracePadDelivery === true;
+    if (padDeliveryTraceEnabled && !module._rpcs3_web_trace_pad_delivery) {
+      throw new Error("This core does not support controller delivery tracing");
+    }
+    module._rpcs3_web_trace_pad_delivery?.(padDeliveryTraceEnabled ? 1 : 0);
     appendScheduledInput(scheduledInput);
     // Keep event-loop schedule updates queued while the guest boots. The boot
     // loop yields to this worker, so accepting a trace update here can race

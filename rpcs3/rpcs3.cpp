@@ -831,6 +831,7 @@ int run_rpcs3(int argc, char** argv)
 	parser.addOption(QCommandLineOption(arg_headless, "Run RPCS3 in headless mode."));
 	parser.addOption(QCommandLineOption(arg_no_gui, "Run RPCS3 without its GUI."));
 	parser.addOption(QCommandLineOption("input-trace", "Replay frame-indexed controller input.", "path"));
+	parser.addOption(QCommandLineOption("trace-pad-delivery", "Record controller reports returned to the guest during input replay."));
 	parser.addOption(QCommandLineOption("benchmark-duration", "Stop a benchmark after this many milliseconds.", "milliseconds"));
 	parser.addOption(QCommandLineOption("benchmark-capture-frame", "Request an RSX capture after this guest flip (pauses playback).", "frame"));
 	parser.addOption(QCommandLineOption("benchmark-state-frame", "Sample selected guest words at this flip.", "frame"));
@@ -880,6 +881,9 @@ int run_rpcs3(int argc, char** argv)
 	parser.addOption(QCommandLineOption("N/A", "Arguments after \"--\" are considered emulation arguments."));
 
 	parser.process(app->arguments());
+	const bool trace_pad_delivery = parser.isSet("trace-pad-delivery");
+	if (trace_pad_delivery)
+		injected_pad::enable_delivery_trace(true);
 	if (parser.isSet("input-trace"))
 	{
 		QFile input(parser.value("input-trace"));
@@ -956,7 +960,7 @@ int run_rpcs3(int argc, char** argv)
 		}
 		utils::frame_timing::start(capture_frame, state_frame, std::move(probe));
 		const auto output = parser.value("benchmark-report");
-		QObject::connect(app.data(), &QCoreApplication::aboutToQuit, [output, snapshot, state_frame]
+		QObject::connect(app.data(), &QCoreApplication::aboutToQuit, [output, snapshot, state_frame, trace_pad_delivery]
 		{
 			const auto batch = utils::frame_timing::drain();
 			QJsonArray frames;
@@ -967,6 +971,8 @@ int run_rpcs3(int argc, char** argv)
 			if (!file.open(QIODevice::WriteOnly)) { sys_log.error("Cannot write benchmark report"); return; }
 			QJsonObject report{{"schemaVersion", 2}, {"frames", frames}, {"dropped", static_cast<double>(batch.dropped)},
 				{"inputEntriesApplied", static_cast<double>(injected_pad::applied())}};
+			if (trace_pad_delivery)
+				report.insert("padDelivery", QJsonDocument::fromJson(QByteArray::fromStdString(injected_pad::delivery_report())).array());
 			if (state_frame)
 			{
 				const std::lock_guard lock(snapshot->mutex);
