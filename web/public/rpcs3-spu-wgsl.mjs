@@ -552,7 +552,7 @@ export function compileSpuBlockToWgsl(entryPc, lsWords, maxInstructions = 128, {
       } else {
         knownRegisters.delete(rt);
       }
-    } else if (op4 === 0x8 || op4 === 0xb || op4 === 0xc) {
+    } else if (op4 === 0x8 || op4 >= 0xb) {
       knownRegisters.delete(rt4);
       writtenRegister = rt4;
     } else if (op11 === 0x001 || op11 === 0x201 || op9 === 0x041 || op9 === 0x047

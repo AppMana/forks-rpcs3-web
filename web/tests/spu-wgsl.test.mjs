@@ -101,6 +101,13 @@ it("fuses entry-addressed loads only when the entire region preserves their addr
   words[0] = (0x1c << 24) | (16 << 14) | (3 << 7) | 3; // ai r3,r3,16
   const changedAddress = lift(0);
   expect(compileSpuRegionToWgsl(changedAddress, lift)).toBe(changedAddress);
+
+  for (const opcode of [0xd, 0xe, 0xf]) { // fnms, fma, fms
+    words[0] = (opcode << 28) | (3 << 21) | (5 << 14) | (4 << 7) | 1;
+    const floatingAddress = lift(0);
+    expect(floatingAddress.writtenRegisters).toEqual([3]);
+    expect(compileSpuRegionToWgsl(floatingAddress, lift)).toBe(floatingAddress);
+  }
 });
 
 it("rejects local-store writes to code in a WGSL block or fused continuation", () => {
