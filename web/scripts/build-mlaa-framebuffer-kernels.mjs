@@ -5,10 +5,13 @@ import { compileMlaaParallelPairingToWgsl, compileSpuLeafToWgsl } from "../publi
 const args = process.argv.slice(2);
 const collapseSelfLoops = !args.includes("--dispatch-loops");
 const diagnostics = args.includes("--pair-diagnostics");
-const [imagePath, output, pairWorkgroupSize] = args.filter(arg => arg !== "--dispatch-loops" && arg !== "--pair-diagnostics");
+const boundaryContexts = args.includes("--boundary-contexts");
+const [imagePath, output, pairWorkgroupSize] = args.filter(arg =>
+  arg !== "--dispatch-loops" && arg !== "--pair-diagnostics" && arg !== "--boundary-contexts");
 if (!imagePath || !output) {
-  throw new Error("usage: build-mlaa-framebuffer-kernels.mjs LOCAL_STORE OUTPUT.json [PAIR_WORKGROUP_SIZE] [--dispatch-loops] [--pair-diagnostics]");
+  throw new Error("usage: build-mlaa-framebuffer-kernels.mjs LOCAL_STORE OUTPUT.json [PAIR_WORKGROUP_SIZE] [--dispatch-loops] [--pair-diagnostics] [--boundary-contexts]");
 }
+if (diagnostics && boundaryContexts) throw new Error("Boundary contexts are incompatible with pair diagnostic buffers");
 const capture = await readFile(imagePath);
 if (capture.length !== 0x40000 && capture.length !== 0x80000) {
   throw new Error("expected a 256 KiB offline SPU image or paired entry/return capture");
@@ -43,5 +46,6 @@ const programHash = createHash("sha256")
   .digest("hex");
 await writeFile(output, JSON.stringify({
   version: 1, kind: "mlaa-framebuffer", programHash, kernels, constantsAddress, constants,
+  ...(boundaryContexts && { boundaryPairAxes: [0, 1] }),
 }) + "\n");
 console.log(`MLAA framebuffer bundle: ${Object.keys(kernels).length} kernels, ${constants.length} constant words`);

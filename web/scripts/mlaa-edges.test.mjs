@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { create, globals } from "webgpu";
-import { createMlaaBlendPass, createMlaaFramebufferDirection, createMlaaFramebufferDirections, createMlaaFramebufferPass, createMlaaSpanBlendBatch, createMlaaSpanCompactionPass, createMlaaSpuLeafPass, createMlaaSpuPairExportPass, createMlaaSpuPairingInputPass, createMlaaSpuRunInputPass, createMlaaSpuShapeInputPass, createMlaaSpuStripInputPass, createMlaaStripBatch, createMlaaSurfaceTransfer, MLAA_STRIP_EDGES_WGSL, MLAA_STRIP_RUNS_WGSL, MLAA_TRANSPOSE_TILE_WGSL, parseMlaaFramebufferKernels } from "../public/rpcs3-mlaa-wgsl.mjs";
+import { createMlaaBlendPass, createMlaaBoundaryPairContexts, createMlaaFramebufferDirection, createMlaaFramebufferDirections, createMlaaFramebufferPass, createMlaaSpanBlendBatch, createMlaaSpanCompactionPass, createMlaaSpuLeafPass, createMlaaSpuPairExportPass, createMlaaSpuPairingInputPass, createMlaaSpuRunInputPass, createMlaaSpuShapeInputPass, createMlaaSpuStripInputPass, createMlaaStripBatch, createMlaaSurfaceTransfer, MLAA_STRIP_EDGES_WGSL, MLAA_STRIP_RUNS_WGSL, MLAA_TRANSPOSE_TILE_WGSL, parseMlaaFramebufferKernels } from "../public/rpcs3-mlaa-wgsl.mjs";
 import { compileMlaaParallelPairingToWgsl, compileSpuLeafToWgsl, SPU_LEAF_STATE_BYTES } from "../public/rpcs3-spu-wgsl.mjs";
 
 test("lifted SPU arithmetic handles MLAA pairing and tile writeback", async () => {
@@ -506,6 +506,25 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
     const allDirections = bothDirections && await createMlaaFramebufferDirections(device, {
       ...size, bundle, bufferUsage, sharedEdges, horizontalJobRows,
     });
+    const contextTrace = process.env.RPCS3_TEST_MLAA_PAIR_CONTEXT;
+    let contextAxis;
+    if (contextTrace) {
+      const [axis, row] = contextTrace.split(",").map(Number);
+      const vertical = axis === 0;
+      const rowCount = vertical ? size.width : size.height;
+      assert.ok(allDirections && [0, 1].includes(axis) && Number.isInteger(row) && row >= 3 && row + 4 < rowCount,
+        "MLAA pair context requires AXIS,ROW with room for all four preceding-row contexts");
+      contextAxis = axis;
+      const original = allDirections[axis];
+      const candidateLists = [0, 1, 2, 3];
+      allDirections[axis] = await createMlaaFramebufferDirection(device, {
+        bundle, width: original.width, pixelRowStride: original.pixelRowStride, pixelColumnStride: original.pixelColumnStride,
+        edgeMask: vertical || !sharedEdges ? 0x80000000 : 0x40000000, orientation: Number(vertical || !sharedEdges), bufferUsage,
+        firstPixels: candidateLists.map(list => (row - list) * original.pixelRowStride),
+        pixelRows: candidateLists.map(() => [row, row + 1]), candidateLists,
+      });
+      original.destroy();
+    }
     const directionFilter = process.env.RPCS3_TEST_MLAA_DIRECTION;
     const reverseDirections = process.env.RPCS3_TEST_MLAA_REVERSE_DIRECTIONS === "1";
     assert.ok(directionFilter === undefined || (allDirections && ["0", "1"].includes(directionFilter)));
@@ -571,15 +590,14 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
       classifyBeforeBlend: process.env.RPCS3_TEST_MLAA_CLASSIFY_BEFORE_BLEND === "1",
       sharedEdges,
       ...(livePath ? { edgeThreshold, edgeThresholdScale, outputAlpha: 0 } : {}) };
-    if (process.env.RPCS3_TEST_MLAA_HORIZONTAL_BOUNDARY_PAIRS === "1") {
-      assert.ok(allDirections && size.height >= 8);
-      const rows = Array.from({ length: Math.floor((size.height - 2) / 4) }, (_, index) => (index + 1) * 4);
-      passOptions.horizontalBoundaryPairs = await createMlaaFramebufferDirection(device, {
-        bundle, width: size.width, pixelRowStride: size.width, pixelColumnStride: 1, edgeMask: 0x40000000, orientation: 0, bufferUsage,
-        firstPixels: rows.map(row => (row - 1) * size.width), pixelRows: rows.map(row => [row, row + 1]),
-        candidateLists: rows.map(() => 1), availableRows: rows.map(row => Math.min(5, size.height - row + 1)),
-      });
-    }
+    const boundaryModes = [process.env.RPCS3_TEST_MLAA_VERTICAL_BOUNDARY_PAIRS,
+      process.env.RPCS3_TEST_MLAA_HORIZONTAL_BOUNDARY_PAIRS];
+    const axes = [0, 1].filter(axis => boundaryModes[axis] === undefined
+      ? bundle?.boundaryPairAxes.includes(axis) : boundaryModes[axis] === "1");
+    const boundaryPairContexts = await createMlaaBoundaryPairContexts(device, {
+      ...size, bundle, directions: allDirections, bufferUsage, axes, sharedEdges,
+    });
+    passOptions.boundaryPairContexts = boundaryPairContexts;
     const pass = await createMlaaFramebufferPass(device, passOptions);
     const seamHaloOrder = process.env.RPCS3_TEST_MLAA_PUBLISHED_SEAM_HALOS === undefined ? undefined :
       device.createBuffer({ size: 4, usage: bufferUsage.STORAGE | bufferUsage.COPY_DST });
@@ -696,10 +714,11 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
       encoder.copyBufferToBuffer(work.strip, first * 16, read, 0, slots * 16);
       encoder.copyBufferToBuffer(work.pairs, first * pairStride, read, slots * 16, slots * pairStride);
       const inputSource = index => {
-        const boundary = axis === 1 && passOptions.horizontalBoundaryPairs;
-        const boundaryIndex = index / 4 - 1;
-        if (boundary && Number.isInteger(boundaryIndex) && boundaryIndex >= 0 && boundaryIndex < boundary.strip.size / 16) {
-          return { state: boundary.state, offset: boundaryIndex * SPU_LEAF_STATE_BYTES + 2048, list: 1 };
+        if (axis === contextAxis) return { state: work.state, offset: index * SPU_LEAF_STATE_BYTES + 2048, list: index };
+        const boundary = boundaryPairContexts.find(config => config.direction === work);
+        const boundaryIndex = (index - boundary?.firstSlot) / 4;
+        if (boundary && Number.isInteger(boundaryIndex) && boundaryIndex >= 0 && boundaryIndex < boundary.context.strip.size / 16) {
+          return { state: boundary.context.state, offset: boundaryIndex * SPU_LEAF_STATE_BYTES + 2048, list: 1 };
         }
         return { state: work.state, offset: Math.floor(index / 4) * SPU_LEAF_STATE_BYTES + 2048, list: index % 4 };
       };

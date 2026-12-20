@@ -51,11 +51,12 @@ const MLAA_MERGE_BOUNDARY_PAIRS_WGSL = /* wgsl */ `
 @group(0) @binding(1) var<storage, read> boundaryStrips: array<vec4u>;
 @group(0) @binding(2) var<storage, read_write> pairs: array<vec4u>;
 @group(0) @binding(3) var<storage, read_write> strips: array<vec4u>;
+override firstSlot: u32;
 
 @compute @workgroup_size(64)
 fn mergeBoundaryPairs(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
   let source = group.x;
-  let destination = (source + 1u) * 4u;
+  let destination = firstSlot + source * 4u;
   if (destination >= arrayLength(&strips) || source >= arrayLength(&boundaryStrips)) { return; }
   let sourceCapacity = arrayLength(&boundaryPairs) / arrayLength(&boundaryStrips);
   let targetCapacity = arrayLength(&pairs) / arrayLength(&strips);
@@ -1088,20 +1089,26 @@ export async function loadMlaaFramebufferKernels(url) {
 
 export async function createMlaaFramebufferProgram(device, { width, height, bundle, bufferUsage = globalThis.GPUBufferUsage }) {
   const directions = await createMlaaFramebufferDirections(device, { width, height, bundle, bufferUsage });
+  let boundaryPairContexts = [];
   try {
+    boundaryPairContexts = await createMlaaBoundaryPairContexts(device, {
+      bundle, width, height, directions, bufferUsage, axes: bundle.boundaryPairAxes,
+    });
     const pass = await createMlaaFramebufferPass(device, {
       width, height, kernels: bundle.kernels, directions, bufferUsage,
-      edgeThreshold: 10, edgeThresholdScale: 89, outputAlpha: 0,
+      edgeThreshold: 10, edgeThresholdScale: 89, outputAlpha: 0, boundaryPairContexts,
     });
     return {
       encode: pass.encode,
       destroy() {
         pass.destroy();
         for (const direction of directions) direction.destroy();
+        for (const { context } of boundaryPairContexts) context.destroy();
       },
     };
   } catch (error) {
     for (const direction of directions) direction.destroy();
+    for (const { context } of boundaryPairContexts) context.destroy();
     throw error;
   }
 }
@@ -1139,7 +1146,10 @@ export async function startMlaaVerificationFrame(device, source, program) {
 
 export function parseMlaaFramebufferKernels(bundle) {
   const pairWorkgroupSize = bundle?.kernels?.parallelPair?.workgroupSize ?? 1;
+  const boundaryPairAxes = bundle?.boundaryPairAxes ?? [];
   if (bundle?.version !== 1 || bundle.kind !== "mlaa-framebuffer" ||
+    !Array.isArray(boundaryPairAxes) || boundaryPairAxes.some(axis => axis !== 0 && axis !== 1) ||
+    new Set(boundaryPairAxes).size !== boundaryPairAxes.length ||
     !Number.isInteger(pairWorkgroupSize) || pairWorkgroupSize < 1 || pairWorkgroupSize > 256 ||
     !/^[0-9a-f]{64}$/.test(bundle.programHash) ||
     !["edges", "runs", "shape", "pair"].every(stage => {
@@ -1154,7 +1164,7 @@ export function parseMlaaFramebufferKernels(bundle) {
     throw new Error("Invalid offline MLAA framebuffer bundle");
   }
   return { kernels: bundle.kernels, programHash: bundle.programHash, constantsAddress: bundle.constantsAddress,
-    constants: Uint32Array.from(bundle.constants) };
+    constants: Uint32Array.from(bundle.constants), boundaryPairAxes };
 }
 
 export async function createMlaaFramebufferStateBuffer(device, { bundle, stripCount, bufferUsage = globalThis.GPUBufferUsage }) {
@@ -1283,6 +1293,34 @@ export async function createMlaaFramebufferDirections(device, { bundle, width, h
   }));
 }
 
+export async function createMlaaBoundaryPairContexts(device, {
+  bundle, width, height, directions, bufferUsage, axes = [], sharedEdges = true,
+}) {
+  const contexts = [];
+  try {
+    for (const axis of axes) {
+      const vertical = axis === 0;
+      const rowCount = vertical ? width : height;
+      const firstSlot = vertical ? 2 : 4;
+      const direction = directions[axis];
+      if (!direction) throw new Error("MLAA boundary context requires its scan direction");
+      const rows = Array.from({ length: Math.floor((rowCount - firstSlot + 2) / 4) }, (_, index) => firstSlot + index * 4);
+      if (!rows.length) continue;
+      const context = await createMlaaFramebufferDirection(device, {
+        bundle, width: direction.width, pixelRowStride: direction.pixelRowStride, pixelColumnStride: direction.pixelColumnStride,
+        edgeMask: vertical || !sharedEdges ? 0x80000000 : 0x40000000, orientation: Number(vertical || !sharedEdges), bufferUsage,
+        firstPixels: rows.map(row => (row - 1) * direction.pixelRowStride), pixelRows: rows.map(row => [row, row + 1]),
+        candidateLists: rows.map(() => 1), availableRows: rows.map(row => Math.min(5, rowCount - row + 1)),
+      });
+      contexts.push({ direction, context, firstSlot });
+    }
+    return contexts;
+  } catch (error) {
+    for (const { context } of contexts) context.destroy();
+    throw error;
+  }
+}
+
 // The renderer supplies the offline leaf shaders, strip arguments and
 // persistent scratch buffers. All stages share its device and command stream.
 const MLAA_PREPARE_PAIR_NEIGHBORS_WGSL = /* wgsl */ `
@@ -1337,7 +1375,7 @@ fn preparePairNeighbors(@builtin(global_invocation_id) id: vec3u) {
 
 export async function createMlaaFramebufferPass(device, { width, height, kernels, directions, bufferUsage = globalThis.GPUBufferUsage,
   edgeThreshold, edgeThresholdScale, outputAlpha, classifyBeforeBlend = false, sharedEdges = true, refreshStripColors = true,
-  partitionBlend = true, horizontalBoundaryPairs, copyBoundaryPairBuffers = false,
+  partitionBlend = true, boundaryPairContexts = [], copyBoundaryPairBuffers = false,
   publishedSeamHalos = 0,
   hleRunScan = kernels.parallelPair?.preparedPairNeighbors === true && directions.every(direction => direction.arguments.pairBatch) }) {
   if (!directions.length || directions.some(({ width }) => !Number.isSafeInteger(width) || width < 4 || width % 4 !== 0)) {
@@ -1361,17 +1399,18 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
   const blends = await Promise.all(directions.map(direction => createMlaaSpanBlendBatch(device, { ...direction, partitionBlend })));
   const pairShader = serialDirections.length < directions.length &&
     device.createShaderModule({ code: kernels.parallelPair.wgsl });
-  const boundaryDirection = horizontalBoundaryPairs && directions.find(direction =>
-    direction.pixelRowStride === width && direction.pixelColumnStride === 1);
-  if (horizontalBoundaryPairs && (!boundaryDirection || !pairShader || kernels.parallelPair.diagnostics)) {
-    throw new Error("Horizontal boundary pairs require a horizontal scan and the parallel pairing pipeline");
+  if (boundaryPairContexts.length && (!pairShader || kernels.parallelPair.diagnostics)) {
+    throw new Error("Boundary pair contexts require the parallel pairing pipeline");
   }
+  const boundaryByDirection = new Map(boundaryPairContexts.map(config => [config.direction, config]));
   const pairPipeline = constants => device.createComputePipelineAsync({
     label: "mlaa_pair_jobs", layout: "auto",
     compute: { module: pairShader, entryPoint: kernels.parallelPair.entryFnName, constants },
   });
   const canOrderPairs = pairShader && kernels.parallelPair.orderedJobs && directions.some(direction => direction.pairOrder);
-  const [parallelPair, seamPair, orderedPair, orderPairs, mergeBoundaryPairs] = await Promise.all([
+  const mergeModule = boundaryPairContexts.length && !copyBoundaryPairBuffers &&
+    device.createShaderModule({ code: MLAA_MERGE_BOUNDARY_PAIRS_WGSL });
+  const [parallelPair, seamPair, orderedPair, orderPairs, boundaryMerges] = await Promise.all([
     pairShader && pairPipeline(),
     Promise.all(directions.map(direction => direction.seamBuffers && kernels.parallelPair?.sparseJobs &&
       pairPipeline({ jobOffset: direction.tileColumns - 1, jobStride: direction.tileColumns,
@@ -1381,10 +1420,13 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
       label: "orderPairJobs", layout: "auto",
       compute: { module: device.createShaderModule({ code: MLAA_PAIR_JOB_ORDER_WGSL }), entryPoint: "orderPairJobs" },
     }),
-    boundaryDirection && !copyBoundaryPairBuffers && device.createComputePipelineAsync({
-      label: "mergeBoundaryPairs", layout: "auto",
-      compute: { module: device.createShaderModule({ code: MLAA_MERGE_BOUNDARY_PAIRS_WGSL }), entryPoint: "mergeBoundaryPairs" },
-    }),
+    Promise.all(directions.map(direction => {
+      const boundary = boundaryByDirection.get(direction);
+      return boundary && mergeModule && device.createComputePipelineAsync({
+        label: "mergeBoundaryPairs", layout: "auto",
+        compute: { module: mergeModule, entryPoint: "mergeBoundaryPairs", constants: { firstSlot: boundary.firstSlot } },
+      });
+    })),
   ]);
   const pairNeighbors = (direction, secondOwner) =>
     device.createComputePipelineAsync({
@@ -1433,7 +1475,7 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
       };
       if (classifyBeforeBlend) {
         directions.forEach(classify);
-        if (horizontalBoundaryPairs) classify(horizontalBoundaryPairs);
+        for (const { context } of boundaryPairContexts) classify(context);
       }
       for (const [index, direction] of directions.entries()) {
         const { state, arguments: args, pairs, strip } = direction;
@@ -1466,34 +1508,40 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
             exports[slot](encoder, { state, pairs, strip, input: job.export });
           }
         };
-        const prepareFirstOwner = () => {
-          prepareNeighbors(firstOwnerNeighbors[index]);
-          encodePairs(false);
-        };
-        prepareNeighbors(firstOwnerNeighbors[index]);
-        prepareNeighbors(secondOwnerNeighbors[index]);
-        encodePairs(Boolean(secondOwnerNeighbors[index]));
-        if (direction === boundaryDirection) {
-          // The SDK gives the first pair of each group a preceding row.
-          // Preserve the other pairs and retain the framebuffer's blend order.
-          const context = horizontalBoundaryPairs;
+        const boundary = boundaryByDirection.get(direction);
+        if (boundary) {
+          const { context } = boundary;
           if (!classifyBeforeBlend) classify(context);
           findCandidates(context);
           const bindings = [context.state, context.arguments.pairBatch, context.pairs, context.strip];
           if (kernels.parallelPair.orderedJobs) bindings.push(context.arguments.pairBatch);
           const jobs = context.strip.size / 16;
-          const pairBytes = context.pairs.size / jobs;
           encodeMlaaPass(device, encoder, parallelPair, bindings, [Math.ceil(jobs / (kernels.parallelPair.workgroupSize ?? 1))]);
-          if (mergeBoundaryPairs) {
-            encodeMlaaPass(device, encoder, mergeBoundaryPairs, [context.pairs, context.strip, pairs, strip], [jobs]);
+        }
+        const mergeBoundary = () => {
+          if (!boundary) return;
+          const { context, firstSlot } = boundary;
+          const jobs = context.strip.size / 16;
+          if (boundaryMerges[index]) {
+            encodeMlaaPass(device, encoder, boundaryMerges[index], [context.pairs, context.strip, pairs, strip], [jobs]);
           } else {
+            const pairBytes = context.pairs.size / jobs;
             for (let job = 0; job < jobs; job++) {
-              const slot = (job + 1) * 4;
+              const slot = firstSlot + job * 4;
               encoder.copyBufferToBuffer(context.pairs, job * pairBytes, pairs, slot * pairBytes, pairBytes);
               encoder.copyBufferToBuffer(context.strip, job * 16, strip, slot * 16, 16);
             }
           }
-        }
+        };
+        const prepareFirstOwner = () => {
+          prepareNeighbors(firstOwnerNeighbors[index]);
+          encodePairs(false);
+          mergeBoundary();
+        };
+        prepareNeighbors(firstOwnerNeighbors[index]);
+        prepareNeighbors(secondOwnerNeighbors[index]);
+        encodePairs(Boolean(secondOwnerNeighbors[index]));
+        mergeBoundary();
         blends[index](encoder, { ...direction, pixels: transfer.pixels, seamHaloOrder }, prepareFirstOwner);
       }
       transfer.write(encoder, destination);
