@@ -5,13 +5,15 @@ import { compileMlaaParallelPairingToWgsl, compileSpuLeafToWgsl } from "../publi
 const args = process.argv.slice(2);
 const collapseSelfLoops = !args.includes("--dispatch-loops");
 const diagnostics = args.includes("--pair-diagnostics");
+const deferTrialRecords = args.includes("--defer-trial-records");
 const boundaryContexts = args.includes("--boundary-contexts");
 const hashPrefix = "--expect-program-hash=";
 const expectedHash = args.find(arg => arg.startsWith(hashPrefix))?.slice(hashPrefix.length);
 const [imagePath, output, pairWorkgroupSize] = args.filter(arg =>
-  arg !== "--dispatch-loops" && arg !== "--pair-diagnostics" && arg !== "--boundary-contexts" && !arg.startsWith(hashPrefix));
+  arg !== "--dispatch-loops" && arg !== "--pair-diagnostics" && arg !== "--boundary-contexts" &&
+  arg !== "--defer-trial-records" && !arg.startsWith(hashPrefix));
 if (!imagePath || !output) {
-  throw new Error("usage: build-mlaa-framebuffer-kernels.mjs LOCAL_STORE OUTPUT.json [PAIR_WORKGROUP_SIZE] [--dispatch-loops] [--pair-diagnostics] [--boundary-contexts] [--expect-program-hash=SHA256]");
+  throw new Error("usage: build-mlaa-framebuffer-kernels.mjs LOCAL_STORE OUTPUT.json [PAIR_WORKGROUP_SIZE] [--dispatch-loops] [--pair-diagnostics] [--boundary-contexts] [--defer-trial-records] [--expect-program-hash=SHA256]");
 }
 if (diagnostics && boundaryContexts) throw new Error("Boundary contexts are incompatible with pair diagnostic buffers");
 if (expectedHash !== undefined && !/^[a-f\d]{64}$/i.test(expectedHash)) {
@@ -50,7 +52,14 @@ kernels.parallelPair = compileMlaaParallelPairingToWgsl(words, {
   workgroupSize: pairWorkgroupSize === undefined ? undefined : Number(pairWorkgroupSize),
   collapseSelfLoops,
   diagnostics,
+  deferTrialRecords,
 });
+if (deferTrialRecords) {
+  const { deferred } = kernels.parallelPair;
+  if (deferred.length === 0) throw new Error("No pairing record loop matched");
+  console.log(`Deferred trial records: ${deferred.map(({ pc, trialAssignments }) =>
+    `0x${pc.toString(16)} (${trialAssignments} assignments)`).join(", ")}`);
+}
 const constants = [...words.subarray(constantsAddress / 4, constantsEnd / 4)];
 await writeFile(output, JSON.stringify({
   version: 1, kind: "mlaa-framebuffer", programHash, kernels, constantsAddress, constants,

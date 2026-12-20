@@ -1206,16 +1206,123 @@ function liftSpuLeafBlocks(entryPc, lsWords) {
 ${body}
 }`);
     const targets = spuWgslDirectTargets(block);
-    blocks.push({ pc, fn: block.entryFnName, selfLoop: targets.has(pc) });
+    const returns = (last >>> 21) === 0x1a8 && ((last >>> 7) & 127) === 0;
+    const successors = new Set(targets);
+    if (!returns && !directBranches.has(last >>> 23)) successors.add((lastPc + 4) & 0x3fffc);
+    blocks.push({ pc, fn: block.entryFnName, selfLoop: targets.has(pc), successors, returns,
+      body, fallthrough: (lastPc + 4) & 0x3fffc });
     cases.push(`      case ${u32Hex(pc)}: { ${block.entryFnName}(); }`);
-    if ((last >>> 21) === 0x1a8 && ((last >>> 7) & 127) === 0) continue;
+    if (returns) continue;
     if ([0x1a8, 0x1a9, 0x128, 0x129].includes(last >>> 21)) {
       throw new Error(`SPU leaf has an unsupported indirect branch at 0x${lastPc.toString(16)}`);
     }
     for (const target of targets) pending.add(target);
     if (!directBranches.has(last >>> 23)) pending.add((lastPc + 4) & 0x3fffc);
   }
-  return { helperSource: [...helpers.values()].join("\n"), cases: cases.join("\n"), blockCount: helpers.size, blocks };
+  return { helperSource: [...helpers.values()].join("\n"), helpers, cases: cases.join("\n"), blockCount: helpers.size, blocks };
+}
+
+export function analyzeSpuLeafRegisterFlow(blocks) {
+  const flow = new Map(blocks.map(block => {
+    const definitions = new Set();
+    const writes = new Set();
+    const liveIn = new Set();
+    for (const line of block.body.split("\n")) {
+      const assignment = /^(\s*)ctx\.gpr\[(\d+)u\] = /.exec(line);
+      const argumentsText = assignment ? line.slice(assignment[0].length) : line;
+      for (const [, register] of argumentsText.matchAll(/ctx\.gpr\[(\d+)u\]/g)) {
+        if (!definitions.has(+register)) liveIn.add(+register);
+      }
+      if (assignment) {
+        writes.add(+assignment[2]);
+        if (assignment[1] === "  ") definitions.add(+assignment[2]);
+      }
+    }
+    // r3 is the SPU ABI integer return value.
+    if (block.returns && !definitions.has(3)) liveIn.add(3);
+    return [block.pc, { definitions, writes, liveIn, liveOut: new Set() }];
+  }));
+  let changed;
+  do {
+    changed = false;
+    for (const block of blocks) {
+      const { definitions, liveIn, liveOut } = flow.get(block.pc);
+      for (const target of block.successors) {
+        for (const register of flow.get(target).liveIn) {
+          liveOut.add(register);
+          if (liveIn.has(register) || definitions.has(register)) continue;
+          liveIn.add(register);
+          changed = true;
+        }
+      }
+    }
+  } while (changed);
+  return flow;
+}
+
+function lowerMlaaPairRecordLoop(block, liveOut) {
+  const versions = new Map();
+  const nodes = [];
+  let record;
+  let repeats;
+  const value = expression => {
+    const inputs = new Set();
+    const text = expression.replace(/ctx\.gpr\[(\d+)u\]/g, (reference, register) => {
+      const node = versions.get(+register);
+      if (!node) return reference;
+      inputs.add(node);
+      return node.name;
+    });
+    return { text, inputs };
+  };
+  for (const line of block.body.trimEnd().split("\n")) {
+    if (repeats) return undefined;
+    const setRegister = /^  ctx\.gpr\[(\d+)u\] = (.*);$/.exec(line);
+    if (setRegister) {
+      const node = { ...value(setRegister[2]), name: `v${nodes.length}` };
+      versions.set(+setRegister[1], node);
+      nodes.push(node);
+      continue;
+    }
+    const store = /^  spu_stqd\((.*), (ctx\.gpr\[\d+u\])\);$/.exec(line);
+    if (store && !record && !versions.has(3) && /^ctx\.gpr\[3u\]\.x(?: \+ 0x0+u)?$/.test(store[1])) {
+      record = value(store[2]);
+      continue;
+    }
+    const branch = /^  if \((.*)\) \{ ctx\.pc = (0x[\da-f]+)u; return; \}$/.exec(line);
+    if (!branch || Number(branch[2]) !== block.pc) return undefined;
+    repeats = value(branch[1]);
+  }
+  const cursor = versions.get(3);
+  if (!record || !repeats || !cursor) return undefined;
+
+  // Local-store loads read the immutable input buffer. Within this loop the
+  // one detached record store has no reader until the kernel publishes its count.
+  const closure = roots => {
+    const dependencies = new Set(roots);
+    for (const node of dependencies) for (const input of node.inputs) dependencies.add(input);
+    return dependencies;
+  };
+  const updates = [...versions].filter(([register]) => register === 3 || liveOut.has(register));
+  const always = closure([cursor, ...repeats.inputs, ...updates.map(([, node]) => node)]);
+  const forRecord = closure(record.inputs);
+  const trial = nodes.filter(node => forRecord.has(node) && !always.has(node));
+  const emit = (instructions, indent) => instructions.map(node => `${indent}let ${node.name} = ${node.text};`).join("\n");
+
+  return { trialAssignments: trial.length,
+    source: `fn ${block.fn}() {
+${emit(nodes.filter(node => always.has(node)), "  ")}
+  let repeatBlock = ${repeats.text};
+  let address = ctx.gpr[3u].x;
+  let aligned = address & 0x3fff0u;
+  let invalid = aligned < pairStart || (aligned - pairStart) / 16u >= pairCapacity;
+  if (invalid || !repeatBlock || ctx.gpr[0u].x == ${u32Hex(block.pc)} || ${cursor.name}.x != address) {
+${emit(trial, "    ")}
+    spu_stqd(address, ${record.text});
+  }
+${updates.map(([register, node]) => `  ctx.gpr[${register}u] = ${node.name};`).join("\n")}
+  ctx.pc = select(${u32Hex(block.fallthrough)}, ${u32Hex(block.pc)}, repeatBlock);
+}` };
 }
 
 export function compileSpuLeafToWgsl(entryPc, lsWords, {
@@ -1311,14 +1418,26 @@ fn findMlaaPairRun(row: u32, start: u32, distance: u32, budget: u32) -> u32 {
 // writes only its own packed pair records. Detach that output so the four
 // calls can run concurrently on a read-only strip local store.
 export function compileMlaaParallelPairingToWgsl(lsWords, {
-  workgroupSize = 32, collapseSelfLoops = true, diagnostics = false, traceScan = false,
+  workgroupSize = 32, collapseSelfLoops = true, diagnostics = false, traceScan = false, deferTrialRecords = false,
 } = {}) {
   if (!Number.isInteger(workgroupSize) || workgroupSize < 1 || workgroupSize > 256) {
     throw new RangeError("MLAA pairing workgroup size must be an integer from 1 to 256");
   }
   if (traceScan && (diagnostics || !collapseSelfLoops)) throw new Error("Scan tracing requires collapsed loops without job diagnostics");
   const entryPc = 0x8610;
-  const { helperSource, blocks, blockCount } = liftSpuLeafBlocks(entryPc, lsWords);
+  const { helpers, blocks, blockCount } = liftSpuLeafBlocks(entryPc, lsWords);
+  const deferred = [];
+  if (deferTrialRecords) {
+    const flow = analyzeSpuLeafRegisterFlow(blocks);
+    for (const block of blocks.filter(block => block.selfLoop)) {
+      const lowered = lowerMlaaPairRecordLoop(block, flow.get(block.pc).liveOut);
+      if (!lowered) continue;
+      helpers.set(block.pc, lowered.source);
+      deferred.push({ pc: block.pc, trialAssignments: lowered.trialAssignments });
+    }
+  }
+  const helperSource = [...helpers.values()].join("\n");
+  const dispatchUniform = deferred.length > 0 && !traceScan && !diagnostics;
   const record = (status, blocks = "0u", count = "0u", pairs = "0u") =>
     diagnostics ? `recordPairJob(index, ${status}u, ${blocks}, ${count}, ${pairs}); ` : "";
   const cases = blocks.map(({ pc, fn, selfLoop }) => {
@@ -1390,10 +1509,10 @@ fn recordPairJob(index: u32, status: u32, blocks: u32, candidates: u32, pairs: u
     max(earlier.z, candidates), max(earlier.w, pairs));
 }
 ` : ""}
-override orderedDispatch: bool = false;
+${dispatchUniform ? "@group(0) @binding(5) var<uniform> dispatch: vec4u;" : `override orderedDispatch: bool = false;
 override jobOffset: u32 = 0u;
 override jobStride: u32 = 1u;
-override jobCount: u32 = 0xffffffffu;
+override jobCount: u32 = 0xffffffffu;`}
 var<private> stripIndex: u32;
 var<private> pairPc: u32;
 var<private> pairStatus: u32;
@@ -1436,6 +1555,10 @@ fn spu_stqd(address: u32, value: vec4u) {
 ${body}
 @compute @workgroup_size(${workgroupSize})
 fn ${entryFnName}(@builtin(global_invocation_id) id: vec3u) {
+  ${dispatchUniform ? `let jobOffset = dispatch.x;
+  let jobStride = dispatch.y;
+  let jobCount = dispatch.z;
+  let orderedDispatch = dispatch.w != 0u;` : ""}
   if (id.x >= jobCount || id.x >= arrayLength(&jobs)) { return; }
   var index = jobOffset + id.x * jobStride;
   if (orderedDispatch) { index = jobOrder[id.x]; }
@@ -1484,7 +1607,8 @@ ${cases}
 }
 `;
   return { entryFnName, wgsl, blockCount, workgroupSize, crossStripPairing: true, wrapRightPairing: true,
-    preparedPairNeighbors: true, sparseJobs: true, orderedJobs: true, ...(diagnostics && { diagnostics }) };
+    preparedPairNeighbors: true, sparseJobs: true, orderedJobs: true, ...(diagnostics && { diagnostics }),
+    ...(deferTrialRecords && { deferred }), ...(dispatchUniform && { dispatchUniform }) };
 }
 
 // Count the shortest possible execution of this bounded region. A conditional

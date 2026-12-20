@@ -1498,17 +1498,35 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
     label: "mlaa_pair_jobs", layout: "auto",
     compute: { module: pairShader, entryPoint: kernels.parallelPair.entryFnName, constants },
   });
+  const uniformPair = pairShader && kernels.parallelPair.dispatchUniform;
+  // A single pipeline can serve the full dispatch, ordered jobs and sparse seam
+  // jobs. The parameter buffers are immutable for the lifetime of the pass.
+  const sharedPairPipeline = uniformPair && pairPipeline();
+  const pairParameters = [];
+  const pairDispatch = async (constants = {}) => {
+    if (!sharedPairPipeline) return { pipeline: await pairPipeline(constants) };
+    const pipeline = await sharedPairPipeline;
+    const { jobOffset = 0, jobStride = 1, jobCount = 0xffffffff, orderedDispatch = 0 } = constants;
+    const parameters = device.createBuffer({ size: 16, usage: bufferUsage.UNIFORM | bufferUsage.COPY_DST });
+    device.queue.writeBuffer(parameters, 0, Uint32Array.of(jobOffset, jobStride, jobCount, orderedDispatch));
+    pairParameters.push(parameters);
+    return { pipeline, parameters };
+  };
+  const encodePairDispatch = (encoder, { pipeline, parameters }, bindings, groups) => {
+    if (parameters) bindings.push(parameters);
+    encodeMlaaPass(device, encoder, pipeline, bindings, groups);
+  };
   const canOrderPairs = pairShader && kernels.parallelPair.orderedJobs && directions.some(direction => direction.pairOrder);
   const mergeModule = boundaryPairContexts.length && !copyBoundaryPairBuffers &&
     device.createShaderModule({ code: MLAA_MERGE_BOUNDARY_PAIRS_WGSL });
   const reuseModule = boundaryPairContexts.length && hleRunScan && sharedEdges && !rescanBoundaryRows &&
     device.createShaderModule({ code: MLAA_REUSE_BOUNDARY_RUNS_WGSL });
   const [parallelPair, seamPair, orderedPair, orderPairs, boundaryMerges, boundaryReuse] = await Promise.all([
-    pairShader && pairPipeline(),
+    pairShader && pairDispatch(),
     Promise.all(directions.map(direction => direction.seamBuffers && kernels.parallelPair?.sparseJobs &&
-      pairPipeline({ jobOffset: direction.seamStride - 1, jobStride: direction.seamStride,
+      pairDispatch({ jobOffset: direction.seamStride - 1, jobStride: direction.seamStride,
         jobCount: direction.seamBuffers.params.size / 16 }))),
-    canOrderPairs && pairPipeline({ orderedDispatch: 1 }),
+    canOrderPairs && pairDispatch({ orderedDispatch: 1 }),
     canOrderPairs && device.createComputePipelineAsync({
       label: "orderPairJobs", layout: "auto",
       compute: { module: device.createShaderModule({ code: MLAA_PAIR_JOB_ORDER_WGSL }), entryPoint: "orderPairJobs" },
@@ -1602,15 +1620,15 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
         if (pairDiagnostics[index]) encoder.clearBuffer(pairDiagnostics[index]);
         const encodePairs = seamOnly => {
           if (parallelPair && args.pairBatch) {
-            const sparsePipeline = seamOnly && seamPair[index];
-            const jobs = sparsePipeline ? direction.seamBuffers.params.size / 16 : args.pairBatch.size / 48;
+            const sparseDispatch = seamOnly && seamPair[index];
+            const jobs = sparseDispatch ? direction.seamBuffers.params.size / 16 : args.pairBatch.size / 48;
             const workgroupSize = kernels.parallelPair.workgroupSize ?? 1;
-            const reorder = !sparsePipeline && orderPairs && direction.pairOrder;
+            const reorder = !sparseDispatch && orderPairs && direction.pairOrder;
             if (reorder) encodeMlaaPass(device, encoder, orderPairs, [state, args.pairBatch, direction.pairOrder], [1]);
             const bindings = [state, args.pairBatch, pairs, strip];
             if (kernels.parallelPair.orderedJobs) bindings.push(direction.pairOrder ?? args.pairBatch);
             if (pairDiagnostics[index]) bindings.push(pairDiagnostics[index]);
-            encodeMlaaPass(device, encoder, sparsePipeline || (reorder ? orderedPair : parallelPair), bindings,
+            encodePairDispatch(encoder, sparseDispatch || (reorder ? orderedPair : parallelPair), bindings,
               [Math.ceil(jobs / workgroupSize)]);
             return;
           }
@@ -1632,7 +1650,7 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
           const bindings = [context.state, context.arguments.pairBatch, context.pairs, context.strip];
           if (kernels.parallelPair.orderedJobs) bindings.push(context.arguments.pairBatch);
           const jobs = context.strip.size / 16;
-          encodeMlaaPass(device, encoder, parallelPair, bindings, [Math.ceil(jobs / (kernels.parallelPair.workgroupSize ?? 1))]);
+          encodePairDispatch(encoder, parallelPair, bindings, [Math.ceil(jobs / (kernels.parallelPair.workgroupSize ?? 1))]);
         }
         const mergeBoundary = () => {
           if (!boundary) return;
@@ -1666,6 +1684,7 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
       transfer.destroy();
       if (classifier) classifier.classified.destroy();
       defaultSeamHaloOrder?.destroy();
+      for (const buffer of pairParameters) buffer.destroy();
       for (const buffer of pairDiagnostics) buffer?.destroy();
     },
   };

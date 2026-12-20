@@ -1308,9 +1308,12 @@ test("parallel pairing reproduces captured SPU descriptors for independent strip
     assert.ok(end >= start && (end - start) % 16 === 0 && end - start <= capacity * 16);
     return Uint32Array.from({ length: (end - start) / 4 }, (_, word) => image.readUInt32BE(lsSize + start + word * 4));
   });
-  const { wgsl, entryFnName, workgroupSize } = compileMlaaParallelPairingToWgsl(states.subarray(512, 512 + lsSize / 4), {
+  const deferTrialRecords = process.env.RPCS3_TEST_MLAA_DEFER_TRIAL_RECORDS === "1";
+  const { wgsl, entryFnName, workgroupSize, deferred, dispatchUniform } = compileMlaaParallelPairingToWgsl(states.subarray(512, 512 + lsSize / 4), {
     traceScan,
+    deferTrialRecords,
   });
+  if (deferTrialRecords) assert.equal(deferred.length, 2, "both pairing loops defer trial records");
   const gpu = create(["backend=vulkan"]);
   const adapter = await gpu.requestAdapter();
   assert.ok(adapter);
@@ -1342,6 +1345,11 @@ test("parallel pairing reproduces captured SPU descriptors for independent strip
     pass.setPipeline(pipeline);
     const bindings = [state, job, pairs, strips, job].map((buffer, binding) => ({ binding, resource: { buffer } }));
     if (trace) bindings.push({ binding: 5, resource: { buffer: trace } }, { binding: 7, resource: { buffer: matches } });
+    if (dispatchUniform) {
+      const dispatch = device.createBuffer({ size: 16, usage: globals.GPUBufferUsage.UNIFORM | COPY_DST });
+      device.queue.writeBuffer(dispatch, 0, Uint32Array.of(0, 1, captures.length, 0));
+      bindings.push({ binding: 5, resource: { buffer: dispatch } });
+    }
     pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: bindings }));
     pass.dispatchWorkgroups(Math.ceil(captures.length / workgroupSize));
     pass.end();

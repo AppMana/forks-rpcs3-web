@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
-import { compileSpuBlockToWgsl, compileSpuLeafToWgsl, compileSpuRegionToWgsl, spuWgslDirectTargets, spuWgslEntryPrefixLength } from "../public/rpcs3-spu-wgsl.mjs";
+import { analyzeSpuLeafRegisterFlow, compileSpuBlockToWgsl, compileSpuLeafToWgsl, compileSpuRegionToWgsl, spuWgslDirectTargets, spuWgslEntryPrefixLength } from "../public/rpcs3-spu-wgsl.mjs";
 
 const [imagePath, ...options] = process.argv.slice(2);
 if (options.length === 1 && ["--pair-effects", "--pairing-abi"].includes(options[0])) {
@@ -69,28 +69,6 @@ if (!imagePath || !addresses.length || ((batched || skipCompleted || validate) &
   throw new Error("usage: inspect-spu-wgsl.mjs LOCAL_STORE [--region-catalog=PATH | --leaf [--batch] [--skip-completed] [--validate-webgpu] [--output=SHADER.wgsl] | --stores | --cfg | --loop-liveness | --loop-recurrences[=REG,...] | --loop-slice=REG,... | --instructions [--end=PC]] PC [PC ...], or PAIRED_CALL [--entry-image=PATH | --pair-effects | --pairing-abi]");
 }
 
-function registerEffects(body, returns) {
-  const reads = new Set();
-  const writes = new Set();
-  const definitions = new Set();
-  for (const line of body.split("\n")) {
-    const assignment = /^(\s*)ctx\.gpr\[(\d+)u\] = /.exec(line);
-    const inputs = assignment ? line.slice(assignment[0].length) : line;
-    for (const [, register] of inputs.matchAll(/ctx\.gpr\[(\d+)u\]/g)) {
-      if (!definitions.has(+register)) reads.add(+register);
-    }
-    if (assignment) {
-      writes.add(+assignment[2]);
-      if (assignment[1] === "  ") definitions.add(+assignment[2]);
-    }
-  }
-  // r3 is the SPU ABI integer return value. The branch reads the return address itself.
-  if (returns && !definitions.has(3)) reads.add(3);
-  const loads = [...body.matchAll(/\bspu_lqd\(/g)].length;
-  const stores = [...body.matchAll(/\bspu_stqd\(/g)].length;
-  return { body, reads, writes, definitions, live: new Set(reads), loads, stores };
-}
-
 function selfLoopDependencies(body) {
   // Follow register dataflow through the straight-line body. A load depends on
   // its address registers here; possible local-store aliases need a separate audit.
@@ -129,24 +107,11 @@ function selfLoopDependencies(body) {
 }
 
 function printLoopLiveness(graph) {
+  const flow = analyzeSpuLeafRegisterFlow([...graph.values()]);
   const predecessors = new Map([...graph.keys()].map(pc => [pc, new Set()]));
   for (const [pc, block] of graph) {
     for (const target of block.successors) predecessors.get(target).add(pc);
   }
-  let changed;
-  do {
-    changed = false;
-    for (const block of graph.values()) {
-      for (const target of block.successors) {
-        for (const register of graph.get(target).live) {
-          if (block.live.has(register) || block.definitions.has(register)) continue;
-          block.live.add(register);
-          changed = true;
-        }
-      }
-    }
-  } while (changed);
-
   const reachable = (start, neighbors) => {
     const reached = new Set([start]);
     for (const pc of reached) for (const target of neighbors(pc)) reached.add(target);
@@ -162,10 +127,10 @@ function printLoopLiveness(graph) {
     for (const pc of component) remaining.delete(pc);
     if (component.length === 1 && !graph.get(start).successors.has(start)) continue;
 
-    const writes = new Set(component.flatMap(pc => [...graph.get(pc).writes]));
+    const writes = new Set(component.flatMap(pc => [...flow.get(pc).writes]));
     const loopEntries = component.filter(pc => pc === leafEntry ||
       [...predecessors.get(pc)].some(source => !component.includes(source)));
-    const liveIn = new Set(loopEntries.flatMap(pc => [...graph.get(pc).live]));
+    const liveIn = new Set(loopEntries.flatMap(pc => [...flow.get(pc).liveIn]));
     const carried = [...liveIn].filter(register => writes.has(register));
     const dependencies = component.length === 1 ? selfLoopDependencies(graph.get(start).body) : undefined;
     if (recurrenceOption) {
@@ -202,8 +167,8 @@ function printLoopLiveness(graph) {
       blocks: component.map(hex),
       carried: registers(carried),
       invariant: registers([...liveIn].filter(register => !writes.has(register))),
-      localStoreLoads: component.reduce((count, pc) => count + graph.get(pc).loads, 0),
-      localStoreStores: component.reduce((count, pc) => count + graph.get(pc).stores, 0),
+      localStoreLoads: component.reduce((count, pc) => count + [...graph.get(pc).body.matchAll(/\bspu_lqd\(/g)].length, 0),
+      localStoreStores: component.reduce((count, pc) => count + [...graph.get(pc).body.matchAll(/\bspu_stqd\(/g)].length, 0),
       storeInputs: (dependencies?.stores ?? []).map(({ address, value }) => ({
         addressCarried: registers(carried.filter(register => address.has(register))),
         valueCarried: registers(carried.filter(register => value.has(register))),
@@ -275,7 +240,7 @@ for (const pc of addresses) {
         if (terminal && (block.requiresHost || last >>> 21 !== 0x1a8 || ((last >>> 7) & 127) !== 0)) {
           throw new Error(`loop liveness requires a fully lifted leaf, unresolved exit at ${hex(start)}`);
         }
-        graph.set(start, { ...registerEffects(block.body, terminal), successors });
+        graph.set(start, { pc: start, body: block.body, returns: terminal, successors });
       }
       if (terminal) continue;
       if (cfg) console.log(`${hex(start)} ${block.inputWords.length} words → ${[...successors].map(hex).join(", ")}`);
