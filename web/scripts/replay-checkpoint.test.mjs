@@ -62,6 +62,14 @@ test("advances input and held state only for a newly saved checkpoint", async ()
   assert.equal((await replayCheckpoint(saved)).flip, 12);
 });
 
+test("restores a valid capture made before the draw threshold", async () => {
+  const checkpoint = await replayCheckpoint({
+    ...saved, runtimeOk: true, ok: false, gameplayFlips: 0,
+  });
+  assert.deepEqual(checkpoint, { game: state, flip: 12 });
+  await assert.rejects(replayCheckpoint({ ...restored, gameplayFlips: 0 }));
+});
+
 test("rejects missing or failed checkpoints", async () => {
   await assert.rejects(replayCheckpoint({ ...saved, runtimeOk: false }));
   await assert.rejects(replayCheckpoint({ ...restored, checkpointPath: "/opfs/games/disc.iso" }));

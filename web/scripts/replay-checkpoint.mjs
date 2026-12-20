@@ -39,8 +39,8 @@ async function previousTarget(report) {
 export async function replayCheckpoint(summary, explicitTrace, lookup = previousTarget) {
   const capture = summary.savestateBytes > 0 && isState(summary.savestatePath);
   const repeat = summary.checkpointDiagnostic === true;
-  if (!(summary.runtimeOk ?? summary.ok) || !(summary.gameplayFlips > 0) || (!capture && !repeat)) {
-    throw new Error("Expected successful gameplay from a saved state or a run that wrote one");
+  if (!(summary.runtimeOk ?? summary.ok) || (!capture && (!repeat || !(summary.gameplayFlips > 0)))) {
+    throw new Error("Expected a successful savestate capture or gameplay replay");
   }
   const game = capture ? summary.savestatePath : summary.checkpointPath ??
     (summary.report ? await lookup(summary.report) : undefined);
