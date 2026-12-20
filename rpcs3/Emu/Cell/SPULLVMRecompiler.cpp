@@ -9520,6 +9520,18 @@ public:
 
 			value_t<s32[4]> r;
 
+			if (m_wasm_aot)
+			{
+				// Positive extended-range encodings look like NaNs to WebAssembly.
+				// Map them to infinity so unsigned saturation still yields UINT32_MAX.
+				const auto input = eval(bitcast<f32[4]>(min(bitcast<s32[4]>(a), splat<s32[4]>(0x7f800000))));
+				const auto convert = llvm::Intrinsic::getOrInsertDeclaration(m_module, llvm::Intrinsic::fptoui_sat,
+					{get_type<s32[4]>(), get_type<f32[4]>()});
+				r.value = m_ir->CreateCall(convert, {input.value});
+				set_vr(op.rt, r);
+				return;
+			}
+
 			if (m_use_avx512)
 			{
 				const auto sc = eval(bitcast<f32[4]>(max(bitcast<s32[4]>(a),splat<s32[4]>(0x0))));

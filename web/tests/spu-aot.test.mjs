@@ -70,6 +70,37 @@ function compileSpuFixture(scratch, image, entry, guardLiterals = false, hooks =
 }
 
 describe("SPU LLVM WebAssembly AOT dispatch", () => {
+  it.skipIf(!existsSync(recompiler))("saturates SPU float-to-unsigned conversions in every lane", () => {
+    const scratch = mkdtempSync(join(tmpdir(), "rpcs3-spu-cfltu-"));
+    try {
+      const entry = 0x1000;
+      const image = Buffer.alloc(0x40000);
+      image.writeUInt32BE(0x76400000 | (173 << 14) | (2 << 7) | 3, entry); // cfltu r3, r2, 173
+      image.writeUInt32BE(0x76400000 | (157 << 14) | (2 << 7) | 4, entry + 4); // cfltu r4, r2, 157
+      image.writeUInt32BE(2, entry + 8); // stop 2
+      const { context, view, run } = compileSpuFixture(scratch, image, entry);
+      const laneOffset = (register, lane) => context + 48 + register * 16 + lane * 4;
+      const expectRegister = (register, lanes) => {
+        expect(lanes.map((_, lane) => view.getUint32(laneOffset(register, lane), true))).toEqual(lanes);
+      };
+
+      [1.5, -65536, 4294967040, 4294967296].forEach((value, lane) => {
+        view.setFloat32(laneOffset(2, lane), value, true);
+      });
+      run();
+      expectRegister(3, [1, 0, 0xffffff00, 0xffffffff]);
+      expectRegister(4, [98304, 0, 0xffffffff, 0xffffffff]);
+
+      [0x7f800001, 0xff800001, 0x80000000, 0x00000001].forEach((value, lane) => {
+        view.setUint32(laneOffset(2, lane), value, true);
+      });
+      run();
+      expectRegister(3, [0xffffffff, 0, 0, 0]);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(!existsSync(recompiler))("services pending DMA before consuming a ready tag status", () => {
     const scratch = mkdtempSync(join(tmpdir(), "rpcs3-spu-tag-status-"));
     try {
