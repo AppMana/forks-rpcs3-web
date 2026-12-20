@@ -3,6 +3,21 @@ export function parseDescriptorFingerprint(line) {
   return fingerprint === "0000000000000000" ? undefined : fingerprint;
 }
 
+export function parseDescriptorSpan(line) {
+  return /\bspan=([\da-f]{128})(?:\s|$)/i.exec(line)?.[1].toLowerCase();
+}
+
+function descriptorWordChanges(before, after) {
+  if (!before || !after) return undefined;
+  const changes = [];
+  for (let offset = 0; offset < 64; offset += 4) {
+    const previous = before.slice(offset * 2, offset * 2 + 8);
+    const current = after.slice(offset * 2, offset * 2 + 8);
+    if (previous !== current) changes.push({ offset, published: `0x${previous}`, read: `0x${current}` });
+  }
+  return changes;
+}
+
 export function pairDescriptorReads(events, opts, format, inWindow = () => true) {
   const filter = opts.search ? new RegExp(opts.search, "i") : null;
   const latest = new Map();
@@ -45,9 +60,10 @@ export function pairDescriptorReads(events, opts, format, inWindow = () => true)
       putRelativeToPublication: put && publication ? (put === write ? "after" : "before") : null };
     reads.push(read);
     if (!publication || (event.word === publication.word && fingerprintMatchesPublication !== false)) continue;
-    firstDivergence ??= read;
+    const describeDivergence = () => ({ ...read, changedWords: descriptorWordChanges(publication.span, event.span) });
+    firstDivergence ??= describeDivergence();
     if (write?.kind === "put" && (fingerprintMatchesPut ?? (event.word === put.word))) {
-      firstInterveningOverwrite ??= read;
+      firstInterveningOverwrite ??= describeDivergence();
     }
   }
   return { records: events.length, matches: reads.length, observations, fingerprints, firstDivergence,
@@ -63,9 +79,11 @@ export function descriptorTimeline(report, result = report.result ?? report) {
   const events = new Map(structured?.map(event => [event.seq, event]));
   for (const line of result.descriptorLogs ?? report.browserConsole ?? []) {
     const fingerprint = parseDescriptorFingerprint(line);
+    const span = parseDescriptorSpan(line);
     const completedFlip = Number(/\bcompleted_flip=(\d+)\b/.exec(line)?.[1]);
     const sample = {
       ...(fingerprint ? { fingerprint } : {}),
+      ...(span ? { span } : {}),
       ...(Number.isSafeInteger(completedFlip) ? { completedFlip } : {}),
     };
     const dma = /SPU watched EA history: seq=(\d+) direction=(GET|PUT) thread=(0x[\da-f]+) pc=(0x[\da-f]+) ea=(0x[\da-f]+) word=(0x[\da-f]+)(?: code=([\da-f]{24}))?(?: transfer_ea=(0x[\da-f]+) lsa=(0x[\da-f]+) size=(0x[\da-f]+))?/i.exec(line);

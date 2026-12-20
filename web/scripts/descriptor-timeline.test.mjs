@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { descriptorTimeline, pairDescriptorReads } from "./descriptor-timeline.mjs";
+import { descriptorTimeline, pairDescriptorReads, parseDescriptorSpan } from "./descriptor-timeline.mjs";
 
 const consumerPc = 0x8bd8;
 const slot = 0x135d0b9c;
@@ -56,4 +56,18 @@ test("extends sampled history with the fatal worker's ring snapshot", () => {
   assert.deepEqual(events.map(value => value.seq), [14, 23, 24]);
   assert.equal(events[0], publication);
   assert.equal(pairDescriptorReads(events, options, value => value).firstInterveningOverwrite.seq, 24);
+});
+
+test("reports the changed aligned words in the first differing span", () => {
+  const before = "0".repeat(128);
+  const after = `${before.slice(0, 56)}3f800000${before.slice(64)}`;
+  assert.equal(parseDescriptorSpan(`descriptor span=${after.toUpperCase()}`), after);
+  assert.equal(parseDescriptorSpan(`descriptor span=${after}0`), undefined);
+  const events = [
+    { ...event(1, "publish", 0, "before"), span: before },
+    { ...event(2, "get", 0, "after"), span: after },
+  ];
+  assert.deepEqual(pairDescriptorReads(events, options, value => value).firstDivergence.changedWords, [
+    { offset: 28, published: "0x00000000", read: "0x3f800000" },
+  ]);
 });

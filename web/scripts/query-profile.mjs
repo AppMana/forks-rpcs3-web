@@ -36,7 +36,7 @@
 //   node web/scripts/query-profile.mjs native.log --native-dma-timeline --state-reference native-flips.json --gameplay-start-flip 4601
 //   node web/scripts/query-profile.mjs capture.ls --spu-call
 import fs from "node:fs";
-import { descriptorTimeline, pairDescriptorReads, parseDescriptorFingerprint } from "./descriptor-timeline.mjs";
+import { descriptorTimeline, pairDescriptorReads, parseDescriptorFingerprint, parseDescriptorSpan } from "./descriptor-timeline.mjs";
 import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
 import { percentile } from "./performance-metrics.mjs";
 import path from "node:path";
@@ -169,10 +169,11 @@ function summarizeDescriptorTimeline(data, result, opts) {
   const timeline = descriptorTimeline(data, result);
   const hex = value => `0x${value.toString(16).padStart(8, "0")}`;
   const filter = opts.search ? new RegExp(opts.search, "i") : null;
-  const format = ({ seq, kind, thread, pc, ea, word, sourceEa, sourceWord, code, transferEa, lsa, size, fingerprint, completedFlip }) => ({
+  const format = ({ seq, kind, thread, pc, ea, word, sourceEa, sourceWord, code, transferEa, lsa, size, fingerprint, span, completedFlip }) => ({
     seq, kind, thread: hex(thread), pc: hex(pc), ea: hex(ea), word: hex(word),
     ...(code ? { code } : {}),
     ...(fingerprint ? { fingerprint } : {}),
+    ...(span ? { span } : {}),
     ...(Number.isSafeInteger(completedFlip) ? { completedFlip } : {}),
     ...(sourceEa ? { sourceEa: hex(sourceEa), sourceWord: hex(sourceWord) } : {}),
     ...(transferEa !== undefined ? { transferEa: hex(transferEa), lsa: hex(lsa), size, offset: ea - transferEa } : {}),
@@ -846,15 +847,16 @@ if (opts.nativeDmaTimeline) {
   const lines = createInterface({ input: fs.createReadStream(targetFile), crlfDelay: Infinity });
   for await (const line of lines) {
     const fingerprint = parseDescriptorFingerprint(line);
+    const span = parseDescriptorSpan(line);
     const match = fields.exec(line);
     if (match) {
       const [, direction, thread, pc, ea, ls, size, offset, timestamp, word, code] = match;
-      records.push({ direction, thread, pc, ea, ls, size, offset, monotonicUs: Number(timestamp), word, code, fingerprint });
+      records.push({ direction, thread, pc, ea, ls, size, offset, monotonicUs: Number(timestamp), word, code, fingerprint, span });
     } else {
       const publish = publishFields.exec(line);
       if (publish) {
         const [, pc, ea, timestamp, word] = publish;
-        records.push({ direction: "PUBLISH", pc, ea, monotonicUs: Number(timestamp), word, fingerprint });
+        records.push({ direction: "PUBLISH", pc, ea, monotonicUs: Number(timestamp), word, fingerprint, span });
       }
     }
   }
@@ -874,7 +876,7 @@ if (opts.nativeDmaTimeline) {
   if (opts.descriptorGetPc !== undefined) {
     const events = records.map(record => ({
       kind: record.direction.toLowerCase(), ea: Number(record.ea), pc: Number(record.pc), word: Number(record.word),
-      fingerprint: record.fingerprint,
+      fingerprint: record.fingerprint, span: record.span,
       endingFlip: record.endingFlip, record,
     }));
     output = pairDescriptorReads(events, opts, ({ record }) => record, inWindow);

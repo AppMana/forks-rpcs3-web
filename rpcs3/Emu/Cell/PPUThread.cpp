@@ -5665,8 +5665,11 @@ static void ppu_native_publish_probe(u32 base)
 		return;
 	static atomic_t<u32> samples{0};
 	if (samples.fetch_add(1) < 1024)
-		std::fprintf(stderr, "RPCS3 native PPU publish probe: pc=0x%08x ea=0x%08x monotonicUs=%.3f word=0x%08x fingerprint=%016llx\n",
-			probe.pc, address, utils::frame_timing::now_us(), sample.word, static_cast<unsigned long long>(sample.fingerprint));
+	{
+		const auto span = sample.fingerprint ? spu_descriptor_span_hex(sample.span) : std::string{};
+		std::fprintf(stderr, "RPCS3 native PPU publish probe: pc=0x%08x ea=0x%08x monotonicUs=%.3f word=0x%08x fingerprint=%016llx span=%s\n",
+			probe.pc, address, utils::frame_timing::now_us(), sample.word, static_cast<unsigned long long>(sample.fingerprint), span.c_str());
+	}
 }
 #endif
 

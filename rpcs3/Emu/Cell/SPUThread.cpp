@@ -62,26 +62,33 @@
 
 // Hash the same aligned span for the PPU publication and the SPU transfer.
 // A transfer that covers only part of the span still reports the watched word.
-static constexpr u32 descriptor_probe_bytes = 64;
-
 static u64 descriptor_fingerprint(const u8* bytes)
 {
 	u64 state = 14695981039346656037ull;
-	for (u32 i = 0; i < descriptor_probe_bytes; ++i)
+	for (u32 i = 0; i < spu_descriptor_span_bytes; ++i)
 		state = (state ^ bytes[i]) * 1099511628211ull;
 	return state;
 }
 
+std::string spu_descriptor_span_hex(const std::array<u8, spu_descriptor_span_bytes>& bytes)
+{
+	std::string result;
+	result.reserve(bytes.size() * 2);
+	for (const auto byte : bytes)
+		fmt::append(result, "%02x", byte);
+	return result;
+}
+
 bool spu_sample_descriptor(u32 address, spu_descriptor_sample& sample)
 {
-	const u32 offset = address % descriptor_probe_bytes;
-	std::array<u8, descriptor_probe_bytes> bytes;
+	const u32 offset = address % spu_descriptor_span_bytes;
+	std::array<u8, spu_descriptor_span_bytes> bytes;
 	be_t<u32> word;
-	if (offset <= descriptor_probe_bytes - sizeof(word) &&
+	if (offset <= spu_descriptor_span_bytes - sizeof(word) &&
 		vm::try_access(address - offset, bytes.data(), bytes.size(), false))
 	{
 		std::memcpy(&word, bytes.data() + offset, sizeof(word));
-		sample = {+word, descriptor_fingerprint(bytes.data())};
+		sample = {+word, descriptor_fingerprint(bytes.data()), bytes};
 		return true;
 	}
 	if (!vm::try_access(address, &word, sizeof(word), false))
@@ -90,12 +97,14 @@ bool spu_sample_descriptor(u32 address, spu_descriptor_sample& sample)
 	return true;
 }
 
-static u64 descriptor_dma_fingerprint(u32 watched, u32 offset, u32 size, const u8* bytes)
+static u64 descriptor_dma_span(u32 watched, u32 offset, u32 size, const u8* bytes,
+	std::array<u8, spu_descriptor_span_bytes>& span)
 {
-	const u32 prefix = watched % descriptor_probe_bytes;
-	if (offset < prefix || size < descriptor_probe_bytes || offset - prefix > size - descriptor_probe_bytes)
+	const u32 prefix = watched % spu_descriptor_span_bytes;
+	if (offset < prefix || size < spu_descriptor_span_bytes || offset - prefix > size - spu_descriptor_span_bytes)
 		return 0;
-	return descriptor_fingerprint(bytes + offset - prefix);
+	std::memcpy(span.data(), bytes + offset - prefix, span.size());
+	return descriptor_fingerprint(span.data());
 }
 
 // LUTs for SPU instructions
@@ -1603,6 +1612,7 @@ struct spu_web_completed_dma
 	std::array<u32, 3> code{};
 	u64 fingerprint = 0;
 	u32 completed_flip = 0;
+	std::array<u8, spu_descriptor_span_bytes> descriptor_span{};
 };
 
 static constexpr u32 spu_web_dma_history_size = 16;
@@ -1673,7 +1683,8 @@ static void spu_web_append_descriptor_timeline(std::string& report)
 		if (transfer.publish_source_ea)
 			fmt::append(report, R"(,"sourceEa":%u,"sourceWord":%u)", transfer.publish_source_ea, transfer.publish_source_word);
 		if (transfer.fingerprint)
-			fmt::append(report, R"(,"fingerprint":"%016x")", transfer.fingerprint);
+			fmt::append(report, R"(,"fingerprint":"%016x","span":"%s")", transfer.fingerprint,
+				spu_descriptor_span_hex(transfer.descriptor_span));
 		fmt::append(report, R"(,"completedFlip":%u)", transfer.completed_flip);
 		if (!ppu_publish)
 			fmt::append(report, R"(,"code":"%08x%08x%08x","transferEa":%u,"lsa":%u,"size":%u)",
@@ -1724,8 +1735,10 @@ void spu_web_record_descriptor_publish(u32 address, u32 pc, u32 thread_id, u32 s
 		publish.pc = pc;
 		publish.value = sample.word;
 		publish.busy.clear(std::memory_order_release);
-		spu_web_record_fault_ea_event(sequence, {thread_id, pc, address, 0, sizeof(u32), sample.word, sample.word, 0, false,
-			source_address, +source_word, {}, sample.fingerprint}, true);
+		spu_web_completed_dma publication{thread_id, pc, address, 0, sizeof(u32), sample.word, sample.word, 0, false,
+			source_address, +source_word, {}, sample.fingerprint};
+		publication.descriptor_span = sample.span;
+		spu_web_record_fault_ea_event(sequence, publication, true);
 		if (first_publish)
 			std::fprintf(stderr, "RPCS3 Web PPU descriptor watch active: pc=0x%08x ea=0x%08x word=0x%08x\n", pc, address, sample.word);
 		return;
@@ -1828,18 +1841,19 @@ static void spu_web_dump_dma_history(const spu_thread& spu, const char* reason)
 			bool ppu_publish = false;
 			if (spu_web_read_fault_ea_event(sequence, transfer, ppu_publish))
 			{
+				const auto span = transfer.fingerprint ? spu_descriptor_span_hex(transfer.descriptor_span) : std::string{};
 				if (ppu_publish)
 				{
-					std::fprintf(stderr, "RPCS3 Web PPU descriptor publish history: seq=%llu thread=0x%x pc=0x%08x ea=0x%08x word=0x%08x source_ea=0x%08x source_word=0x%08x fingerprint=%016llx completed_flip=%u\n",
+					std::fprintf(stderr, "RPCS3 Web PPU descriptor publish history: seq=%llu thread=0x%x pc=0x%08x ea=0x%08x word=0x%08x source_ea=0x%08x source_word=0x%08x fingerprint=%016llx completed_flip=%u span=%s\n",
 						static_cast<unsigned long long>(sequence), transfer.thread, transfer.pc, transfer.ea, transfer.watched_word,
-						transfer.publish_source_ea, transfer.publish_source_word, static_cast<unsigned long long>(transfer.fingerprint), transfer.completed_flip);
+						transfer.publish_source_ea, transfer.publish_source_word, static_cast<unsigned long long>(transfer.fingerprint), transfer.completed_flip, span.c_str());
 					continue;
 				}
-				std::fprintf(stderr, "RPCS3 Web SPU watched EA history: seq=%llu direction=%s thread=0x%x pc=0x%05x ea=0x%08x word=0x%08x code=%08x%08x%08x transfer_ea=0x%08x lsa=0x%05x size=0x%x fingerprint=%016llx completed_flip=%u\n",
+				std::fprintf(stderr, "RPCS3 Web SPU watched EA history: seq=%llu direction=%s thread=0x%x pc=0x%05x ea=0x%08x word=0x%08x code=%08x%08x%08x transfer_ea=0x%08x lsa=0x%05x size=0x%x fingerprint=%016llx completed_flip=%u span=%s\n",
 					static_cast<unsigned long long>(sequence), transfer.is_get ? "GET" : "PUT", transfer.thread,
 					transfer.pc, transfer.ea + transfer.watched_offset, transfer.watched_word,
 					transfer.code[0], transfer.code[1], transfer.code[2], transfer.ea, transfer.lsa, transfer.size,
-					static_cast<unsigned long long>(transfer.fingerprint), transfer.completed_flip);
+					static_cast<unsigned long long>(transfer.fingerprint), transfer.completed_flip, span.c_str());
 			}
 		}
 	}
@@ -1917,7 +1931,7 @@ static void spu_web_dump_dma_history(const spu_thread& spu, const char* reason)
 				std::memcpy(&word, local_store + offset, sizeof(word));
 				spu_web_completed_dma transfer{spu->id, spu->pc, ea, lsa, size, 0, word, offset, is_get};
 				const u32 contiguous = std::min<u32>(size, SPU_LS_SIZE - (lsa & (SPU_LS_SIZE - 1)));
-				transfer.fingerprint = descriptor_dma_fingerprint(watched_ea, offset, contiguous, local_store);
+				transfer.fingerprint = descriptor_dma_span(watched_ea, offset, contiguous, local_store, transfer.descriptor_span);
 				for (u32 i = 0; i < transfer.code.size(); ++i)
 					transfer.code[i] = +spu->_ref<be_t<u32>>((spu->pc - 4 + i * 4) & 0x3fffc);
 				spu_web_record_fault_ea_event(sequence, transfer);
@@ -5280,11 +5294,13 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			be_t<u32> value;
 			std::memcpy(&value, word, sizeof(value));
 			const u32 pc = spu->pc;
-			const u64 fingerprint = descriptor_dma_fingerprint(ea, offset, std::min<u32>(size, SPU_LS_SIZE - lsa), word - offset);
-			std::fprintf(stderr, "RPCS3 native SPU DMA probe: direction=%s thread=0x%x pc=0x%05x ea=0x%08x ls=0x%05x size=0x%x offset=0x%x monotonicUs=%.3f word=0x%08x code=%08x%08x%08x fingerprint=%016llx\n",
+			std::array<u8, spu_descriptor_span_bytes> bytes{};
+			const u64 fingerprint = descriptor_dma_span(ea, offset, std::min<u32>(size, SPU_LS_SIZE - lsa), word - offset, bytes);
+			const auto span = fingerprint ? spu_descriptor_span_hex(bytes) : std::string{};
+			std::fprintf(stderr, "RPCS3 native SPU DMA probe: direction=%s thread=0x%x pc=0x%05x ea=0x%08x ls=0x%05x size=0x%x offset=0x%x monotonicUs=%.3f word=0x%08x code=%08x%08x%08x fingerprint=%016llx span=%s\n",
 				is_get ? "GET" : "PUT", spu->id, pc, ea, lsa, size, offset, utils::frame_timing::now_us(), +value,
 				+spu->_ref<be_t<u32>>((pc - 4) & 0x3fffc), +spu->_ref<be_t<u32>>(pc & 0x3fffc), +spu->_ref<be_t<u32>>((pc + 4) & 0x3fffc),
-				static_cast<unsigned long long>(fingerprint));
+				static_cast<unsigned long long>(fingerprint), span.c_str());
 		}
 	} dma_probe{_this, args.eal + watched_offset, args.lsa & (SPU_LS_SIZE - 1), watched_offset, args.size,
 		watched && probe_lsa <= SPU_LS_SIZE - sizeof(u32) ? ls + probe_lsa : nullptr, is_get};
