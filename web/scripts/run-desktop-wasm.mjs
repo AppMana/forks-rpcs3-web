@@ -16,6 +16,7 @@ import { Worker as NodeWorker } from "node:worker_threads";
 import { runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { percentile } from "./performance-metrics.mjs";
+import { replayTitleBundles } from "./replay-checkpoint.mjs";
 import { parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter } from "./spu-capture-options.mjs";
 
 if (typeof WebAssembly.Suspending !== "function") {
@@ -163,6 +164,7 @@ function parseArgs(argv) {
     else if (a === "--ppu-aot-bundle" && argv[i + 1]) opts.ppuAotBundle = argv[++i];
     else if (a === "--spu-aot-bundle" && argv[i + 1]) opts.spuAotBundle = argv[++i];
     else if (a === "--prx-aot-index" && argv[i + 1]) opts.prxAotIndex = argv[++i];
+    else if (a === "--title-aot-dir" && argv[i + 1]) opts.titleAotDir = argv[++i];
     else if (a === "--workers" && argv[i + 1]) opts.workers = Number(argv[++i]);
     else if (a === "--pthreads" && argv[i + 1]) opts.pthreadPoolSize = Number(argv[++i]);
     else if (a === "--spu-decoder" && argv[i + 1]) opts.spuDecoder = argv[++i];
@@ -360,6 +362,14 @@ async function initDesktopWebGpu(width, height) {
 
 async function main() {
   const opts = parseArgs(process.argv);
+  if (opts.titleAotDir) {
+    if (opts.ppuAotBundle || opts.prxAotIndex)
+      throw new Error("--title-aot-dir already supplies the PPU bundle and PRX index");
+    const bundles = await replayTitleBundles(publicDir, opts.titleAotDir, opts.spuAotBundle);
+    opts.ppuAotBundle = bundles.RPCS3_PPU_AOT_BUNDLE;
+    opts.prxAotIndex = bundles.RPCS3_PRX_AOT_INDEX;
+    opts.spuAotBundle = bundles.RPCS3_SPU_AOT_BUNDLE;
+  }
   prepareDesktopOpfs(opts.opfsDir, opts.mounts, /\.SAVESTAT(?:\.zst)?$/i.test(opts.bootPath ?? ""));
 
   const recompCacheDir = opts.coldRecomp
