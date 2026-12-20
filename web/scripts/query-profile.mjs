@@ -23,6 +23,7 @@
 //   node web/scripts/query-profile.mjs report.json --state-reference native-flips.json
 //   node web/scripts/query-profile.mjs report.json --descriptor-get-pc 0x08bd8 --top 5
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 4613 --gameplay-end-flip 4702
+//   node web/scripts/query-profile.mjs native-flips.json --replay-window --gameplay-start-flip 4601 --gameplay-end-flip 10600
 //   node web/scripts/query-profile.mjs link-report.json --search "cellSpurs|cellFiber" --top 8
 //   node web/scripts/query-profile.mjs link-report.json --importer 'EBOOT' --link-policy guest-aot --top 8
 //   node web/scripts/query-profile.mjs link-report.json --observed-imports gameplay-summary.json --search spurs --top 8
@@ -37,6 +38,7 @@
 import fs from "node:fs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
+import { percentile } from "./performance-metrics.mjs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import {
@@ -213,6 +215,35 @@ function summarizeDescriptorTimeline(data, result, opts) {
   return { records: timeline.length, matches: matches.length, events: matches.slice(-Math.max(1, opts.top)) };
 }
 
+function summarizeNativeReplayWindow(report, opts) {
+  const frames = report.frames;
+  const openingFlip = opts.gameplayStartFlip > 0 ? opts.gameplayStartFlip - 1 : frames[0].emuFlipId;
+  const closingFlip = Number.isFinite(opts.gameplayEndFlip) ? opts.gameplayEndFlip : frames.at(-1).emuFlipId;
+  const open = frames.findIndex(frame => frame.emuFlipId === openingFlip);
+  const close = frames.findIndex(frame => frame.emuFlipId === closingFlip);
+  if (open < 0 || close <= open) throw new Error(`Missing native flip samples for ${openingFlip} through ${closingFlip}`);
+
+  const intervals = [];
+  for (let index = open + 1; index <= close; index++) {
+    const previous = frames[index - 1];
+    const current = frames[index];
+    const elapsed = (current.monotonicUs - previous.monotonicUs) / 1000;
+    if (current.emuFlipId !== previous.emuFlipId + 1 || !Number.isFinite(elapsed) || elapsed <= 0) {
+      throw new Error(`Invalid native flip interval ending at ${current.emuFlipId}`);
+    }
+    intervals.push(elapsed);
+  }
+  const flips = closingFlip - openingFlip;
+  const elapsedMs = (frames[close].monotonicUs - frames[open].monotonicUs) / 1000;
+  return {
+    host: "native", openingFlip, closingFlip, flips, elapsedMs, fps: flips * 1000 / elapsedMs,
+    msPerFrame: { samples: intervals.length, p50: percentile(intervals, 0.5), p95: percentile(intervals, 0.95),
+      p99: percentile(intervals, 0.99), mean: elapsedMs / flips },
+    inputEntriesApplied: report.inputEntriesApplied,
+    droppedSamples: report.dropped,
+  };
+}
+
 function summarizeReportJson(data, opts) {
   if (opts.replayOptions) {
     const options = Object.fromEntries(Object.entries(data.options ?? {})
@@ -272,6 +303,10 @@ function summarizeReportJson(data, opts) {
   const time = (frame) => frame.hostTimeMs ?? frame.elapsedMs;
   const draws = (frame) => frame.directStats?.draws ?? frame.gpu?.stats?.draws;
   if (opts.replayWindow) {
+    const native = data.flips ?? data;
+    if (native.schemaVersion === 2 && native.frames?.length && Number.isFinite(native.frames[0].monotonicUs)) {
+      return summarizeNativeReplayWindow(native, opts);
+    }
     if (!frames.length && data.gameplayWindow) {
       const { start, end, flips, draws: drawCount, fps, elapsedMs, spuWgslDispatches } = data.gameplayWindow;
       if ((opts.gameplayStartFlip && opts.gameplayStartFlip !== start)

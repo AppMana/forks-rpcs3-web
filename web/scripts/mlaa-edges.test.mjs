@@ -987,7 +987,7 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
         JSON.parse(await readFile(pairingReferencePath, "utf8"))).kernels.parallelPair;
       if (pairingReferencePath) assert.ok(referencePair);
       const serial = await createMlaaFramebufferPass(device, {
-        ...passOptions, hleRunScan: false, kernels: { ...kernels, parallelPair: referencePair || undefined },
+        ...passOptions, kernels: { ...kernels, parallelPair: referencePair || undefined },
       });
       const serialReadback = device.createBuffer({ size: surfaceBytes, usage: COPY_DST | MAP_READ });
       try {
