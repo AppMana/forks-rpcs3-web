@@ -49,7 +49,7 @@ if (framePath === "--dma-range") {
   process.exit(0);
 }
 if (!framePath || !storePath || !["blend", "edge", "runs", "shape", "pair"].includes(phaseOption)) {
-  throw new Error("usage: locate-mlaa-capture-rows.mjs PAIRED_FRAME.bgra PAIRED_CALL.ls [blend|edge|runs|shape|pair] [first-horizontal-run-row|red|--compaction|--selector[=PC]|--width=PIXELS [COLUMN|spans]]");
+  throw new Error("usage: locate-mlaa-capture-rows.mjs PAIRED_FRAME.bgra PAIRED_CALL.ls [blend|edge|runs|shape|pair] [first-horizontal-run-row|red|--compaction[=BASE:CAPACITY:ROW_A:ROW_B] [COLUMN]|--selector[=PC]|--width=PIXELS [COLUMN|spans]]");
 }
 const [frame, localStore, registers] = await Promise.all([framePath, storePath, storePath + ".gpr"].map(path => readFile(path)));
 if (frame.length !== width * height * 8 || localStore.length !== localStoreBytes * 2 || registers.length !== 4096) {
@@ -57,13 +57,51 @@ if (frame.length !== width * height * 8 || localStore.length !== localStoreBytes
 }
 const rows = new Set();
 const reg = index => registers.readUInt32LE(index * 16 + 12);
-if (phaseOption === "shape" && rowOption === "--compaction") {
-  const [returnPc, base, count, rowA, rowB, capacity] = [0, 3, 4, 5, 6, 7].map(reg);
-  const counts = [registers.readUInt32LE(2048 + 60), registers.readUInt32LE(2048 + 56)];
+const explicitCompaction = rowOption?.startsWith("--compaction=");
+if (phaseOption === "shape" && (rowOption === "--compaction" || explicitCompaction)) {
+  const [base, capacity, rowA, rowB] = explicitCompaction
+    ? rowOption.slice("--compaction=".length).split(":").map(Number)
+    : [3, 7, 5, 6].map(reg);
+  const counts = explicitCompaction ? undefined : [registers.readUInt32LE(2048 + 60), registers.readUInt32LE(2048 + 56)];
   const before = localStore.subarray(0, localStoreBytes);
   const after = localStore.subarray(localStoreBytes);
+  if (![base, capacity, rowA, rowB].every(value => Number.isInteger(value) && value >= 0) ||
+    capacity < 1 || base + capacity * 32 > localStoreBytes ||
+    Math.max(rowA, rowB) + capacity * 4 > localStoreBytes || counts?.some(spanCount => spanCount > capacity)) {
+    throw new Error("compaction records exceed the captured local store");
+  }
   const hex = word => word.toString(16).padStart(8, "0");
-  console.log(JSON.stringify({ returnPc: hex(returnPc), base: hex(base), count, rowA: hex(rowA), rowB: hex(rowB), capacity, counts }));
+  console.log(JSON.stringify({ returnPc: hex(reg(0)), base: hex(base), count: explicitCompaction ? undefined : reg(4),
+    rowA: hex(rowA), rowB: hex(rowB), capacity, counts }));
+  if (columnOption !== undefined || explicitCompaction) {
+    const column = Number(columnOption);
+    if (!Number.isInteger(column) || column < 0 || column >= capacity) {
+      throw new RangeError("expected a column within the compaction row");
+    }
+    const rows = [rowA, rowB].map(address => {
+      const pixelAddress = address + column * 4;
+      return { address: hex(pixelAddress), before: hex(before.readUInt32BE(pixelAddress)), after: hex(after.readUInt32BE(pixelAddress)) };
+    });
+    const spans = [];
+    for (const [list, spanCount] of (counts ?? [capacity, capacity]).entries()) {
+      for (let index = 0; index < spanCount; index++) {
+        const address = base + (capacity - 1 - index) * 32 + list * 16;
+        const pointers = [after.readUInt32BE(address + 8), after.readUInt32BE(address + 12)];
+        if (explicitCompaction && (!pointers.includes(rowA) || !pointers.includes(rowB) ||
+          before.subarray(address, address + 16).equals(after.subarray(address, address + 16)))) continue;
+        const first = after.readUInt16BE(address) / 4;
+        const last = after.readUInt16BE(address + 2) / 4;
+        if (first <= column && column <= last) {
+          spans.push({ list, index, first, last, address: hex(address),
+            weights: [after.readUInt16BE(address + 4), after.readUInt16BE(address + 6)], pointers: pointers.map(hex) });
+        }
+      }
+    }
+    const inputPairs = explicitCompaction ? undefined : Array.from({ length: Math.min(reg(4), capacity, 8) }, (_, index) =>
+      Array.from({ length: 4 }, (_, word) => hex(before.readUInt32BE(base + index * 16 + word * 4))));
+    console.log(JSON.stringify({ column, rows, spanSource: explicitCompaction ? "changed-records" : "returned-lists", spans, inputPairs }));
+    process.exit(0);
+  }
   for (let slot = 0; slot < Math.min(capacity, 8); slot++) {
     const address = base + (capacity - 1 - slot) * 32;
     const words = Array.from({ length: 8 }, (_, index) => hex(after.readUInt32BE(address + index * 4)));

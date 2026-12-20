@@ -60,6 +60,7 @@ import { writeReplayReport } from "./replay-report.mjs";
 //   RPCS3_CAPTURE_SPU_CALL_LS=5:2768:0x001d1c30:0x00ffffff   Match masked bits of a local-store word
 //   RPCS3_CAPTURE_SPU_CALL_LS=3:-20:0x0009ff0d:0x00ffffff:2800   Follow a local-store pointer and match masked bits
 //   RPCS3_CAPTURE_SPU_CALL_RETURN=0x3bf20:0x211f34:0xffffff   Match a local-store word at return
+//   Append :changed to require that the masked word differs from the call entry
 //   RPCS3_CAPTURE_MLAA_FRAMEBUFFER=/tmp/frame.bgra  Capture paired 1280×720 download and upload pixels
 //   RPCS3_MLAA_SYNC_SPU_CAPTURE=1  Keep the framebuffer containing the matching SPU call or watched PUT
 //   RPCS3_MLAA_VERIFY_BUNDLE=/local-aot/mlaa.json   Compare the live framebuffer with the offline WebGPU pass

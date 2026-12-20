@@ -1246,14 +1246,18 @@ scope.addEventListener("message", async (event) => {
     if (returnFilter && !module._rpcs3_web_set_spu_capture_call_return) {
       throw new Error("SPU call return tracing requires a core with return filter support");
     }
-    const [returnAddress = 0xffffffff, returnWord = 0, returnMask = 0xffffffff] = returnFilter ?? [];
+    const [returnAddress = 0xffffffff, returnWord = 0, returnMask = 0xffffffff, returnChanged = false] = returnFilter ?? [];
     module._rpcs3_web_set_spu_capture_call_return?.(returnAddress, returnWord, returnMask);
     const secondReturnFilter = event.data.captureSpuCallReturn2;
     if (secondReturnFilter && !module._rpcs3_web_set_spu_capture_call_return2) {
       throw new Error("SPU call return tracing requires a core with two return filters");
     }
-    const [secondAddress = 0xffffffff, secondWord = 0, secondMask = 0xffffffff] = secondReturnFilter ?? [];
+    const [secondAddress = 0xffffffff, secondWord = 0, secondMask = 0xffffffff, secondChanged = false] = secondReturnFilter ?? [];
     module._rpcs3_web_set_spu_capture_call_return2?.(secondAddress, secondWord, secondMask);
+    if ((returnChanged || secondChanged) && !module._rpcs3_web_set_spu_capture_call_return_changed) {
+      throw new Error("This core does not support SPU call return changes");
+    }
+    module._rpcs3_web_set_spu_capture_call_return_changed?.(Number(returnChanged), Number(secondChanged));
     if (spuCallLsFilter && !module._rpcs3_web_set_spu_capture_call_ls) {
       throw new Error("This core does not support SPU call local-store filters");
     }

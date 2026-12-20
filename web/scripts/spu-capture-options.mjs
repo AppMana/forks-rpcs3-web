@@ -9,15 +9,21 @@ export function parseSpuCallRegisterFilters(value) {
 }
 
 export function parseSpuCallReturnFilters(value) {
-  const filters = value.split(",").map(filter => filter.split(":").map(Number));
-  if (filters.length > 2 || filters.some(filter => {
-    const [address, word, mask = 0xffffffff] = filter;
-    return ![2, 3].includes(filter.length) || !filter.every(Number.isInteger) ||
-      address < 0 || address >= 0x40000 || address % 4 || word < 0 || word > 0xffffffff || mask <= 0 || mask > 0xffffffff;
-  })) {
-    throw new Error("SPU call return capture accepts up to two ADDRESS:WORD[:MASK] filters separated by a comma");
-  }
-  return filters;
+  const filters = value.split(",");
+  const invalid = () => new Error("SPU call return capture accepts up to two ADDRESS:WORD[:MASK][:changed] filters separated by a comma");
+  if (filters.length > 2) throw invalid();
+  return filters.map(filter => {
+    const fields = filter.split(":");
+    const changed = fields.at(-1) === "changed";
+    if (changed) fields.pop();
+    const words = fields.map(Number);
+    const [address, word, mask = 0xffffffff] = words;
+    if (![2, 3].includes(words.length) || !words.every(Number.isInteger) ||
+      address < 0 || address >= 0x40000 || address % 4 || word < 0 || word > 0xffffffff || mask <= 0 || mask > 0xffffffff) {
+      throw invalid();
+    }
+    return changed ? [address, word, mask, true] : words;
+  });
 }
 
 export function parseSpuCallLsFilter(value) {

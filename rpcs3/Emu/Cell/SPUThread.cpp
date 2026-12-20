@@ -1059,7 +1059,14 @@ static struct
 	atomic_t<u32> address{umax};
 	atomic_t<u32> value{0};
 	atomic_t<u32> mask{umax};
+	atomic_t<bool> changed{false};
 } g_spu_web_capture_returns[2];
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_capture_call_return_changed(u32 first, u32 second)
+{
+	g_spu_web_capture_returns[0].changed = first != 0;
+	g_spu_web_capture_returns[1].changed = second != 0;
+}
 
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_capture_call_return(u32 address, u32 value, u32 mask)
 {
@@ -1175,7 +1182,15 @@ static void spu_web_capture_call(const spu_thread& spu, u32 pc)
 			for (const auto& filter : g_spu_web_capture_returns)
 			{
 				const u32 address = filter.address.load();
-				if (address < SPU_LS_SIZE && (+spu._ref<be_t<u32>>(address) & filter.mask.load()) != filter.value.load())
+				if (address >= SPU_LS_SIZE)
+					continue;
+				const u32 mask = filter.mask.load();
+				const u32 after = +spu._ref<be_t<u32>>(address) & mask;
+				const bool changed = filter.changed.load();
+				be_t<u32> before{};
+				if (changed)
+					std::memcpy(&before, capture.bytes.data() + address, sizeof(before));
+				if (after != filter.value.load() || (changed && (+before & mask) == after))
 				{
 					g_spu_web_capture_dma_state.release(0);
 					return;
