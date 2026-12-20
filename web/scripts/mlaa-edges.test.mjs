@@ -1294,7 +1294,9 @@ test("parallel pairing reproduces captured SPU descriptors for independent strip
     const lane = (reg, word = 0) => registers.readUInt32LE(reg * 16 + (3 - word) * 4);
     for (let word = 0; word < 4; word++) states[base + countAddress / 4 + word] = lane(10, word);
     const start = lane(8);
-    jobs.set([lane(3), lane(4), lane(5), lane(6), lane(7), start, countAddress, lane(0), lane(9), 720, 0, 720], index * 12);
+    const width = lane(11) / 4;
+    assert.ok(Number.isInteger(width) && width > 0 && width <= 1280, "invalid guest pairing width");
+    jobs.set([lane(3), lane(4), lane(5), lane(6), lane(7), start, countAddress, lane(0), lane(9), width, 0, width], index * 12);
     const end = registers.readUInt32LE(2048 + 3 * 16 + 12);
     assert.ok(end >= start && (end - start) % 16 === 0 && end - start <= capacity * 16);
     return Uint32Array.from({ length: (end - start) / 4 }, (_, word) => image.readUInt32BE(lsSize + start + word * 4));

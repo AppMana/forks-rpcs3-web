@@ -1378,6 +1378,8 @@ fn ${entryFnName}(@builtin(global_invocation_id) id: vec3u) {
   pair_r7 = vec4u(job.addresses.x, 0u, 0u, 0u);
   pair_r8 = vec4u(pairStart, 0u, 0u, 0u);
   pair_r9 = vec4u(job.output.x);
+  // The guest's terminal edge check uses the strip width in bytes.
+  pair_r11 = vec4u(job.output.y * 4u, 0u, 0u, 0u);
   pairPc = ${u32Hex(entryPc)};
   for (var block = 0u; block < 4096u; block++) {
     switch pairPc {
