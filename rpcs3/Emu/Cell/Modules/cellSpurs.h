@@ -1288,6 +1288,26 @@ struct alignas(128) spurs_taskset_signal_op
 	}
 };
 
+struct alignas(128) spurs_wkl_contention_op
+{
+	u8 wklReadyCount1[16];
+	u8 wklIdleSpuCountOrReadyCount2[16];
+	u8 wklCurrentContention[16];
+	u8 reserved[80];
+
+	bool release_preempted_workload(u32 wid, bool extended)
+	{
+		if (wid >= (extended ? CELL_SPURS_MAX_WORKLOAD2 : CELL_SPURS_MAX_WORKLOAD))
+			return false;
+		const u32 index = wid & 15;
+		const bool upper_bank = wid >= CELL_SPURS_MAX_WORKLOAD;
+		wklCurrentContention[index] -= upper_bank ? 0x10 : 0x01;
+		auto& requested = upper_bank ? wklReadyCount1[index] : wklIdleSpuCountOrReadyCount2[index];
+		--requested;
+		return true;
+	}
+};
+
 struct alignas(128) spurs_wkl_state_op
 {
 	SpursWorkloadState wklState1[0x10]; // 0x00

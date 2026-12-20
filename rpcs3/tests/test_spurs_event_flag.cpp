@@ -290,3 +290,21 @@ TEST(SpursPolicy, LastServiceTraceAcknowledgementNotifiesOnce)
 	EXPECT_EQ(line.trace.sysSrvMsgUpdateTrace, 0);
 	EXPECT_EQ(line.trace.sysSrvNotifyUpdateTraceComplete, 0);
 }
+
+TEST(SpursPolicy, PreemptedWorkloadReleasesItsContentionBank)
+{
+	spurs_wkl_contention_op line{};
+	line.wklCurrentContention[3] = 0x32;
+	line.wklReadyCount1[3] = 3;
+	line.wklIdleSpuCountOrReadyCount2[3] = 2;
+	EXPECT_FALSE(line.release_preempted_workload(19, false));
+	EXPECT_EQ(line.wklCurrentContention[3], 0x32);
+	EXPECT_TRUE(line.release_preempted_workload(19, true));
+	EXPECT_EQ(line.wklCurrentContention[3], 0x22);
+	EXPECT_EQ(line.wklReadyCount1[3], 2);
+	EXPECT_EQ(line.wklIdleSpuCountOrReadyCount2[3], 2);
+	EXPECT_TRUE(line.release_preempted_workload(3, true));
+	EXPECT_EQ(line.wklCurrentContention[3], 0x21);
+	EXPECT_EQ(line.wklReadyCount1[3], 2);
+	EXPECT_EQ(line.wklIdleSpuCountOrReadyCount2[3], 1);
+}

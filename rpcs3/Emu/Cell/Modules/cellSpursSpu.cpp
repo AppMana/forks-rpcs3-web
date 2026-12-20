@@ -1121,47 +1121,44 @@ void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt, u32 a
 // Restore state after executing the system workload
 void spursSysServiceCleanupAfterSystemWorkload(spu_thread& spu, SpursKernelContext* ctxt)
 {
-	u8 wklId;
-
-	bool do_return = false;
-
-	//vm::reservation_op(ctxt->spurs.ptr(&CellSpurs::wklState1).addr(), 128, [&]()
+	static_assert(offsetof(spurs_wkl_state_op, sysSrvPreemptWklId) ==
+		offsetof(CellSpurs, sysSrvPreemptWklId) - offsetof(CellSpurs, wklState1));
+	static_assert(offsetof(spurs_wkl_contention_op, wklCurrentContention) ==
+		offsetof(CellSpurs, wklCurrentContention));
+	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt->spurs.addr()));
+	const auto state_line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	u8 wklId = 0xff;
+	const bool claimed = vm::reservation_op<true>(spu, state_line, [&](spurs_wkl_state_op& state)
 	{
-		auto spurs = ctxt->spurs.get_ptr();
-
-		if (spurs->sysSrvPreemptWklId[ctxt->spuNum] == 0xFF)
-		{
-			do_return = true;
-			return;
-		}
-
-		wklId = spurs->sysSrvPreemptWklId[ctxt->spuNum];
-		spurs->sysSrvPreemptWklId[ctxt->spuNum] = 0xFF;
-
-		std::memcpy(spu._ptr<void>(0x2D80), spurs->wklState1, 128);
-	}//);
-
-	if (do_return) return;
+		if (ctxt->spuNum >= CELL_SPURS_MAX_SPU)
+			return false;
+		auto& preempted = state.sysSrvPreemptWklId[ctxt->spuNum];
+		if (preempted == 0xff)
+			return false;
+		wklId = std::exchange(preempted, 0xff);
+		std::memcpy(spu._ptr<void>(0x2D80), &state, sizeof(state));
+		return true;
+	});
+	if (!claimed)
+		return;
 
 	spursSysServiceActivateWorkload(spu, ctxt);
 
-	//vm::reservation_op(vm::cast(ctxt->spurs.addr()), 128, [&]()
+	const bool extended = (owner->flags1 & SF1_32_WORKLOADS) != 0;
+	const auto contention_line = vm::unsafe_ptr_cast<spurs_wkl_contention_op>(owner);
+	const bool released = vm::reservation_op<true>(spu, contention_line, [&](spurs_wkl_contention_op& state)
 	{
-		auto spurs = ctxt->spurs.get_ptr();
-
-		if (wklId >= CELL_SPURS_MAX_WORKLOAD)
-		{
-			spurs->wklCurrentContention[wklId & 0x0F] -= 0x10;
-			spurs->wklReadyCount1[wklId & 0x0F].raw() -= 1;
-		}
-		else
-		{
-			spurs->wklCurrentContention[wklId & 0x0F] -= 0x01;
-			spurs->wklIdleSpuCountOrReadyCount2[wklId & 0x0F].raw() -= 1;
-		}
-
-		std::memcpy(spu._ptr<void>(0x100), spurs, 128);
-	}//);
+		if (!state.release_preempted_workload(wklId, extended))
+			return false;
+		std::memcpy(spu._ptr<void>(0x100), &state, sizeof(state));
+		return true;
+	});
+	if (!released)
+	{
+		spu_log.error("SPURS invalid contention on release of preempted workload %u", wklId);
+		spursHalt(spu);
+		return;
+	}
 
 	// Set the current workload id to the id of the pre-empted workload since cellSpursModulePutTrace
 	// uses the current worload id to determine the workload to which the trace belongs
