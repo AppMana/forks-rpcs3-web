@@ -21,11 +21,13 @@ function descriptorWordChanges(before, after) {
 export function pairDescriptorReads(events, opts, format, inWindow = () => true) {
   const filter = opts.search ? new RegExp(opts.search, "i") : null;
   const latest = new Map();
+  const localStoreFields = new Map();
   const reads = [];
   const observations = { publishedWord: 0, overwrittenWord: 0, otherWord: 0, noPublication: 0 };
   const fingerprints = { matchingPublication: 0, differingPublication: 0, unavailable: 0 };
   let firstDivergence = null;
   let firstInterveningOverwrite = null;
+  let firstPublicationSourceMismatch = null;
   for (const event of events) {
     const { ea, kind, pc } = event;
     let slot = latest.get(ea);
@@ -36,6 +38,11 @@ export function pairDescriptorReads(events, opts, format, inWindow = () => true)
     if (kind === "publish") {
       slot.publication = event;
       slot.publications++;
+      // The publication probe runs after the descriptor copy. An overlapping
+      // PUT may already have changed the destination before it is sampled.
+      if (event.sourceEa && event.sourceWord !== undefined && event.word !== event.sourceWord && inWindow(event)) {
+        firstPublicationSourceMismatch ??= { ...format(event), priorPut: slot.put ? format(slot.put) : null };
+      }
     }
     if (kind === "put") slot.put = event;
     if (kind === "publish" || kind === "put") slot.write = event;
@@ -43,13 +50,22 @@ export function pairDescriptorReads(events, opts, format, inWindow = () => true)
     const observed = format(event);
     if (filter && !filter.test(JSON.stringify(observed))) continue;
     const { publication, put, write, publications } = slot;
+    const hasSource = publication?.sourceEa && publication.sourceWord !== undefined;
+    const expectedWord = hasSource ? publication.sourceWord : publication?.word;
     const matchesFingerprint = write => event.fingerprint && write?.fingerprint ? event.fingerprint === write.fingerprint : null;
     const fingerprintMatchesPublication = matchesFingerprint(publication);
     const fingerprintMatchesPut = matchesFingerprint(put);
-    if (!publication) observations.noPublication++;
-    else if (event.word === publication.word) observations.publishedWord++;
-    else if (write?.kind === "put" && event.word === write.word) observations.overwrittenWord++;
-    else observations.otherWord++;
+    const observation = !publication ? "noPublication" : event.word === expectedWord ? "publishedWord" :
+      write?.kind === "put" && event.word === write.word ? "overwrittenWord" : "otherWord";
+    observations[observation]++;
+    let localStoreAddress;
+    const offset = event.offset ?? (Number.isInteger(event.transferEa) ? event.ea - event.transferEa : undefined);
+    if (Number.isInteger(event.lsa) && Number.isInteger(offset) && offset >= 0) {
+      localStoreAddress = `0x${((event.lsa + offset) & 0x3ffff).toString(16)}`;
+      const field = localStoreFields.get(localStoreAddress) ?? { publishedWord: 0, overwrittenWord: 0, otherWord: 0, noPublication: 0 };
+      field[observation]++;
+      localStoreFields.set(localStoreAddress, field);
+    }
     if (fingerprintMatchesPublication === null) fingerprints.unavailable++;
     else if (fingerprintMatchesPublication) fingerprints.matchingPublication++;
     else fingerprints.differingPublication++;
@@ -57,16 +73,19 @@ export function pairDescriptorReads(events, opts, format, inWindow = () => true)
     const read = { ...observed, publicationsObserved: publications, priorWrite: write ? format(write) : null,
       priorPublication: publication ? format(publication) : null, priorPut: put ? format(put) : null,
       fingerprintMatchesPublication, fingerprintMatchesPut,
+      ...(localStoreAddress ? { localStoreAddress } : {}),
+      ...(hasSource ? { matchesPublicationSource: event.word === expectedWord } : {}),
       putRelativeToPublication: put && publication ? (put === write ? "after" : "before") : null };
     reads.push(read);
-    if (!publication || (event.word === publication.word && fingerprintMatchesPublication !== false)) continue;
+    if (!publication || (event.word === expectedWord && fingerprintMatchesPublication !== false)) continue;
     const describeDivergence = () => ({ ...read, changedWords: descriptorWordChanges(publication.span, event.span) });
     firstDivergence ??= describeDivergence();
     if (write?.kind === "put" && (fingerprintMatchesPut ?? (event.word === put.word))) {
       firstInterveningOverwrite ??= describeDivergence();
     }
   }
-  return { records: events.length, matches: reads.length, observations, fingerprints, firstDivergence,
+  return { records: events.length, matches: reads.length, observations, fingerprints,
+    localStoreFields: Object.fromEntries(localStoreFields), firstPublicationSourceMismatch, firstDivergence,
     firstInterveningOverwrite, reads: reads.slice(-Math.max(1, opts.top)) };
 }
 
@@ -93,7 +112,7 @@ export function descriptorTimeline(report, result = report.result ?? report) {
       events.set(Number(seq), { seq: Number(seq), kind: direction.toLowerCase(),
         thread: Number(thread), pc: Number(pc), ea: Number(ea), word: Number(word), code,
         ...sample,
-        ...(transferEa ? { transferEa: Number(transferEa), lsa: Number(lsa), size: Number(size) } : {}) });
+        ...(transferEa ? { transferEa: Number(transferEa), lsa: Number(lsa), size: Number(size), offset: Number(ea) - Number(transferEa) } : {}) });
       continue;
     }
     const publish = /PPU descriptor publish history: seq=(\d+) thread=(0x[\da-f]+) pc=(0x[\da-f]+) ea=(0x[\da-f]+) word=(0x[\da-f]+)(?: source_ea=(0x[\da-f]+) source_word=(0x[\da-f]+))?/i.exec(line);

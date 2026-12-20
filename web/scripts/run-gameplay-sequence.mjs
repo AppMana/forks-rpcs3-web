@@ -340,9 +340,10 @@ const summary = {
   strictAotVerified,
   droppedPackets,
   stoppedCleanly,
-  spuDispatchProfile: report.result?.spuDispatchProfile ?? null,
+  spuDispatchProfile: report.result?.spuDispatchProfile
+    ? Object.fromEntries(Object.entries(report.result.spuDispatchProfile).filter(([key]) => key !== "descriptorTimeline")) : null,
   fiberContextHle,
-  descriptorTimeline: descriptorTimeline(report),
+  descriptorRecords: descriptorTimeline(report).length,
   accurateSpuDma: env.RPCS3_ACCURATE_SPU_DMA === undefined ? null : env.RPCS3_ACCURATE_SPU_DMA === "1",
   spuAotRegions: env.RPCS3_SPU_AOT_REGIONS !== "0",
   requestedResolutionScale: env.RPCS3_RESOLUTION_SCALE ? Number(env.RPCS3_RESOLUTION_SCALE) : null,

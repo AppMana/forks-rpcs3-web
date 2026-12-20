@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { matchesSpuCallCapture, parseSpuCallReturnFilters } from "./spu-capture-options.mjs";
+import { matchesSpuCallCapture, parsePpuDescriptorPublish, parseSpuCallReturnFilters } from "./spu-capture-options.mjs";
 
 test("requires a paired call capture and rejects a fault snapshot", () => {
   const entryPc = 0xa4e8;
@@ -20,4 +20,11 @@ test("SPU return filters retain the original format and optionally require maske
     [[0x100, 0x42, 0xffffffff, true], [0x200, 0x43, 0xff, true]]);
   assert.throws(() => parseSpuCallReturnFilters("0x101:0x42:changed"), /return capture/);
   assert.throws(() => parseSpuCallReturnFilters("0x100:0x42:changed:0xff"), /return capture/);
+});
+
+test("publication tracing requires an enabled descriptor trace and watched addresses", () => {
+  const filter = "0x613d1c:3:0x9c:0x100";
+  assert.deepEqual(parsePpuDescriptorPublish(filter, true, [0x135d0b9c]), [0x613d1c, 3, 0x9c, 0x100]);
+  assert.throws(() => parsePpuDescriptorPublish(filter, false, [0x135d0b9c]), /requires descriptor history/);
+  assert.throws(() => parsePpuDescriptorPublish(filter, true, []), /watched addresses/);
 });

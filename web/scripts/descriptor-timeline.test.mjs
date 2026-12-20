@@ -45,6 +45,33 @@ test("distinguishes a same-word span change from reads without a baseline", () =
   assert.equal(report.firstInterveningOverwrite, null);
 });
 
+test("detects a descriptor already overwritten at the publication sample", () => {
+  const report = pairDescriptorReads([
+    event(1, "put", 0x3f800000, "tile"),
+    { ...event(2, "publish", 0x3f800000, "tile"), sourceEa: 0x135d079c, sourceWord: 0xd3b930 },
+    event(3, "get", 0x3f800000, "tile"),
+  ], options, value => value);
+  assert.equal(report.firstPublicationSourceMismatch.seq, 2);
+  assert.equal(report.firstPublicationSourceMismatch.priorPut.seq, 1);
+  assert.equal(report.firstDivergence.seq, 3);
+  assert.equal(report.firstDivergence.matchesPublicationSource, false);
+  assert.equal(report.observations.publishedWord, 0);
+  assert.equal(report.firstInterveningOverwrite, null);
+});
+
+test("reports neighboring words separately when a DMA spans both descriptor fields", () => {
+  const report = pairDescriptorReads([
+    event(1, "publish", 0xd3b930, undefined, slot - 0x80),
+    event(2, "publish", 0xd3b930, undefined),
+    { ...event(3, "get", 0xbf2943dd, undefined, slot - 0x80), lsa: 0x3de90, offset: 0x1c },
+    { ...event(4, "get", 0xd3b930, undefined), lsa: 0x3de90, offset: 0x9c },
+  ], options, value => value);
+  assert.equal(report.matches, 2);
+  assert.equal(report.firstDivergence.localStoreAddress, "0x3deac");
+  assert.equal(report.localStoreFields["0x3deac"].otherWord, 1);
+  assert.equal(report.localStoreFields["0x3df2c"].publishedWord, 1);
+});
+
 test("extends sampled history with the fatal worker's ring snapshot", () => {
   const publication = event(14, "publish", 0xd3b930, "descriptor");
   const descriptorLogs = [

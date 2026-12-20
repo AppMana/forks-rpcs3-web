@@ -3,6 +3,32 @@ import { readFile, writeFile } from "node:fs/promises";
 import { analyzeSpuLeafRegisterFlow, compileSpuBlockToWgsl, compileSpuLeafToWgsl, compileSpuRegionToWgsl, spuWgslDirectTargets, spuWgslEntryPrefixLength } from "../public/rpcs3-spu-wgsl.mjs";
 
 const [imagePath, ...options] = process.argv.slice(2);
+const localWords = options.find(option => option.startsWith("--local-words="));
+const captureRegisters = options.find(option => option.startsWith("--capture-registers="));
+if (localWords || captureRegisters) {
+  const lsSize = 0x40000;
+  const range = localWords?.slice("--local-words=".length).split(":") ?? ["0", "0"];
+  const number = value => value?.trim() ? Number(value) : NaN;
+  const [address, count] = range.map(number);
+  const registers = captureRegisters?.slice("--capture-registers=".length).split(",").map(number) ?? [];
+  if (options.length !== Number(Boolean(localWords)) + Number(Boolean(captureRegisters)) ||
+      range.length !== 2 || !Number.isInteger(address) || address < 0 || address % 4 || !Number.isInteger(count) ||
+      count < Number(Boolean(localWords)) || count > 32 || address + count * 4 > lsSize || registers.length > 24 ||
+      registers.some(register => !Number.isInteger(register) || register < 0 || register > 127)) {
+    throw new Error("usage: inspect-spu-wgsl.mjs CAPTURE.ls [--local-words=ALIGNED_ADDRESS:COUNT] [--capture-registers=REG,...]");
+  }
+  const store = localWords && await readFile(imagePath);
+  const gprs = captureRegisters && await readFile(`${imagePath}.gpr`);
+  if ((store && store.length !== lsSize) || (gprs && gprs.length !== 0x800)) {
+    throw new Error("Expected a single SPU local-store or register snapshot");
+  }
+  const hex = word => `0x${word.toString(16).padStart(8, "0")}`;
+  if (store) console.log(JSON.stringify({ address: hex(address), words: Array.from({ length: count }, (_, index) =>
+    hex(store.readUInt32BE(address + index * 4))) }));
+  if (gprs) console.log(JSON.stringify({ preferredLanes: Object.fromEntries(registers.map(register =>
+    [`r${register}`, hex(gprs.readUInt32LE(register * 16 + 12))])) }));
+  process.exit(0);
+}
 if (options.length === 1 && ["--pair-effects", "--pairing-abi"].includes(options[0])) {
   const localStoreSize = 0x40000;
   const [capture, registers] = await Promise.all([readFile(imagePath), readFile(`${imagePath}.gpr`)]);

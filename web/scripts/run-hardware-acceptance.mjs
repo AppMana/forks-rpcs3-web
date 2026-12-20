@@ -212,7 +212,9 @@ if (watchSpuDmaAddress !== undefined &&
   throw new Error("RPCS3_WATCH_SPU_DMA_EA requires an aligned guest address");
 }
 const watchSpuFaultEas = env.RPCS3_WATCH_SPU_FAULT_EA?.split(",").map(Number) ?? [];
-const watchPpuDescriptorPublish = parsePpuDescriptorPublish(env.RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH, captureSpuFault, watchSpuFaultEas);
+const captureDescriptorHistory = env.RPCS3_CAPTURE_DESCRIPTOR_HISTORY === "1";
+const descriptorTrace = captureSpuFault || captureDescriptorHistory;
+const watchPpuDescriptorPublish = parsePpuDescriptorPublish(env.RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH, descriptorTrace, watchSpuFaultEas);
 const descriptorWatchStartFlip = parseDescriptorWatchStartFlip(env.RPCS3_DESCRIPTOR_WATCH_START_FLIP, watchSpuFaultEas);
 const captureSpuPutTransition = env.RPCS3_CAPTURE_SPU_PUT_TRANSITION?.split(":").map(Number);
 if (captureSpuPutTransition && (!spuDmaCapturePath || !watchSpuFaultEas.length ||
@@ -220,10 +222,10 @@ if (captureSpuPutTransition && (!spuDmaCapturePath || !watchSpuFaultEas.length |
   !captureSpuPutTransition.every(word => Number.isInteger(word) && word >= 0 && word <= 0xffffffff))) {
   throw new Error("RPCS3_CAPTURE_SPU_PUT_TRANSITION requires a capture path, watched addresses and two distinct 32-bit words");
 }
-if (watchSpuFaultEas.length && ((!captureSpuFault && !captureSpuPutTransition) || watchSpuFaultEas.length > 8 ||
+if (watchSpuFaultEas.length && ((!descriptorTrace && !captureSpuPutTransition) || watchSpuFaultEas.length > 8 ||
   watchSpuFaultEas.some(ea => !Number.isInteger(ea) || ea <= 0 || ea > 0xfffffffc || ea % 4) ||
   new Set(watchSpuFaultEas).size !== watchSpuFaultEas.length)) {
-  throw new Error("RPCS3_WATCH_SPU_FAULT_EA requires fault capture and up to eight distinct aligned guest addresses");
+  throw new Error("RPCS3_WATCH_SPU_FAULT_EA requires descriptor history, fault or PUT transition capture, and up to eight distinct aligned guest addresses");
 }
 if (spuDmaCapturePath && !captureSpuLive && !captureSpuLsWrite && !captureSpuFault && !captureSpuEventWait && !captureSpuPutTransition &&
   (!env.RPCS3_WATCH_SPU_LS || !env.RPCS3_CAPTURE_SPU_DMA_OPCODE)) {
@@ -334,7 +336,7 @@ const runOptions = {
   mlaaVerifyBundle,
   directSubmitDraws,
   captureSpuFault,
-  captureDescriptorHistory: env.RPCS3_CAPTURE_DESCRIPTOR_HISTORY === "1",
+  captureDescriptorHistory,
   watchSpuFaultEas,
   watchPpuDescriptorPublish,
   descriptorWatchStartFlip,

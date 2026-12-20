@@ -1196,7 +1196,7 @@ scope.addEventListener("message", async (event) => {
     const faultWatch = event.data.watchSpuFaultEas ?? (event.data.watchSpuFaultEa ? [event.data.watchSpuFaultEa] : []);
     pendingDescriptorWatch = undefined;
     descriptorWatchActualFlip = undefined;
-    descriptorTraceEnabled = event.data.captureSpuFault === true && faultWatch.length > 0;
+    descriptorTraceEnabled = (event.data.captureSpuFault === true || event.data.captureDescriptorHistory === true) && faultWatch.length > 0;
     collectDescriptorHistory = descriptorTraceEnabled && event.data.captureDescriptorHistory === true;
     descriptorHistory.clear();
     descriptorHistoryFloor = 0;

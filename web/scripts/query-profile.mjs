@@ -876,6 +876,7 @@ if (opts.nativeDmaTimeline) {
   if (opts.descriptorGetPc !== undefined) {
     const events = records.map(record => ({
       kind: record.direction.toLowerCase(), ea: Number(record.ea), pc: Number(record.pc), word: Number(record.word),
+      lsa: Number(record.ls), offset: Number(record.offset),
       fingerprint: record.fingerprint, span: record.span,
       endingFlip: record.endingFlip, record,
     }));
@@ -963,7 +964,12 @@ if (opts.watchWriters) {
     ...(flipPublications ? { flipPublications } : {}) }, null, 2));
   process.exit(0);
 }
-const raw = JSON.parse(fs.readFileSync(targetFile, "utf8"));
+let raw = JSON.parse(fs.readFileSync(targetFile, "utf8"));
+if (opts.descriptorTimeline && Number.isInteger(raw?.descriptorRecords) && typeof raw.report === "string") {
+  const reportPath = path.resolve(path.dirname(targetFile), raw.report);
+  const siblingReport = path.join(path.dirname(targetFile), path.basename(reportPath));
+  raw = JSON.parse(fs.readFileSync(fs.existsSync(reportPath) ? reportPath : siblingReport, "utf8"));
+}
 
 if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
   if (opts.semaphoreSpan && opts.semaphoreAddress === undefined) {

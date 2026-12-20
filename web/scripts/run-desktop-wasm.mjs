@@ -274,12 +274,13 @@ function parseArgs(argv) {
   }
   if (opts.gameplayWindow && opts.completion !== "frame") throw new Error("--gameplay-window requires frame completion");
   const watchedFaultAddresses = opts.watchSpuFaultEas;
-  if (watchedFaultAddresses && (!opts.captureSpuFault || watchedFaultAddresses.length > 8 ||
+  const descriptorTrace = opts.captureSpuFault || opts.captureDescriptorHistory;
+  if (watchedFaultAddresses && (!descriptorTrace || watchedFaultAddresses.length > 8 ||
     watchedFaultAddresses.some(address => !Number.isInteger(address) || address <= 0 || address > 0xfffffffc || address % 4) ||
     new Set(watchedFaultAddresses).size !== watchedFaultAddresses.length)) {
-    throw new Error("--watch-spu-fault-ea requires --capture-spu-fault and up to eight distinct aligned guest addresses");
+    throw new Error("--watch-spu-fault-ea requires --capture-spu-fault or --capture-descriptor-history and up to eight distinct aligned guest addresses");
   }
-  opts.watchPpuDescriptorPublish = parsePpuDescriptorPublish(opts.watchPpuDescriptorPublish, opts.captureSpuFault, watchedFaultAddresses);
+  opts.watchPpuDescriptorPublish = parsePpuDescriptorPublish(opts.watchPpuDescriptorPublish, descriptorTrace, watchedFaultAddresses);
   opts.descriptorWatchStartFlip = parseDescriptorWatchStartFlip(opts.descriptorWatchStartFlip, watchedFaultAddresses);
   if ((opts.captureSpuEntry || opts.captureSpuCall) && (!opts.captureSpuDmaPath || opts.watchSpuLs === undefined || opts.captureSpuDmaOpcode === undefined)) {
     throw new Error("SPU entry and call capture require --capture-spu-dma, --watch-spu-ls and --capture-spu-dma-opcode");
