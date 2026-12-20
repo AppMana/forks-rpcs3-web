@@ -21,6 +21,7 @@
 #include "PPUInterpreter.h"
 #include "PPUAnalyser.h"
 #include "PPUFirmwareScope.h"
+#include "SPUDescriptorProbe.h"
 #include "Modules/FiberContext.h"
 #include "Utilities/FiberFirmwareAbi.h"
 #include "PPUModule.h"
@@ -5624,13 +5625,13 @@ static void ppu_native_publish_probe(u32 base)
 	const u32 address = base + probe.offset;
 	if (address != probe.ea || (probe.first_flip && utils::frame_timing::position() < probe.first_flip))
 		return;
-	be_t<u32> word{};
-	if (!vm::try_access(address, &word, sizeof(word), false))
+	spu_descriptor_sample sample;
+	if (!spu_sample_descriptor(address, sample))
 		return;
 	static atomic_t<u32> samples{0};
 	if (samples.fetch_add(1) < 1024)
-		std::fprintf(stderr, "RPCS3 native PPU publish probe: pc=0x%08x ea=0x%08x monotonicUs=%.3f word=0x%08x\n",
-			probe.pc, address, utils::frame_timing::now_us(), +word);
+		std::fprintf(stderr, "RPCS3 native PPU publish probe: pc=0x%08x ea=0x%08x monotonicUs=%.3f word=0x%08x fingerprint=%016llx\n",
+			probe.pc, address, utils::frame_timing::now_us(), sample.word, static_cast<unsigned long long>(sample.fingerprint));
 }
 #endif
 
