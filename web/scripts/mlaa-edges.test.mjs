@@ -1968,7 +1968,7 @@ test("batched compaction and blending preserve strip order on a shared row", asy
     const second = [width, 1, 1, 2];
     const { STORAGE, COPY_DST, COPY_SRC, MAP_READ } = globals.GPUBufferUsage;
     const encode = await createMlaaSpanBlendBatch(device);
-    async function render(groups, encodePass = encode, pairRecords = pair, seed = input) {
+    async function render(groups, encodePass = encode, pairRecords = pair, seed = input, firstOwnerPairs) {
       const pixels = device.createBuffer({ size: input.byteLength, usage: STORAGE | COPY_SRC | COPY_DST });
       const readback = device.createBuffer({ size: input.byteLength, usage: COPY_DST | MAP_READ });
       device.queue.writeBuffer(pixels, 0, seed);
@@ -1978,11 +1978,17 @@ test("batched compaction and blending preserve strip order on a shared row", asy
         const pairs = uploadSpuArguments(device, Uint32Array.from(strips.flatMap(() => pairRecords)));
         const strip = uploadSpuArguments(device, Uint32Array.from(strips.flat()));
         const spanCapacity = count * pairRecords.length / 4 * 48;
-        const primary = device.createBuffer({ size: spanCapacity, usage: STORAGE });
-        const secondary = device.createBuffer({ size: spanCapacity, usage: STORAGE });
-        const primaryParams = device.createBuffer({ size: count * 8, usage: STORAGE });
-        const secondaryParams = device.createBuffer({ size: count * 8, usage: STORAGE });
-        encodePass(encoder, { width, pixels, pairs, primary, secondary, primaryParams, secondaryParams, strip });
+        const primary = device.createBuffer({ size: spanCapacity, usage: STORAGE | COPY_SRC });
+        const secondary = device.createBuffer({ size: spanCapacity, usage: STORAGE | COPY_SRC });
+        const primaryParams = device.createBuffer({ size: count * 8, usage: STORAGE | COPY_SRC });
+        const secondaryParams = device.createBuffer({ size: count * 8, usage: STORAGE | COPY_SRC });
+        const prepareFirstOwner = firstOwnerPairs && (() => {
+          const records = Uint32Array.from(strips.flatMap(() => firstOwnerPairs));
+          const source = device.createBuffer({ size: records.byteLength, usage: COPY_DST | COPY_SRC });
+          device.queue.writeBuffer(source, 0, records);
+          encoder.copyBufferToBuffer(source, 0, pairs, 0, records.byteLength);
+        });
+        encodePass(encoder, { width, pixels, pairs, primary, secondary, primaryParams, secondaryParams, strip }, prepareFirstOwner);
       }
       encoder.copyBufferToBuffer(pixels, 0, readback, 0, input.byteLength);
       device.queue.submit([encoder.finish()]);
@@ -2044,6 +2050,25 @@ test("batched compaction and blending preserve strip order on a shared row", asy
       pixelRowStride: 1, pixelColumnStride: 3, tileColumns: 1, partitionBlend: true,
     });
     assert.deepEqual(await render(tile, partitionedSeam, seamPair, columns), expected);
+    const separateOwners = await createMlaaSpanBlendBatch(device, {
+      pixelRowStride: 1, pixelColumnStride: 3, tileColumns: 1, partitionBlend: true,
+      seamBuffers: {
+        spans: device.createBuffer({ size: 96, usage: STORAGE | COPY_DST }),
+        params: device.createBuffer({ size: 16, usage: STORAGE | COPY_DST }),
+      },
+    });
+    const secondaryOwnerPair = [0x0000001c, 0xffffffff, 0x80008000, 0];
+    const emptyPair = [0xffffffff, 0xffffffff, 0, 0];
+    const oneSeam = [[first, [width, 0, 1, 2]]];
+    const secondOwnerOutput = await render(oneSeam, vertical, secondaryOwnerPair, columns);
+    assert.notDeepEqual(secondOwnerOutput, columns);
+    assert.deepEqual(await render(oneSeam, separateOwners, secondaryOwnerPair, columns, emptyPair), secondOwnerOutput,
+      "the second owner publishes its secondary span even when the first owner has no spans");
+    const firstOwnerPair = [0xffffffff, 0x0000001c, 0, 0x80008000];
+    const firstOwnerOutput = await render(oneSeam, vertical, firstOwnerPair, columns);
+    assert.notDeepEqual(firstOwnerOutput, columns);
+    assert.deepEqual(await render(oneSeam, separateOwners, emptyPair, columns, firstOwnerPair), firstOwnerOutput,
+      "the second owner leaves the first owner's secondary output visible on its own side");
   } finally {
     device.destroy();
   }

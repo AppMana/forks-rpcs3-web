@@ -503,7 +503,7 @@ ${MLAA_BLEND_KERNEL_WGSL}
 @group(0) @binding(2) var<storage, read> secondary: array<Span>;
 @group(0) @binding(3) var<storage, read> primaryParams: array<vec2u>;
 @group(0) @binding(4) var<storage, read> secondaryParams: array<vec2u>;
-@group(0) @binding(5) var<storage, read> seamPrimary: array<Span>;
+@group(0) @binding(5) var<storage, read> seamSpans: array<Span>;
 @group(0) @binding(6) var<storage, read> seamParams: array<vec2u>;
 @group(0) @binding(7) var<storage, read> seamHaloOrder: array<u32>;
 override jobRows: u32 = 0u;
@@ -512,7 +512,43 @@ override separateSeamOwners: bool = false;
 override blendWorkgroupSize: u32 = 64u;
 var<workgroup> stripParams: vec3u;
 var<workgroup> sourceQuad: array<u32, 4>;
-var<workgroup> seamCount: u32;
+var<workgroup> seamCounts: vec2u;
+
+fn blendSecondary(span: Span, lane: u32, width: u32, halo: ptr<function, array<vec2u, 32>>) {
+  // The SPU retains the active lanes from its first source quad.
+  storageBarrier();
+  let mid = (span.first + span.last) / 2u;
+  let start = select(span.first, mid, span.firstWeight == 0u);
+  let rowStride = select(pixelRowStride, width, pixelRowStride == 0u);
+  let reusesQuad = (lane & 3u) >= (start & 3u);
+  let sourceColumn = (start & ~3u) | (lane & 3u);
+  if ((lane & ~3u) == (start & 60u)) {
+    var color = 0u;
+    if (sourceColumn < width) {
+      if (span.rowB == 0xffffffffu) {
+        let wrapped = (*halo)[sourceColumn / 64u];
+        color = select(pixels[sourceColumn * pixelColumnStride], wrapped.x, wrapped.y != 0u);
+      } else {
+        color = pixels[span.rowB * rowStride + sourceColumn * pixelColumnStride];
+      }
+    }
+    sourceQuad[lane & 3u] = color;
+  }
+  workgroupBarrier();
+  let source = sourceQuad[lane & 3u];
+  workgroupBarrier();
+  let first = span.first + ((lane - span.first) & 63u);
+  let end = min(span.last + 1u, width);
+  for (var x = first; x < end; x += 64u) {
+    var sourceColor = source;
+    if (!reusesQuad) {
+      let sourceIndex = select(0u, span.rowB, span.rowB != 0xffffffffu) * rowStride + x * pixelColumnStride;
+      let saved = (*halo)[x / 64u];
+      sourceColor = select(pixels[sourceIndex], saved.x, span.rowB == 0xffffffffu && saved.y != 0u);
+    }
+    blendSpan(span, x, width, true, sourceColor, 0xffffffffu, &(*halo)[x / 64u]);
+  }
+}
 
 // Primary spans only read their own column. Secondary spans reuse the
 // matching lane of a source quad, so columns with different residues
@@ -523,22 +559,27 @@ fn blendSpanBatch(@builtin(local_invocation_index) localLane: u32, @builtin(work
   let stripCount = arrayLength(&primaryParams);
   let primaryCapacity = arrayLength(&primary) / stripCount;
   let secondaryCapacity = arrayLength(&secondary) / stripCount;
+  let seamCapacity = arrayLength(&seamSpans) / arrayLength(&seamParams);
   for (var strip = 0u; strip < stripCount; strip++) {
     let seam = seamColumns != 0u && strip + 1u < stripCount && (strip + 1u) % max(seamColumns, 1u) == 0u;
+    let bothOwners = seam && separateSeamOwners;
     let seamIndex = strip / max(seamColumns, 1u);
     if (localLane == 0u) {
       stripParams = vec3u(primaryParams[strip], secondaryParams[strip].y);
-      seamCount = 0u;
-      if (seam && separateSeamOwners) { seamCount = seamParams[seamIndex].y; }
+      seamCounts = vec2u(0u);
+      if (bothOwners) {
+        seamCounts = vec2u(seamParams[2u * seamIndex].y, seamParams[2u * seamIndex + 1u].y);
+      }
     }
     let params = workgroupUniformLoad(&stripParams);
-    let secondCount = workgroupUniformLoad(&seamCount);
-    if (params.y == 0u && params.z == 0u && secondCount == 0u) { continue; }
+    let secondCounts = workgroupUniformLoad(&seamCounts);
+    if (params.y == 0u && params.z == 0u && all(secondCounts == vec2u(0u))) { continue; }
     // Suppress the primary cross-row write to the preceding job's halo.
     let nextJob = strip + 1u < stripCount && jobRows != 0u && (strip + 1u) % max(jobRows, 1u) == 0u;
     let skipRow = select(0xffffffffu, strip, nextJob);
     var halo: array<vec2u, 32>;
-    let replaySeam = seam && (params.y != 0u || secondCount != 0u);
+    let replaySeam = seam && (params.y != 0u || secondCounts.x != 0u ||
+      (bothOwners && (params.z != 0u || secondCounts.y != 0u)));
     let readsPublishedHalo = separateSeamOwners && seamIndex < 32u &&
       (seamHaloOrder[0] & (1u << (seamIndex & 31u))) != 0u;
     var seamColors: array<vec3u, 32>;
@@ -559,13 +600,21 @@ fn blendSpanBatch(@builtin(local_invocation_index) localLane: u32, @builtin(work
         }
       }
       let secondOwner = phase == 1u && separateSeamOwners;
-      for (var i = 0u; i < select(params.y, secondCount, secondOwner); i++) {
+      for (var i = 0u; i < select(params.y, secondCounts.x, secondOwner); i++) {
         var span = primary[strip * primaryCapacity + i];
-        if (secondOwner) { span = seamPrimary[seamIndex * primaryCapacity + i]; }
+        if (secondOwner) { span = seamSpans[2u * seamIndex * seamCapacity + i]; }
         let first = span.first + ((lane - span.first) & 63u);
         let end = min(span.last + 1u, params.x);
         for (var x = first; x < end; x += 64u) {
           blendSpan(span, x, params.x, false, 0u, skipRow, &halo[x / 64u]);
+        }
+      }
+      if (bothOwners) {
+        // Each tile blends its secondary spans before handing off its halo.
+        for (var i = 0u; i < select(params.z, secondCounts.y, secondOwner); i++) {
+          var span = secondary[strip * secondaryCapacity + i];
+          if (secondOwner) { span = seamSpans[(2u * seamIndex + 1u) * seamCapacity + i]; }
+          blendSecondary(span, lane, params.x, &halo);
         }
       }
     }
@@ -574,41 +623,9 @@ fn blendSpanBatch(@builtin(local_invocation_index) localLane: u32, @builtin(work
         pixels[strip + 1u + x * pixelColumnStride] = seamColors[x / 64u].z;
       }
     }
-    for (var i = 0u; i < params.z; i++) {
-      // The SPU retains the active lanes from its first source quad.
-      storageBarrier();
-      let span = secondary[strip * secondaryCapacity + i];
-      let mid = (span.first + span.last) / 2u;
-      let start = select(span.first, mid, span.firstWeight == 0u);
-      let rowStride = select(pixelRowStride, params.x, pixelRowStride == 0u);
-      let reusesQuad = (lane & 3u) >= (start & 3u);
-      let sourceColumn = (start & ~3u) | (lane & 3u);
-      if ((lane & ~3u) == (start & 60u)) {
-        var color = 0u;
-        if (sourceColumn < params.x) {
-          if (span.rowB == 0xffffffffu) {
-            let wrapped = halo[sourceColumn / 64u];
-            color = select(pixels[sourceColumn * pixelColumnStride], wrapped.x, wrapped.y != 0u);
-          } else {
-            color = pixels[span.rowB * rowStride + sourceColumn * pixelColumnStride];
-          }
-        }
-        sourceQuad[lane & 3u] = color;
-      }
-      workgroupBarrier();
-      let source = sourceQuad[lane & 3u];
-      workgroupBarrier();
-      let first = span.first + ((lane - span.first) & 63u);
-      let end = min(span.last + 1u, params.x);
-      for (var x = first; x < end; x += 64u) {
-        var sourceColor = source;
-        if (!reusesQuad) {
-          let sourceIndex = select(0u, span.rowB, span.rowB != 0xffffffffu) * rowStride + x * pixelColumnStride;
-          let saved = halo[x / 64u];
-          sourceColor = select(pixels[sourceIndex], saved.x, span.rowB == 0xffffffffu && saved.y != 0u);
-        }
-        // Secondary spans publish their single-row write at job boundaries.
-        blendSpan(span, x, params.x, true, sourceColor, 0xffffffffu, &halo[x / 64u]);
+    if (!bothOwners) {
+      for (var i = 0u; i < params.z; i++) {
+        blendSecondary(secondary[strip * secondaryCapacity + i], lane, params.x, &halo);
       }
     }
   }
@@ -1121,14 +1138,17 @@ export async function createMlaaSpanBlendBatch(device, { pixelRowStride = 0, pix
       compactSeams(encoder, buffers);
       const spanBytes = primary.size / (primaryParams.size / 8);
       for (let slot = tileColumns - 1, seam = 0; slot + 1 < primaryParams.size / 8; slot += tileColumns, seam++) {
-        encoder.copyBufferToBuffer(primary, slot * spanBytes, seamBuffers.primary, seam * spanBytes, spanBytes);
-        encoder.copyBufferToBuffer(primaryParams, slot * 8, seamBuffers.params, seam * 8, 8);
+        const firstList = 2 * seam;
+        encoder.copyBufferToBuffer(primary, slot * spanBytes, seamBuffers.spans, firstList * spanBytes, spanBytes);
+        encoder.copyBufferToBuffer(secondary, slot * spanBytes, seamBuffers.spans, (firstList + 1) * spanBytes, spanBytes);
+        encoder.copyBufferToBuffer(primaryParams, slot * 8, seamBuffers.params, firstList * 8, 8);
+        encoder.copyBufferToBuffer(secondaryParams, slot * 8, seamBuffers.params, (firstList + 1) * 8, 8);
       }
       prepareFirstOwner();
     }
     compact(encoder, buffers);
     encodeMlaaPass(device, encoder, blend, [pixels, primary, secondary, primaryParams, secondaryParams,
-      seamBuffers?.primary ?? primary, seamBuffers?.params ?? primaryParams, seamHaloOrder ?? primaryParams],
+      seamBuffers?.spans ?? primary, seamBuffers?.params ?? primaryParams, seamHaloOrder ?? primaryParams],
       [partitionBlend ? 4 : 1]);
   };
 }
@@ -1292,7 +1312,7 @@ export async function createMlaaFramebufferDirection(device, {
   const slots = stripCount * listsPerState;
   const preparePairNeighbors = bundle.kernels.parallelPair?.preparedPairNeighbors === true;
   const seams = preparePairNeighbors && tileColumns ? Math.floor((slots - 1) / tileColumns) : 0;
-  const seamBuffers = seams ? { primary: storage(seams * capacity * 48), params: storage(seams * 8) } : undefined;
+  const seamBuffers = seams ? { spans: storage(seams * capacity * 96), params: storage(seams * 16) } : undefined;
   const pairOrder = bundle.kernels.parallelPair?.orderedJobs ? storage(slots * (MLAA_PAIR_JOB_BUCKETS + 1) * 4) : undefined;
   const pairInput = (strip, slot) => {
     const list = candidateLists?.[strip] ?? slot;
@@ -1468,7 +1488,7 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
     pairShader && pairPipeline(),
     Promise.all(directions.map(direction => direction.seamBuffers && kernels.parallelPair?.sparseJobs &&
       pairPipeline({ jobOffset: direction.tileColumns - 1, jobStride: direction.tileColumns,
-        jobCount: direction.seamBuffers.params.size / 8 }))),
+        jobCount: direction.seamBuffers.params.size / 16 }))),
     canOrderPairs && pairPipeline({ orderedDispatch: 1 }),
     canOrderPairs && device.createComputePipelineAsync({
       label: "orderPairJobs", layout: "auto",
@@ -1563,7 +1583,7 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
         const encodePairs = seamOnly => {
           if (parallelPair && args.pairBatch) {
             const sparsePipeline = seamOnly && seamPair[index];
-            const jobs = sparsePipeline ? direction.seamBuffers.params.size / 8 : args.pairBatch.size / 48;
+            const jobs = sparsePipeline ? direction.seamBuffers.params.size / 16 : args.pairBatch.size / 48;
             const workgroupSize = kernels.parallelPair.workgroupSize ?? 1;
             const reorder = !sparsePipeline && orderPairs && direction.pairOrder;
             if (reorder) encodeMlaaPass(device, encoder, orderPairs, [state, args.pairBatch, direction.pairOrder], [1]);
