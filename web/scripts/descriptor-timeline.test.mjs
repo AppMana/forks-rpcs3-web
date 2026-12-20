@@ -1,0 +1,59 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { descriptorTimeline, pairDescriptorReads } from "./descriptor-timeline.mjs";
+
+const consumerPc = 0x8bd8;
+const slot = 0x135d0b9c;
+const options = { descriptorGetPc: consumerPc, top: 1 };
+const event = (seq, kind, word, fingerprint, ea = slot) => ({
+  seq, kind, word, fingerprint, ea, pc: kind === "get" ? consumerPc : 0,
+});
+
+test("keeps the first overwritten descriptor when later reads fill the output window", () => {
+  const events = [
+    event(1, "put", 0x3f800000, "tile"),
+    event(2, "publish", 0xd3b930, "descriptor"),
+    event(3, "get", 0xd3b930, "descriptor"),
+    event(4, "put", 0x3f800000, "tile"),
+    event(5, "get", 0x3f800000, "tile"),
+    event(6, "publish", 0xd3b930, "descriptor"),
+    event(7, "get", 0xd3b930, "descriptor"),
+  ];
+  const report = pairDescriptorReads(events, options, value => value, value => value.seq >= 3);
+  assert.deepEqual(report.observations, { publishedWord: 2, overwrittenWord: 1, otherWord: 0, noPublication: 0 });
+  assert.deepEqual(report.fingerprints, { matchingPublication: 2, differingPublication: 1, unavailable: 0 });
+  assert.equal(report.firstDivergence.seq, 5);
+  assert.equal(report.firstInterveningOverwrite.priorPut.seq, 4);
+  assert.equal(report.firstDivergence.priorPublication.seq, 2);
+  assert.equal(report.firstDivergence.publicationsObserved, 1);
+  assert.equal(report.reads[0].seq, 7);
+  assert.equal(report.reads[0].putRelativeToPublication, "before");
+});
+
+test("distinguishes a same-word span change from reads without a baseline", () => {
+  const report = pairDescriptorReads([
+    event(1, "get", 0, undefined, slot + 4),
+    event(2, "publish", 10, "before"),
+    event(3, "get", 10, "after"),
+    event(4, "put", 10, "unrelated"),
+    event(5, "get", 10, "after"),
+  ], options, value => value);
+  assert.equal(report.observations.noPublication, 1);
+  assert.equal(report.observations.publishedWord, 2);
+  assert.equal(report.fingerprints.differingPublication, 2);
+  assert.equal(report.firstDivergence.seq, 3);
+  assert.equal(report.firstInterveningOverwrite, null);
+});
+
+test("extends sampled history with the fatal worker's ring snapshot", () => {
+  const publication = event(14, "publish", 0xd3b930, "descriptor");
+  const descriptorLogs = [
+    "PPU descriptor publish history: seq=14 thread=0x1000000 pc=0x613d1c ea=0x135d0b9c word=0x00d3b930",
+    "SPU watched EA history: seq=23 direction=PUT thread=0x2000002 pc=0x07f48 ea=0x135d0b9c word=0x3f800000",
+    "SPU watched EA history: seq=24 direction=GET thread=0x2000002 pc=0x08bd8 ea=0x135d0b9c word=0x3f800000",
+  ];
+  const events = descriptorTimeline({ descriptorTimeline: [publication], descriptorLogs });
+  assert.deepEqual(events.map(value => value.seq), [14, 23, 24]);
+  assert.equal(events[0], publication);
+  assert.equal(pairDescriptorReads(events, options, value => value).firstInterveningOverwrite.seq, 24);
+});

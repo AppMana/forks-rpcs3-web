@@ -332,6 +332,7 @@ const runOptions = {
   mlaaVerifyBundle,
   directSubmitDraws,
   captureSpuFault,
+  captureDescriptorHistory: env.RPCS3_CAPTURE_DESCRIPTOR_HISTORY === "1",
   watchSpuFaultEas,
   watchPpuDescriptorPublish,
   descriptorWatchStartFlip,

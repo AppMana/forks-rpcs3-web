@@ -146,7 +146,8 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
         clearDeadlines();
         const error = new Error(`real RPCS3 runtime failed: ${event.data.detail}; logs=${JSON.stringify(event.data.logs ?? [])}`);
         error.partial = { ok: false, detail: event.data.detail, logs: event.data.logs,
-          frames, flipTimings, timingDrops, events: events.slice(-40), spuDmaCapture: event.data.spuDmaCapture };
+          frames, flipTimings, timingDrops, events: events.slice(-40), spuDmaCapture: event.data.spuDmaCapture,
+          descriptorTimeline: event.data.descriptorTimeline, descriptorLogs: event.data.descriptorLogs };
         await stopHostProfilers();
         worker.terminate();
         reject(error);
@@ -514,6 +515,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       readColorBuffers: options.readColorBuffers,
       tracePadDelivery: options.tracePadDelivery,
       captureSpuFault: options.captureSpuFault,
+      captureDescriptorHistory: options.captureDescriptorHistory,
       packetTimeoutMs: options.packetTimeoutMs ?? Math.max(1_000, timeoutMs - 5_000),
       progressIntervalMs: options.progressIntervalMs,
       pthreadPoolSize: options.pthreadPoolSize,

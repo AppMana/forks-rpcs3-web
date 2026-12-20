@@ -36,7 +36,7 @@
 //   node web/scripts/query-profile.mjs native.log --native-dma-timeline --state-reference native-flips.json --gameplay-start-flip 4601
 //   node web/scripts/query-profile.mjs capture.ls --spu-call
 import fs from "node:fs";
-import { descriptorTimeline, parseDescriptorFingerprint } from "./descriptor-timeline.mjs";
+import { descriptorTimeline, pairDescriptorReads, parseDescriptorFingerprint } from "./descriptor-timeline.mjs";
 import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
 import { percentile } from "./performance-metrics.mjs";
 import path from "node:path";
@@ -165,41 +165,6 @@ function categorizeFunction(fn = "", url = "") {
   return "other";
 }
 
-function pairDescriptorReads(events, opts, format, inWindow = () => true) {
-  const filter = opts.search ? new RegExp(opts.search, "i") : null;
-  const priorWrites = new Map();
-  const priorPuts = new Map();
-  const priorPublications = new Map();
-  const publicationCounts = new Map();
-  const reads = [];
-  const observations = { publishedWord: 0, overwrittenWord: 0, otherWord: 0, noPublication: 0 };
-  for (const event of events) {
-    const { ea, kind, pc } = event;
-    if (kind === "publish") {
-      priorPublications.set(ea, event);
-      publicationCounts.set(ea, (publicationCounts.get(ea) ?? 0) + 1);
-    }
-    if (kind === "put") priorPuts.set(ea, event);
-    if (kind === "publish" || kind === "put") priorWrites.set(ea, event);
-    if (kind !== "get" || pc !== opts.descriptorGetPc || !inWindow(event)) continue;
-    const observed = format(event);
-    if (filter && !filter.test(JSON.stringify(observed))) continue;
-    const write = priorWrites.get(ea);
-    const put = priorPuts.get(ea);
-    const publication = priorPublications.get(ea);
-    if (!publication) observations.noPublication++;
-    else if (event.word === publication.word) observations.publishedWord++;
-    else if (write?.kind === "put" && event.word === write.word) observations.overwrittenWord++;
-    else observations.otherWord++;
-    reads.push({ ...observed, publicationsObserved: publicationCounts.get(ea) ?? 0, priorWrite: write ? format(write) : null,
-      priorPublication: publication ? format(publication) : null, priorPut: put ? format(put) : null,
-      fingerprintMatchesPublication: event.fingerprint && publication?.fingerprint ? event.fingerprint === publication.fingerprint : null,
-      fingerprintMatchesPut: event.fingerprint && put?.fingerprint ? event.fingerprint === put.fingerprint : null,
-      putRelativeToPublication: put && publication ? (put === write ? "after" : "before") : null });
-  }
-  return { records: events.length, matches: reads.length, observations, reads: reads.slice(-Math.max(1, opts.top)) };
-}
-
 function summarizeDescriptorTimeline(data, result, opts) {
   const timeline = descriptorTimeline(data, result);
   const hex = value => `0x${value.toString(16).padStart(8, "0")}`;
@@ -217,8 +182,11 @@ function summarizeDescriptorTimeline(data, result, opts) {
     if (filterByFlip && timeline.length && !timeline.some(event => Number.isSafeInteger(event.completedFlip))) {
       throw new Error("Filtering the Web descriptor timeline by flip requires flip-aware capture");
     }
-    return pairDescriptorReads([...timeline].sort((a, b) => a.seq - b.seq), opts, format, event => !filterByFlip ||
-      (event.completedFlip + 1 >= opts.gameplayStartFlip && event.completedFlip + 1 <= opts.gameplayEndFlip));
+    const sorted = [...timeline].sort((a, b) => a.seq - b.seq);
+    const gaps = sorted.slice(1).reduce((count, event, index) => count + Math.max(0, event.seq - sorted[index].seq - 1), 0);
+    return { descriptorSequence: { first: sorted[0]?.seq ?? null, last: sorted.at(-1)?.seq ?? null, gaps },
+      ...pairDescriptorReads(sorted, opts, format, event => !filterByFlip ||
+        (event.completedFlip + 1 >= opts.gameplayStartFlip && event.completedFlip + 1 <= opts.gameplayEndFlip)) };
   }
   const matches = timeline.map(format).filter(event => !filter || filter.test(JSON.stringify(event)));
   return { records: timeline.length, matches: matches.length, events: matches.slice(-Math.max(1, opts.top)) };

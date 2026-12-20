@@ -3,14 +3,65 @@ export function parseDescriptorFingerprint(line) {
   return fingerprint === "0000000000000000" ? undefined : fingerprint;
 }
 
+export function pairDescriptorReads(events, opts, format, inWindow = () => true) {
+  const filter = opts.search ? new RegExp(opts.search, "i") : null;
+  const latest = new Map();
+  const reads = [];
+  const observations = { publishedWord: 0, overwrittenWord: 0, otherWord: 0, noPublication: 0 };
+  const fingerprints = { matchingPublication: 0, differingPublication: 0, unavailable: 0 };
+  let firstDivergence = null;
+  let firstInterveningOverwrite = null;
+  for (const event of events) {
+    const { ea, kind, pc } = event;
+    let slot = latest.get(ea);
+    if (!slot) {
+      slot = { publications: 0 };
+      latest.set(ea, slot);
+    }
+    if (kind === "publish") {
+      slot.publication = event;
+      slot.publications++;
+    }
+    if (kind === "put") slot.put = event;
+    if (kind === "publish" || kind === "put") slot.write = event;
+    if (kind !== "get" || pc !== opts.descriptorGetPc || !inWindow(event)) continue;
+    const observed = format(event);
+    if (filter && !filter.test(JSON.stringify(observed))) continue;
+    const { publication, put, write, publications } = slot;
+    const matchesFingerprint = write => event.fingerprint && write?.fingerprint ? event.fingerprint === write.fingerprint : null;
+    const fingerprintMatchesPublication = matchesFingerprint(publication);
+    const fingerprintMatchesPut = matchesFingerprint(put);
+    if (!publication) observations.noPublication++;
+    else if (event.word === publication.word) observations.publishedWord++;
+    else if (write?.kind === "put" && event.word === write.word) observations.overwrittenWord++;
+    else observations.otherWord++;
+    if (fingerprintMatchesPublication === null) fingerprints.unavailable++;
+    else if (fingerprintMatchesPublication) fingerprints.matchingPublication++;
+    else fingerprints.differingPublication++;
+
+    const read = { ...observed, publicationsObserved: publications, priorWrite: write ? format(write) : null,
+      priorPublication: publication ? format(publication) : null, priorPut: put ? format(put) : null,
+      fingerprintMatchesPublication, fingerprintMatchesPut,
+      putRelativeToPublication: put && publication ? (put === write ? "after" : "before") : null };
+    reads.push(read);
+    if (!publication || (event.word === publication.word && fingerprintMatchesPublication !== false)) continue;
+    firstDivergence ??= read;
+    if (write?.kind === "put" && (fingerprintMatchesPut ?? (event.word === put.word))) {
+      firstInterveningOverwrite ??= read;
+    }
+  }
+  return { records: events.length, matches: reads.length, observations, fingerprints, firstDivergence,
+    firstInterveningOverwrite, reads: reads.slice(-Math.max(1, opts.top)) };
+}
+
 export function descriptorTimeline(report, result = report.result ?? report) {
   const structured = [
     result.shutdown?.descriptorTimeline, result.spuDispatchProfile?.descriptorTimeline, result.descriptorTimeline,
   ].find(events => events?.length);
-  if (structured) return structured;
+  if (structured && !result.descriptorLogs?.length) return structured;
 
-  const events = new Map();
-  for (const line of report.browserConsole ?? []) {
+  const events = new Map(structured?.map(event => [event.seq, event]));
+  for (const line of result.descriptorLogs ?? report.browserConsole ?? []) {
     const fingerprint = parseDescriptorFingerprint(line);
     const completedFlip = Number(/\bcompleted_flip=(\d+)\b/.exec(line)?.[1]);
     const sample = {
@@ -20,6 +71,7 @@ export function descriptorTimeline(report, result = report.result ?? report) {
     const dma = /SPU watched EA history: seq=(\d+) direction=(GET|PUT) thread=(0x[\da-f]+) pc=(0x[\da-f]+) ea=(0x[\da-f]+) word=(0x[\da-f]+)(?: code=([\da-f]{24}))?(?: transfer_ea=(0x[\da-f]+) lsa=(0x[\da-f]+) size=(0x[\da-f]+))?/i.exec(line);
     if (dma) {
       const [, seq, direction, thread, pc, ea, word, code, transferEa, lsa, size] = dma;
+      if (events.has(Number(seq))) continue;
       events.set(Number(seq), { seq: Number(seq), kind: direction.toLowerCase(),
         thread: Number(thread), pc: Number(pc), ea: Number(ea), word: Number(word), code,
         ...sample,
@@ -29,6 +81,7 @@ export function descriptorTimeline(report, result = report.result ?? report) {
     const publish = /PPU descriptor publish history: seq=(\d+) thread=(0x[\da-f]+) pc=(0x[\da-f]+) ea=(0x[\da-f]+) word=(0x[\da-f]+)(?: source_ea=(0x[\da-f]+) source_word=(0x[\da-f]+))?/i.exec(line);
     if (publish) {
       const [, seq, thread, pc, ea, word, sourceEa, sourceWord] = publish;
+      if (events.has(Number(seq))) continue;
       events.set(Number(seq), { seq: Number(seq), kind: "publish",
         thread: Number(thread), pc: Number(pc), ea: Number(ea), word: Number(word),
         ...sample,

@@ -22,6 +22,9 @@ let watchAddress = 0;
 let watchSpuDmaAddress = 0;
 let watchSpuDmaLs;
 let descriptorTraceEnabled = false;
+let collectDescriptorHistory = false;
+let descriptorHistoryFloor = 0;
+const descriptorHistory = new Map();
 let stateProbeEnabled = false;
 let padDeliveryTraceEnabled = false;
 
@@ -123,14 +126,30 @@ function readSpuDmaCapture() {
   };
 }
 
+function readDescriptorEvents() {
+  if (!descriptorTraceEnabled || !module?._rpcs3_web_spu_dispatch_profile_report) return undefined;
+  return JSON.parse(module.ccall("rpcs3_web_spu_dispatch_profile_report", "string", [], [])).descriptorTimeline;
+}
+
+function sampleDescriptorHistory() {
+  const events = readDescriptorEvents();
+  if (!collectDescriptorHistory) return events;
+  for (const event of events ?? []) {
+    if (event.seq > descriptorHistoryFloor) descriptorHistory.set(event.seq, event);
+  }
+}
+
 function recordLog(line) {
   const text = String(line);
   logs.push(text);
   if (persistentStrictAot && !strictAotFailure && text.startsWith("RPCS3 thread fatal error:")) {
     strictAotFailure = true;
-    const descriptorLogs = descriptorTraceEnabled ? logs.slice(-1024).filter(line =>
-      line.includes("SPU watched EA history:") || line.includes("PPU descriptor publish history:")) : undefined;
-    scope.postMessage({ type: "runtime-fatal", detail: text, logs: logs.slice(-30), descriptorLogs, spuDmaCapture: readSpuDmaCapture() });
+    const descriptorLogs = descriptorTraceEnabled ? logs.slice(-1024).filter(line => {
+      if (!line.includes("SPU watched EA history:") && !line.includes("PPU descriptor publish history:")) return false;
+      return !collectDescriptorHistory || Number(/\bseq=(\d+)\b/.exec(line)?.[1]) > descriptorHistoryFloor;
+    }) : undefined;
+    scope.postMessage({ type: "runtime-fatal", detail: text, logs: logs.slice(-30), descriptorLogs,
+      descriptorTimeline: collectDescriptorHistory ? [...descriptorHistory.values()] : undefined, spuDmaCapture: readSpuDmaCapture() });
   }
   const marker = text.indexOf("RPCS3-DISPATCH/1 ");
   if (marker >= 0) {
@@ -596,6 +615,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     pendingDescriptorWatch = undefined;
     descriptorWatchActualFlip = emuFlipId;
   }
+  if (collectDescriptorHistory && !pendingDescriptorWatch) sampleDescriptorHistory();
   if (watchStartFlip && emuFlipId >= watchStartFlip) {
     if (watchCaptureLive) module._rpcs3_web_set_spu_dma_capture?.(0xffffffff, 1);
     if (watchCaptureLsWriteOpcode !== undefined) module._rpcs3_web_set_spu_dma_capture?.(watchCaptureLsWriteOpcode, 5);
@@ -881,9 +901,8 @@ scope.addEventListener("message", async (event) => {
       const shutdownStackReport = stackReport();
       const shutdownWorkingSet = workingSet({ arena: true });
       const shutdownTimings = stoppedCleanly && module ? frameTimings() : undefined;
-      const descriptorTimeline = descriptorTraceEnabled && module?._rpcs3_web_spu_dispatch_profile_report
-        ? JSON.parse(module.ccall("rpcs3_web_spu_dispatch_profile_report", "string", [], [])).descriptorTimeline
-        : undefined;
+      const latestDescriptorEvents = sampleDescriptorHistory();
+      const descriptorTimeline = collectDescriptorHistory ? [...descriptorHistory.values()] : latestDescriptorEvents;
       const stateProbe = stateProbeEnabled && module
         ? JSON.parse(module.ccall("rpcs3_web_state_probe_report", "string", [], [])) : undefined;
       const stoppedGuestFlip = stoppedCleanly && savestateBytes > 0
@@ -1173,6 +1192,9 @@ scope.addEventListener("message", async (event) => {
     pendingDescriptorWatch = undefined;
     descriptorWatchActualFlip = undefined;
     descriptorTraceEnabled = event.data.captureSpuFault === true && faultWatch.length > 0;
+    collectDescriptorHistory = descriptorTraceEnabled && event.data.captureDescriptorHistory === true;
+    descriptorHistory.clear();
+    descriptorHistoryFloor = 0;
     if (faultWatch.length > 1 && !module._rpcs3_web_set_spu_fault_watch_ea_slot) {
       throw new Error("This core does not support watching multiple SPU DMA fault addresses");
     }
@@ -1187,9 +1209,10 @@ scope.addEventListener("message", async (event) => {
       throw new Error("This core does not support tracing PPU descriptor copy sources");
     }
     const armDescriptorWatch = () => {
+      if (collectDescriptorHistory) descriptorHistoryFloor = readDescriptorEvents()?.at(-1)?.seq ?? 0;
       module._rpcs3_web_set_ppu_descriptor_publish_source_stack?.(publishWatch?.[3] ?? 0xffffffff);
       module._rpcs3_web_set_ppu_descriptor_publish_watch?.(publishWatch?.[0] ?? 0, publishWatch?.[1] ?? 0, publishWatch?.[2] ?? 0);
-      for (let slot = 1; slot < faultWatch.length; slot++) module._rpcs3_web_set_spu_fault_watch_ea_slot(slot, faultWatch[slot]);
+      for (let slot = 1; slot < 8; slot++) module._rpcs3_web_set_spu_fault_watch_ea_slot?.(slot, faultWatch[slot] ?? 0);
       module._rpcs3_web_set_spu_fault_watch_ea?.(faultWatch[0] ?? 0);
     };
     const descriptorWatchStartFlip = Number(event.data.descriptorWatchStartFlip) >>> 0;

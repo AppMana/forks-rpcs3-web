@@ -222,6 +222,7 @@ function parseArgs(argv) {
       }
     }
     else if (a === "--capture-spu-fault") opts.captureSpuFault = true;
+    else if (a === "--capture-descriptor-history") opts.captureDescriptorHistory = true;
     else if (a === "--watch-spu-fault-ea" && argv[i + 1]) opts.watchSpuFaultEas = argv[++i].split(",").map(Number);
     else if (a === "--mount" && argv[i + 1]) opts.mounts.push(argv[++i]);
     else throw new Error(`Unknown argument: ${a}`);
@@ -471,6 +472,7 @@ async function main() {
   let faultCaptureError;
   let faultCapture;
   let faultTrace;
+  let faultTimeline;
   let lastCompletedFrame;
   let framesCaptured = 0;
   let reportWritten = false;
@@ -556,6 +558,7 @@ async function main() {
       if (fatalError) return;
       fatalError = new Error(`runtime-fatal: ${msg.detail}\n${(msg.logs || []).slice(-30).join("\n")}`);
       faultTrace = msg.descriptorLogs;
+      faultTimeline = msg.descriptorTimeline;
       try {
         writeSpuDmaCapture(msg.spuDmaCapture);
         if (opts.captureSpuDmaPath && msg.spuDmaCapture) {
@@ -658,6 +661,7 @@ async function main() {
       captureSpuCallLs: opts.captureSpuCallLs,
       captureSpuCallSkip: opts.captureSpuCallSkip,
       captureSpuFault: opts.captureSpuFault,
+      captureDescriptorHistory: opts.captureDescriptorHistory,
       watchSpuFaultEas: opts.watchSpuFaultEas,
       watchPpuDescriptorPublish: opts.watchPpuDescriptorPublish,
       descriptorWatchStartFlip: opts.descriptorWatchStartFlip,
@@ -1024,7 +1028,9 @@ async function main() {
         lastProgress,
         faultCapture,
         faultCaptureError,
-        descriptorTimeline: faultTrace ? descriptorTimeline({ browserConsole: faultTrace }) : undefined,
+        descriptorTimeline: faultTrace || faultTimeline ? descriptorTimeline({
+          descriptorTimeline: faultTimeline, descriptorLogs: faultTrace,
+        }) : undefined,
       });
     }
     throw error;
