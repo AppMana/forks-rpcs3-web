@@ -1,6 +1,7 @@
 // Usage: run-native-performance.mjs <ISO-or-ELF> <output-directory> <config.yml>
 // Close the native window normally to finish early and flush the flip report.
 // RPCS3_CAPTURE_WINDOW=0 skips the X11 screenshot. RSX capture stays available.
+// RPCS3_CAPTURE_PRESENTATION_FRAME=N saves the Vulkan image for guest flip N.
 import { spawn, execFileSync } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { mkdir, readFile, writeFile, open } from "node:fs/promises";
@@ -26,7 +27,11 @@ await mkdir(output, { recursive: true });
 const executable = path.resolve(process.env.RPCS3_NATIVE || fileURLToPath(new URL("../../build-rpcs3-native-stock/bin/rpcs3", import.meta.url)));
 const frameFile = path.join(output, "native-flips.json");
 const durationMs = Number(process.env.RPCS3_DURATION_MS || 240_000);
-const captureWindow = process.env.RPCS3_CAPTURE_WINDOW !== "0";
+const presentationFrame = Number(process.env.RPCS3_CAPTURE_PRESENTATION_FRAME || 0);
+if (!Number.isSafeInteger(presentationFrame) || presentationFrame < 0 || presentationFrame > 0xffffffff)
+  throw new Error("RPCS3_CAPTURE_PRESENTATION_FRAME must be an unsigned 32-bit frame number");
+const presentationPath = presentationFrame ? path.join(output, `presentation-${presentationFrame}-${randomUUID()}.ppm`) : undefined;
+const captureWindow = process.env.RPCS3_CAPTURE_WINDOW !== "0" && !presentationFrame;
 const args = ["--benchmark-duration", String(durationMs), "--no-gui", "--allow-any-location", "--config", path.resolve(config), "--benchmark-report", frameFile];
 const perfFromFrame = Number(process.env.RPCS3_PERF_FROM_FRAME || 0);
 const perfToFrame = Number(process.env.RPCS3_PERF_TO_FRAME || 0);
@@ -68,7 +73,10 @@ const report = { schemaVersion: 2, runId: randomUUID(), target: path.resolve(tar
   processSamples: [], hostSamples: [], failures: [] };
 const ticks = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }));
 const log = await open(path.join(output, "native.log"), "w+");
-const child = spawn(executable, args, { detached: true, env: { ...process.env, QT_QPA_PLATFORM: process.env.QT_QPA_PLATFORM || "xcb" }, stdio: ["ignore", log.fd, log.fd] });
+const child = spawn(executable, args, { detached: true, env: {
+  ...process.env, QT_QPA_PLATFORM: process.env.QT_QPA_PLATFORM || "xcb",
+  ...(presentationPath && { RPCS3_BENCHMARK_PRESENTATION_PATH: presentationPath }),
+}, stdio: ["ignore", log.fd, log.fd] });
 const exited = new Promise((resolve) => {
   child.once("error", (error) => { report.failures.push(error.message); resolve({ error: error.message }); });
   child.once("exit", (code, signal) => resolve({ code, signal }));
@@ -181,6 +189,17 @@ try {
   }
   if (report.exit.code !== 0 || !report.flips.frames.length) throw new Error("native benchmark did not finish with guest frames");
   const finalFlip = report.flips.frames.at(-1).emuFlipId;
+  if (presentationPath) {
+    const capture = await readFile(presentationPath);
+    const header = /^P6\n([1-9]\d*) ([1-9]\d*)\n255\n/.exec(capture.subarray(0, 64).toString("ascii"));
+    const width = Number(header?.[1]);
+    const height = Number(header?.[2]);
+    if (finalFlip < presentationFrame || !header || width * height * 3 !== capture.length - header[0].length) {
+      throw new Error(`invalid native Vulkan presentation capture at guest flip ${presentationFrame}`);
+    }
+    report.presentation = { frame: presentationFrame, path: presentationPath, width, height,
+      sha256: createHash("sha256").update(capture).digest("hex") };
+  }
   const inputEntriesDue = inputEntries.filter(({ frame }) => frame < finalFlip).length;
   report.replayInput = { due: inputEntriesDue, applied: report.flips.inputEntriesApplied };
   if (inputEntriesDue && !(report.flips.inputEntriesApplied >= inputEntriesDue)) {
