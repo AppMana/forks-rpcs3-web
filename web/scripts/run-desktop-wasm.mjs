@@ -14,8 +14,9 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
+import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { percentile } from "./performance-metrics.mjs";
-import { parseSpuCallLsFilter } from "./spu-capture-options.mjs";
+import { parsePpuDescriptorPublish, parseSpuCallLsFilter } from "./spu-capture-options.mjs";
 
 if (typeof WebAssembly.Suspending !== "function") {
   const node26 = path.join(os.homedir(), ".nvm", "versions", "node", "v26.12.1", "bin", "node");
@@ -181,6 +182,7 @@ function parseArgs(argv) {
       opts.gameplayWindow = { start, end };
     }
     else if (a === "--trace-pc" && argv[i + 1]) opts.tracePc = argv[++i];
+    else if (a === "--watch-ppu-descriptor-publish" && argv[i + 1]) opts.watchPpuDescriptorPublish = argv[++i];
     else if (a === "--watch-address" && argv[i + 1]) opts.watchAddress = Number(argv[++i]) >>> 0;
     else if (a === "--watch-toc-thread" && argv[i + 1]) opts.watchTocThread = Number(argv[++i]) >>> 0;
     else if (a === "--watch-spu-ls" && argv[i + 1]) opts.watchSpuLs = Number(argv[++i]);
@@ -237,6 +239,7 @@ function parseArgs(argv) {
     new Set(watchedFaultAddresses).size !== watchedFaultAddresses.length)) {
     throw new Error("--watch-spu-fault-ea requires --capture-spu-fault and up to eight distinct aligned guest addresses");
   }
+  opts.watchPpuDescriptorPublish = parsePpuDescriptorPublish(opts.watchPpuDescriptorPublish, opts.captureSpuFault, watchedFaultAddresses);
   if ((opts.captureSpuEntry || opts.captureSpuCall) && (!opts.captureSpuDmaPath || opts.watchSpuLs === undefined || opts.captureSpuDmaOpcode === undefined)) {
     throw new Error("SPU entry and call capture require --capture-spu-dma, --watch-spu-ls and --capture-spu-dma-opcode");
   }
@@ -416,8 +419,19 @@ async function main() {
   let pendingResolve = null;
   let pendingReject = null;
   let shutdownRequested = false;
+  let fatalError;
+  let faultCaptureError;
+  let faultCapture;
+  let faultTrace;
+  let lastCompletedFrame;
+  let framesCaptured = 0;
+  let reportWritten = false;
 
   const waitNextResult = (expectedType, timeoutMs) => new Promise((resolve, reject) => {
+    if (fatalError && expectedType !== "runtime-shutdown") {
+      reject(fatalError);
+      return;
+    }
     const timer = setTimeout(() => {
       pendingResolve = null;
       pendingReject = null;
@@ -472,6 +486,7 @@ async function main() {
         ppuDirectHleCalls: msg.ppuDirectHleCalls,
         ppuFirmwareHleCalls: msg.ppuFirmwareHleCalls,
         spuInstructions: msg.spuInstructions,
+        spuAotDispatches: msg.spuAotTable?.dispatches,
         spuWgslDispatches: msg.spuAotTable?.wgslDispatches,
         spuLastPcs: msg.spuLastPcs,
         flipCounter: msg.workingSet?.flipCounter,
@@ -490,18 +505,27 @@ async function main() {
       return;
     }
     if (msg.type === "runtime-fatal") {
+      if (fatalError) return;
+      fatalError = new Error(`runtime-fatal: ${msg.detail}\n${(msg.logs || []).slice(-30).join("\n")}`);
+      faultTrace = msg.descriptorLogs;
       try {
         writeSpuDmaCapture(msg.spuDmaCapture);
+        if (opts.captureSpuDmaPath && msg.spuDmaCapture) {
+          const { threadId, lsa, ea, watchedPc, bytes } = msg.spuDmaCapture;
+          faultCapture = { threadId, lsa, ea, watchedPc, bytes: bytes.length, path: opts.captureSpuDmaPath };
+        }
       } catch (error) {
-        pendingReject?.(error);
-        return;
+        faultCaptureError = String(error);
       }
-      pendingReject?.(new Error(`runtime-fatal: ${msg.detail}\n${(msg.logs || []).slice(-30).join("\n")}`));
+      pendingReject?.(fatalError);
       return;
     }
     pendingResolve?.(msg);
   });
-  worker.on("error", (err) => pendingReject?.(err));
+  worker.on("error", (err) => {
+    fatalError ??= err;
+    pendingReject?.(fatalError);
+  });
 
   try {
     const bundleOptions = await runtimeOptions(opts.bootPath, {
@@ -577,6 +601,7 @@ async function main() {
       captureSpuCallSkip: opts.captureSpuCallSkip,
       captureSpuFault: opts.captureSpuFault,
       watchSpuFaultEas: opts.watchSpuFaultEas,
+      watchPpuDescriptorPublish: opts.watchPpuDescriptorPublish,
       benchmark: true,
       progressIntervalMs: 1_000,
     });
@@ -606,6 +631,8 @@ async function main() {
     let steadyWallStart = performance.now();
 
     if (opts.completion === "frame") {
+      lastCompletedFrame = lastFrameResult;
+      framesCaptured = 1;
       lastRenderSummary = await renderFrame(lastFrameResult, opts.frames === 1 && Boolean(opts.pngPath));
       steadyStartInstructions = lastFrameResult.ppuInstructions;
       steadyStartSpuInstructions = lastFrameResult.spuInstructions;
@@ -628,6 +655,8 @@ async function main() {
         if (!lastFrameResult.ok) {
           throw new Error(`Frame ${f} failed (status=${lastFrameResult.status}): ${lastFrameResult.detail}\n${lastFrameResult.rpcs3Log ?? ""}`);
         }
+        lastCompletedFrame = lastFrameResult;
+        framesCaptured++;
         const r = shouldRender ? await renderFrame(lastFrameResult, isLast && Boolean(opts.pngPath)) : null;
         if (r) lastRenderSummary = r;
         const now = performance.now();
@@ -723,7 +752,7 @@ async function main() {
       ok: lastFrameResult.ok,
       completion: opts.completion,
       verdict: lastFrameResult.verdict,
-      framesCaptured: opts.completion === "frame" ? opts.frames : 0,
+      framesCaptured,
       gameplayWindow,
       runtimeOptions: {
         jspi: opts.jspi,
@@ -878,16 +907,34 @@ async function main() {
       report.ok = false;
     }
 
-    if (opts.jsonPath) {
-      fs.mkdirSync(path.dirname(opts.jsonPath), { recursive: true });
-      fs.writeFileSync(opts.jsonPath, JSON.stringify(report, null, 2));
-    }
+    writeReport(report);
     console.log(JSON.stringify(report, null, 2));
 
     if (gpuError) throw new Error(gpuError);
     if (strictAotError) throw new Error(strictAotError);
     if (captureError) throw new Error(captureError);
     if (mlaaError) throw new Error(mlaaError);
+  } catch (error) {
+    if (!reportWritten) {
+      writeReport({
+        host: "desktop-node-wasm-dawn-webgpu",
+        nodeVersion: process.version,
+        ok: false,
+        strictAotVerified: false,
+        completion: opts.completion,
+        framesCaptured,
+        emuFlipId: lastCompletedFrame?.emuFlipId ?? lastProgress?.flipCounter,
+        ppuInstructionsTotal: lastCompletedFrame?.ppuInstructions ?? lastProgress?.ppuInstructions,
+        spuInstructionsTotal: lastCompletedFrame?.spuInstructions ?? lastProgress?.spuInstructions,
+        spursHandlerHleEntries: lastCompletedFrame?.spursHandlerHleEntries,
+        detail: error.message.split("\n", 1)[0],
+        lastProgress,
+        faultCapture,
+        faultCaptureError,
+        descriptorTimeline: faultTrace ? descriptorTimeline({ browserConsole: faultTrace }) : undefined,
+      });
+    }
+    throw error;
   } finally {
     if (!shutdownRequested && worker.threadId !== -1) await stopRuntime();
     await worker.terminate().catch(() => {});
@@ -897,6 +944,13 @@ async function main() {
     if (opts.coldRecomp && recompCacheDir.startsWith(os.tmpdir())) {
       fs.rmSync(recompCacheDir, { recursive: true, force: true });
     }
+  }
+
+  function writeReport(report) {
+    if (!opts.jsonPath) return;
+    fs.mkdirSync(path.dirname(opts.jsonPath), { recursive: true });
+    fs.writeFileSync(opts.jsonPath, JSON.stringify(report, null, 2));
+    reportWritten = true;
   }
 
   function writeSpuDmaCapture(capture) {

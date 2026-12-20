@@ -441,7 +441,7 @@ function summarizeReportJson(data, opts) {
   const intervalPercentile = fraction =>
     Math.round(timedIntervals[timedIntervals.length - Math.ceil(timedIntervals.length * fraction)].durationMs * 100) / 100;
   const ok = data.acceptance?.completed ?? result.ok ?? (data.completed === true && !data.failures?.length);
-  const progress = result.events?.findLast(event => event.type === "runtime-progress");
+  const progress = result.events?.findLast(event => event.type === "runtime-progress") ?? result.lastProgress;
   if (opts.threadSnapshot) {
     const snapshot = result.events?.findLast(event => event.type === "runtime-progress" && event.threads) ?? result;
     const filter = opts.search ? new RegExp(opts.search, "i") : /^(LV2|RSX|PPU|SPU) /;
@@ -470,9 +470,9 @@ function summarizeReportJson(data, opts) {
     padScheduleApplied: lastFrame.padScheduleApplied,
     ...(!ok && progress ? { lastProgress: {
       bootResult: progress.bootResult,
-      emuFlipId: progress.workingSet?.flipCounter,
+      emuFlipId: progress.workingSet?.flipCounter ?? progress.flipCounter,
       ppuAotDispatches: progress.ppuAotDispatches,
-      spuAotDispatches: progress.spuAotTable?.dispatches,
+      spuAotDispatches: progress.spuAotTable?.dispatches ?? progress.spuAotDispatches,
       ppuLastPc: progress.ppuLastPc,
       ppuLastFunction: progress.ppuLastFunction,
       spuLastPcs: progress.spuLastPcs,

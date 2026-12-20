@@ -8,3 +8,16 @@ export function parseSpuCallLsFilter(value) {
   }
   return filter;
 }
+
+export function parsePpuDescriptorPublish(value, captureFault, watchedAddresses) {
+  if (value === undefined) return undefined;
+  const filter = value.split(":").map(field => field.trim() ? Number(field) : NaN);
+  const [pc, register, offset, slot] = filter;
+  if (!captureFault || !watchedAddresses?.length || ![3, 4].includes(filter.length) ||
+      !filter.every(Number.isInteger) || pc <= 0 || pc > 0xfffffffc || pc % 4 ||
+      register < 0 || register > 31 || Math.abs(offset) >= 0x80000000 || offset % 4 ||
+      (slot !== undefined && (Math.abs(slot) >= 0x80000000 || slot % 4))) {
+    throw new Error("PPU descriptor publication tracing requires fault capture, watched addresses and an aligned PC:GPR:OFFSET[:SOURCE_STACK_OFFSET]");
+  }
+  return filter;
+}

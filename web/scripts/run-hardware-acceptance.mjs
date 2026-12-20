@@ -78,7 +78,7 @@ import { hardwareChromeArgs, useChromeShm } from "./chrome-gpu.mjs";
 import { checkpointPreview } from "./replay-checkpoint.mjs";
 import { chromium } from "playwright";
 import { PNG } from "pngjs";
-import { parseSpuCallLsFilter } from "./spu-capture-options.mjs";
+import { parsePpuDescriptorPublish, parseSpuCallLsFilter } from "./spu-capture-options.mjs";
 
 // Local AOT fixtures are fetched from the web server, even when supplied as
 // origin-relative URLs. Other absolute paths refer to the emulator filesystem.
@@ -211,16 +211,7 @@ if (watchSpuDmaAddress !== undefined &&
   throw new Error("RPCS3_WATCH_SPU_DMA_EA requires an aligned guest address");
 }
 const watchSpuFaultEas = env.RPCS3_WATCH_SPU_FAULT_EA?.split(",").map(Number) ?? [];
-const watchPpuDescriptorPublish = env.RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH?.split(":").map(Number);
-if (watchPpuDescriptorPublish) {
-  const [pc, register, offset, slot] = watchPpuDescriptorPublish;
-  if (!captureSpuFault || !watchSpuFaultEas.length || ![3, 4].includes(watchPpuDescriptorPublish.length) ||
-    !watchPpuDescriptorPublish.every(Number.isInteger) || pc <= 0 || pc > 0xfffffffc || pc % 4 ||
-    register < 0 || register > 31 || Math.abs(offset) >= 0x80000000 || offset % 4 ||
-    (slot !== undefined && (Math.abs(slot) >= 0x80000000 || slot % 4))) {
-    throw new Error("RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH requires fault capture, watched addresses and an aligned PC:GPR:OFFSET[:SOURCE_STACK_OFFSET]");
-  }
-}
+const watchPpuDescriptorPublish = parsePpuDescriptorPublish(env.RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH, captureSpuFault, watchSpuFaultEas);
 const captureSpuPutTransition = env.RPCS3_CAPTURE_SPU_PUT_TRANSITION?.split(":").map(Number);
 if (captureSpuPutTransition && (!spuDmaCapturePath || !watchSpuFaultEas.length ||
   captureSpuPutTransition.length !== 2 || captureSpuPutTransition[0] === captureSpuPutTransition[1] ||

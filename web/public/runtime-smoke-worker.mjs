@@ -125,7 +125,9 @@ function recordLog(line) {
   logs.push(text);
   if (persistentStrictAot && !strictAotFailure && text.startsWith("RPCS3 thread fatal error:")) {
     strictAotFailure = true;
-    scope.postMessage({ type: "runtime-fatal", detail: text, logs: logs.slice(-30), spuDmaCapture: readSpuDmaCapture() });
+    const descriptorLogs = descriptorTraceEnabled ? logs.slice(-1024).filter(line =>
+      line.includes("SPU watched EA history:") || line.includes("PPU descriptor publish history:")) : undefined;
+    scope.postMessage({ type: "runtime-fatal", detail: text, logs: logs.slice(-30), descriptorLogs, spuDmaCapture: readSpuDmaCapture() });
   }
   const marker = text.indexOf("RPCS3-DISPATCH/1 ");
   if (marker >= 0) {
