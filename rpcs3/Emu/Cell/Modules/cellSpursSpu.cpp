@@ -50,12 +50,11 @@ static bool spursSysServiceEntry(spu_thread& spu);
 // TODO: Exit
 static bool spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt);
 static void spursSysServiceMain(spu_thread& spu, u32 pollStatus);
-static void spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt);
+static bool spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt);
 static void spursSysServiceActivateWorkload(spu_thread& spu, SpursKernelContext* ctxt);
 // TODO: Deactivate workload
 
-static void spursSysServiceTraceSaveCount(spu_thread& spu, SpursKernelContext* ctxt);
-static void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt, u32 arg2, u32 arg3, u32 forceNotify);
+static void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt);
 // TODO: Deactivate trace
 // TODO: System workload entry
 static void spursSysServiceCleanupAfterSystemWorkload(spu_thread& spu, SpursKernelContext* ctxt);
@@ -900,7 +899,7 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 
 		ctxt->traceBuffer = 0;
 		ctxt->traceMsgCount = -1;
-		spursSysServiceTraceUpdate(spu, ctxt, 1, 1, 0);
+		spursSysServiceTraceUpdate(spu, ctxt);
 		spursSysServiceCleanupAfterSystemWorkload(spu, ctxt);
 
 		// Trace - SERVICE: INIT
@@ -921,7 +920,8 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 	while (true)
 	{
 		// Process requests for the system service
-		spursSysServiceProcessRequests(spu, ctxt);
+		if (!spursSysServiceProcessRequests(spu, ctxt))
+			return;
 
 	poll:
 		if (cellSpursModulePollStatus(spu, nullptr))
@@ -967,7 +967,7 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 }
 
 // Process any requests
-void spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt)
+bool spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt)
 {
 	static_assert(offsetof(spurs_wkl_state_op, sysSrvMsgTerminate) ==
 		offsetof(CellSpurs, sysSrvMsgTerminate) - offsetof(CellSpurs, wklState1));
@@ -993,14 +993,17 @@ void spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt)
 	// Process update trace message
 	if (requests.update_trace)
 	{
-		spursSysServiceTraceUpdate(spu, ctxt, 1, 0, 0);
+		spursSysServiceTraceUpdate(spu, ctxt);
 	}
 
 	// Process terminate request
 	if (requests.terminate)
 	{
-		// TODO: Rest of the terminate processing
+		sys_spu_thread_exit(spu, 0);
+		return false;
 	}
+
+	return true;
 }
 
 // Activate a workload
@@ -1052,59 +1055,74 @@ void spursSysServiceActivateWorkload(spu_thread& spu, SpursKernelContext* ctxt)
 	}
 }
 
-// Update the trace count for this SPU
-void spursSysServiceTraceSaveCount(spu_thread& /*spu*/, SpursKernelContext* ctxt)
-{
-	if (ctxt->traceBuffer)
-	{
-		auto traceInfo = vm::ptr<CellSpursTraceInfo>::make(vm::cast(ctxt->traceBuffer - (ctxt->spurs->traceStartIndex[ctxt->spuNum] << 4)));
-		traceInfo->count[ctxt->spuNum] = ctxt->traceMsgCount;
-	}
-}
-
 // Update trace control
-void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt, u32 arg2, u32 arg3, u32 forceNotify)
+void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt)
 {
+	constexpr u32 trace_local = 0x80;
+	constexpr u32 trace_offset = offsetof(CellSpurs, traceBuffer);
+	constexpr u32 index_offset = trace_local + offsetof(CellSpurs, traceStartIndex) - trace_offset;
+	static_assert(trace_offset % 128 == 0);
+	const u32 spu_index = ctxt->spuNum;
 	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt->spurs.addr()));
+	const bool pending = (owner->sysSrvTrace.load().sysSrvMsgUpdateTrace & (1u << spu_index)) != 0;
+	const u64 previous_buffer = ctxt->traceBuffer ? +spu._ref<be_t<u64>>(trace_local) : 0;
+	spursDma(spu, MFC_GETLLAR_CMD, owner.addr() + trace_offset, trace_local, 128, 0);
+	const u64 buffer = spu._ref<be_t<u64>>(trace_local);
+	const auto counter_address = [spu_index](u64 encoded_buffer)
+	{
+		return vm::cast((encoded_buffer & ~u64{3}) + offsetof(CellSpursTraceInfo, count) + spu_index * sizeof(be_t<u32>));
+	};
+
+	// Flush the old header before the PPU receives completion and can free it.
+	if (previous_buffer && !vm::try_access(counter_address(previous_buffer), &ctxt->traceMsgCount, sizeof(ctxt->traceMsgCount), true))
+	{
+		spu_log.error("SPURS trace count write failed for SPU %u", spu_index);
+		spursHalt(spu);
+		return;
+	}
+
+	if (buffer)
+	{
+		if (spu_index >= std::size(owner->traceStartIndex))
+		{
+			spu_log.error("SPURS trace has no buffer index for SPU %u", spu_index);
+			spursHalt(spu);
+			return;
+		}
+		if (buffer != previous_buffer && !vm::try_access(counter_address(buffer), &ctxt->traceMsgCount, sizeof(ctxt->traceMsgCount), false))
+		{
+			spu_log.error("SPURS trace count read failed for SPU %u", spu_index);
+			spursHalt(spu);
+			return;
+		}
+		const auto starts = spu._ptr<be_t<u32>>(index_offset);
+		ctxt->traceBuffer = buffer + u64{starts[spu_index]} * sizeof(CellSpursTracePacket);
+		ctxt->traceMaxCount = starts[1] - starts[0];
+	}
+	else
+	{
+		ctxt->traceBuffer = 0;
+		ctxt->traceMsgCount = 0;
+		ctxt->traceMaxCount = 0;
+	}
+
 	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
 	spurs_wkl_state_op::trace_acknowledgement ack;
 	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
 	{
 		const auto initial_mask = state.trace.sysSrvTraceInitialised;
-		ack = state.acknowledge_service_trace(ctxt->spuNum, arg2 != 0, forceNotify != 0);
+		ack = state.acknowledge_service_trace(spu_index, pending);
 		std::memcpy(spu._ptr<void>(0x2D80), &state, sizeof(state));
-		return ack.pending || ack.notify || state.trace.sysSrvTraceInitialised != initial_mask;
+		return ack.completed || state.trace.sysSrvTraceInitialised != initial_mask;
 	});
-
-	// Get trace parameters from CellSpurs and store them in the LS
-	if (ack.pending || arg3)
-	{
-		//vm::reservation_acquire(ctxt->spurs.ptr(&CellSpurs::traceBuffer).addr());
-		auto spurs = spu._ptr<CellSpurs>(0x80 - offset32(&CellSpurs::traceBuffer));
-
-		if (ctxt->traceMsgCount != 0xffu || spurs->traceBuffer.addr() == 0u)
-		{
-			spursSysServiceTraceSaveCount(spu, ctxt);
-		}
-		else
-		{
-			const auto traceBuffer = spu._ptr<CellSpursTraceInfo>(0x2C00);
-			std::memcpy(traceBuffer, vm::base(vm::cast(spurs->traceBuffer.addr()) & -0x4), 0x80);
-			ctxt->traceMsgCount = traceBuffer->count[ctxt->spuNum];
-		}
-
-		ctxt->traceBuffer = spurs->traceBuffer.addr() + (spurs->traceStartIndex[ctxt->spuNum] << 4);
-		ctxt->traceMaxCount = spurs->traceStartIndex[1] - spurs->traceStartIndex[0];
-		if (ctxt->traceBuffer == 0u)
-		{
-			ctxt->traceMsgCount = 0u;
-		}
-	}
 
 	if (ack.notify)
 	{
-		auto spurs = spu._ptr<CellSpurs>(0x2D80 - offset32(&CellSpurs::wklState1));
-		sys_spu_thread_send_event(spu, spurs->spuPort, 2, 0);
+		if (const s32 rc = sys_spu_thread_send_event(spu, owner->spuPort, 2, 0))
+		{
+			spu_log.error("SPURS trace update notification failed (0x%x)", rc);
+			spursHalt(spu);
+		}
 	}
 }
 

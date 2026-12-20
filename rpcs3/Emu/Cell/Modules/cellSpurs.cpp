@@ -1806,8 +1806,9 @@ s32 cellSpursFinalize(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 	}
 	if (!(spurs->flags1 & SF1_EXIT_IF_NO_WORK))
 	{
-		spurs->sysSrvMsgTerminate = 0xff;
-		spurs->sysSrvMessage.release(0xff);
+		// Publish the request before waking workers reserved on the scheduling line.
+		vm::reservation_op(ppu, spurs.ptr(&CellSpurs::sysSrvMsgTerminate), [](u8& value) { value = 0xff; });
+		vm::light_op<true>(spurs->sysSrvMessage, [](atomic_t<u8>& value) { value.release(0xff); });
 	}
 
 	if (const s32 rc = _spurs::join_handler_thread(ppu, spurs))

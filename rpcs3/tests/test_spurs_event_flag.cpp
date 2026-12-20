@@ -279,16 +279,29 @@ TEST(SpursPolicy, LastServiceTraceAcknowledgementNotifiesOnce)
 	spurs_wkl_state_op line{};
 	line.trace.sysSrvMsgUpdateTrace = 0x22;
 	line.trace.sysSrvNotifyUpdateTraceComplete = 1;
-	const auto first = line.acknowledge_service_trace(1, true, false);
-	EXPECT_TRUE(first.pending);
+	const auto first = line.acknowledge_service_trace(1, true);
+	EXPECT_TRUE(first.completed);
 	EXPECT_FALSE(first.notify);
-	const auto last = line.acknowledge_service_trace(5, true, false);
-	EXPECT_TRUE(last.pending);
+	const auto last = line.acknowledge_service_trace(5, true);
+	EXPECT_TRUE(last.completed);
 	EXPECT_TRUE(last.notify);
-	EXPECT_FALSE(line.acknowledge_service_trace(5, true, false).notify);
+	EXPECT_FALSE(line.acknowledge_service_trace(5, true).notify);
 	EXPECT_EQ(line.trace.sysSrvTraceInitialised, 0x22);
 	EXPECT_EQ(line.trace.sysSrvMsgUpdateTrace, 0);
 	EXPECT_EQ(line.trace.sysSrvNotifyUpdateTraceComplete, 0);
+}
+
+TEST(SpursPolicy, TraceRequestPublishedDuringStartupRemainsPending)
+{
+	spurs_wkl_state_op line{};
+	line.trace.sysSrvMsgUpdateTrace = 0x02;
+	line.trace.sysSrvNotifyUpdateTraceComplete = 1;
+	const auto startup = line.acknowledge_service_trace(1, false);
+	EXPECT_FALSE(startup.completed);
+	EXPECT_FALSE(startup.notify);
+	EXPECT_EQ(line.trace.sysSrvTraceInitialised, 0x02);
+	EXPECT_EQ(line.trace.sysSrvMsgUpdateTrace, 0x02);
+	EXPECT_TRUE(line.acknowledge_service_trace(1, true).notify);
 }
 
 TEST(SpursPolicy, PreemptedWorkloadReleasesItsContentionBank)

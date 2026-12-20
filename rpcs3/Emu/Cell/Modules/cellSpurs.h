@@ -1363,25 +1363,23 @@ struct alignas(128) spurs_wkl_state_op
 
 	struct trace_acknowledgement
 	{
-		bool pending = false;
+		bool completed = false;
 		bool notify = false;
 	};
 
-	trace_acknowledgement acknowledge_service_trace(u32 spu, bool initialized, bool force_notify)
+	trace_acknowledgement acknowledge_service_trace(u32 spu, bool processed_update)
 	{
 		if (spu >= CELL_SPURS_MAX_SPU)
 			return {};
 		const u8 bit = static_cast<u8>(1u << spu);
-		const bool pending = (trace.sysSrvMsgUpdateTrace & bit) != 0;
-		trace.sysSrvMsgUpdateTrace &= ~bit;
-		trace.sysSrvTraceInitialised &= ~bit;
-		if (initialized)
-			trace.sysSrvTraceInitialised |= bit;
-		const bool notify = trace.sysSrvNotifyUpdateTraceComplete &&
-			(force_notify || (pending && !trace.sysSrvMsgUpdateTrace));
+		const bool completed = processed_update && (trace.sysSrvMsgUpdateTrace & bit);
+		if (completed)
+			trace.sysSrvMsgUpdateTrace &= ~bit;
+		trace.sysSrvTraceInitialised |= bit;
+		const bool notify = completed && !trace.sysSrvMsgUpdateTrace && trace.sysSrvNotifyUpdateTraceComplete;
 		if (notify)
 			trace.sysSrvNotifyUpdateTraceComplete = 0;
-		return {pending, notify};
+		return {completed, notify};
 	}
 
 	// The PPU shutdown waiter uses this same reservation line. Publish
