@@ -77,6 +77,11 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_frame_timing_set_waits_only(int e
 	utils::frame_timing::waits_only.store(enabled != 0, std::memory_order_relaxed);
 }
 
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_frame_timing_set_readback_probe(int enabled)
+{
+	utils::frame_timing::readback_probe.store(enabled != 0, std::memory_order_relaxed);
+}
+
 namespace
 {
 	constexpr u32 vertex_layout_bytes = 144;
@@ -466,13 +471,29 @@ EM_ASYNC_JS(void, rpcs3_web_direct_mlaa_compare, (const u8* input, const u8* gue
 	console.log("RPCS3 MLAA GPU verification", rgbMismatches, "RGB pixel mismatches out of", gpu.length, verification.sha256, waitMs);
 });
 
-EM_ASYNC_JS(int, rpcs3_web_direct_map_readback, (WGPUBuffer buffer, double bytes), {
+EM_JS(void, rpcs3_web_direct_probe_readback_queue, (WGPUQueue queue), {
+	const sample = { completedMs: undefined };
+	self.__rpcs3ReadbackQueueProbe = sample;
+	const submitted = WebGPU.getJsObject(queue).onSubmittedWorkDone?.();
+	submitted?.then(() => { sample.completedMs = performance.now(); }, () => {});
+});
+
+EM_ASYNC_JS(int, rpcs3_web_direct_map_readback, (WGPUBuffer buffer, double bytes, double* probe_us), {
 	const source = WebGPU.getJsObject(buffer);
+	const probe = probe_us ? self.__rpcs3ReadbackQueueProbe : undefined;
+	const started = probe ? performance.now() : 0;
+	self.__rpcs3ReadbackQueueProbe = undefined;
 	try {
 		await source.mapAsync(GPUMapMode.READ, 0, bytes);
 	} catch (error) {
 		console.error("RPCS3 WebGPU blit readback failed", error);
 		return 0;
+	}
+	if (probe) {
+		const ended = performance.now();
+		const slot = probe_us >>> 3;
+		HEAPF64[slot] = probe.completedMs === undefined ? -1 : Math.max(0, probe.completedMs - started) * 1000;
+		HEAPF64[slot + 1] = (ended - started) * 1000;
 	}
 	self.__rpcs3MappedReadback = new Uint32Array(source.getMappedRange(0, bytes));
 	return 1;
@@ -1103,7 +1124,7 @@ void WebGPUDirectGSRender::save_color_surfaces()
 		const WGPUExtent3D extent{image->width, image->height, 1};
 		wgpuCommandEncoderCopyTextureToBuffer(encoder(), &source, &destination, &extent);
 		submit_commands();
-		if (rpcs3_web_direct_map_readback(buffer, static_cast<double>(bytes)))
+		if (rpcs3_web_direct_map_readback(buffer, static_cast<double>(bytes), nullptr))
 		{
 			auto& saved = saved_color_buffers.emplace_back();
 			saved.address = image->address;
@@ -1333,6 +1354,13 @@ bool WebGPUDirectGSRender::scaled_image_from_memory(const rsx::blit_src_info& sr
 		}
 		const WGPUBuffer buffer = m_surface_readback_storage;
 
+		const bool probe_readback = utils::frame_timing::readback_probe.load(std::memory_order_relaxed);
+		if (probe_readback)
+		{
+			// Observe the queue prefix without waiting on it or changing guest-visible transfer order.
+			submit_commands();
+			rpcs3_web_direct_probe_readback_queue(m_queue);
+		}
 		end_pass();
 		auto source = texture;
 		source.origin.x = cache_rows ? 0 : x;
@@ -1344,7 +1372,23 @@ bool WebGPUDirectGSRender::scaled_image_from_memory(const rsx::blit_src_info& sr
 		const bool mapped = [&]
 		{
 			utils::frame_timing::phase_scope timing(utils::frame_timing::phase::blit_readback_wait);
-			return rpcs3_web_direct_map_readback(buffer, static_cast<double>(bytes)) != 0;
+			std::array<double, 2> probe_us{-1, 0};
+			const bool success = rpcs3_web_direct_map_readback(buffer, static_cast<double>(bytes), probe_readback ? probe_us.data() : nullptr) != 0;
+			if (probe_readback && success)
+			{
+				using namespace utils::frame_timing;
+				const auto [prior_queue, map_wait] = probe_us;
+				if (prior_queue >= 0 && prior_queue <= map_wait)
+				{
+					add_phase_us(phase::blit_prior_queue, prior_queue);
+					add_phase_us(phase::blit_copy_and_map, map_wait - prior_queue);
+				}
+				else
+				{
+					add_phase_us(phase::blit_map_unresolved_queue, map_wait);
+				}
+			}
+			return success;
 		}();
 		if (!mapped)
 		{

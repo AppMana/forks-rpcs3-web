@@ -511,7 +511,7 @@ function summarizeReportJson(data, opts) {
     gameplayPpuDirectHleCalls,
     gameplaySpuAotDispatches,
     ...(timedFlips ? {
-      rsxTiming: { mode: data.options?.frameTiming === "waits" ? "waits" : "detailed",
+      rsxTiming: { mode: typeof data.options?.frameTiming === "string" ? data.options.frameTiming : "detailed",
         timedFlips, expectedFlips: gameplayFlips, dropped: result.timingDrops,
         ...(filterIntervals ? { minFlipMs: opts.minFlipMs, maxFlipMs: opts.maxFlipMs } : {}),
         ...(timedIntervals.length ? {

@@ -125,7 +125,9 @@ function parseArgs(argv) {
     else if (a === "--direct-webgpu") opts.directRenderer = true;
     else if (a === "--frame-timing" && argv[i + 1] !== undefined) {
       const mode = argv[++i];
-      if (mode !== "waits" && mode !== "detailed") throw new Error("--frame-timing requires waits or detailed");
+      if (!["waits", "readback", "detailed"].includes(mode)) {
+        throw new Error("--frame-timing requires waits, readback, or detailed");
+      }
       opts.frameTiming = mode;
     }
     else if (a === "--direct-submit-draws" && argv[i + 1] !== undefined) {

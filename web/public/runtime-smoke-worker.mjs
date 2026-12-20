@@ -1493,10 +1493,15 @@ scope.addEventListener("message", async (event) => {
       module.ccall("rpcs3_web_spu_execution_slices_enable", null, ["number"], [enableSlices ? 1 : 0]);
       if (!enableSlices) startup.spuExecutionSlices = false;
     }
-    const waitsOnly = event.data.frameTiming === "waits";
+    const readbackProbe = event.data.frameTiming === "readback";
+    const waitsOnly = event.data.frameTiming === "waits" || readbackProbe;
     const probeFrame = event.data.capture?.hashFrame;
     stateProbeEnabled = Boolean(probeFrame && debugAddresses.length);
     collectFrameTiming = benchmark || event.data.frameTiming === true || waitsOnly || stateProbeEnabled;
+    if (readbackProbe && !module._rpcs3_web_frame_timing_set_readback_probe) {
+      throw new Error("WebGPU readback timing requires a JSPI core with readback probe support");
+    }
+    module._rpcs3_web_frame_timing_set_readback_probe?.(readbackProbe ? 1 : 0);
     if (collectFrameTiming) {
       if (waitsOnly && !module._rpcs3_web_frame_timing_set_waits_only) {
         throw new Error("Waits-only frame timing requires a JSPI core with wait timing support");

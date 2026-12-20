@@ -24,6 +24,7 @@ import { writeReplayReport } from "./replay-report.mjs";
 //   RPCS3_CPU_PROFILE=/path/run.cpuprofile   RPCS3_CPU_INTERVAL_US=10000   RPCS3_TRACE=/path/trace.json
 //   RPCS3_CPU_PROFILE_START_FLIP=4800   Begin CPU sampling after the first progress report at or beyond this flip
 //   RPCS3_FRAME_TIMING=1   Collect per-flip RSX phase timings (waits skips per-draw and per-retry timers)
+//   RPCS3_FRAME_TIMING=readback   Also observe queue-prefix completion before framebuffer copies
 //   RPCS3_DIRECT_SUBMIT_DRAWS=256   Submit pending direct-renderer commands after this many draws
 //   RPCS3_PACKET_TIMEOUT_MS=60000   Maximum time to wait for an individual frame
 //   RPCS3_SPU_PROFILE_START_FLIP=3340   Collect SPU dispatch counters from this flip onward
@@ -279,7 +280,8 @@ const runOptions = {
   spuDispatchCache: env.RPCS3_SPU_DISPATCH_CACHE !== "0",
   spuExecutionSlices: env.RPCS3_SPU_EXECUTION_SLICES !== "0",
   spuWgslMinPrefix: env.RPCS3_SPU_WGSL_MIN_PREFIX === undefined ? undefined : Number(env.RPCS3_SPU_WGSL_MIN_PREFIX),
-  frameTiming: env.RPCS3_FRAME_TIMING === "waits" ? "waits" : env.RPCS3_FRAME_TIMING === "1",
+  frameTiming: ["waits", "readback"].includes(env.RPCS3_FRAME_TIMING)
+    ? env.RPCS3_FRAME_TIMING : env.RPCS3_FRAME_TIMING === "1",
   spuProfileStartFlip: env.RPCS3_SPU_PROFILE_START_FLIP === undefined ? undefined : Number(env.RPCS3_SPU_PROFILE_START_FLIP),
   spuReservationTraceUs: env.RPCS3_SPU_RESERVATION_TRACE_US === undefined ? undefined : Number(env.RPCS3_SPU_RESERVATION_TRACE_US),
   spuFallbackHistogram: env.RPCS3_SPU_FALLBACK_HIST === "1",

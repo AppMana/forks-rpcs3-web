@@ -20,13 +20,15 @@ namespace utils::frame_timing
 		submit_uploads, submit_commands, semaphore_wait, fifo_empty, fifo_spin, fifo_nop, flip_semaphore_wait,
 		semaphore_notified_wait, semaphore_timeout_wait, semaphore_ready_after_timeout,
 		fifo_put_wait, fifo_command_wait, fifo_notified_wait, fifo_ready_after_timeout, flip_vblank_wait,
-		blit_readback_wait, blit_readback_copy, blit_upload, submit_finish, submit_queue, count };
+		blit_readback_wait, blit_readback_copy, blit_upload, submit_finish, submit_queue,
+		blit_prior_queue, blit_copy_and_map, blit_map_unresolved_queue, count };
 	inline constexpr std::array<const char*, static_cast<unsigned>(phase::count)> phase_names{
 		"submit", "present", "limiter", "fifoIdle", "draw", "drawSetup", "drawTextures", "drawProgram", "drawClause", "drawVertex", "drawUniform", "drawBind", "drawEncode", "drawEnd",
 		"submitUploads", "submitCommands", "semaphoreWait", "fifoEmpty", "fifoSpin", "fifoNop", "flipSemaphoreWait",
 		"semaphoreNotifiedWait", "semaphoreTimeoutWait", "semaphoreReadyAfterTimeout",
 		"fifoPutWait", "fifoCommandWait", "fifoNotifiedWait", "fifoReadyAfterTimeout", "flipVblankWait",
-		"blitReadbackWait", "blitReadbackCopy", "blitUpload", "submitFinish", "submitQueue"};
+		"blitReadbackWait", "blitReadbackCopy", "blitUpload", "submitFinish", "submitQueue",
+		"blitPriorQueue", "blitCopyAndMap", "blitMapUnresolvedQueue"};
 	using phase_times = std::array<double, static_cast<unsigned>(phase::count)>;
 	inline phase_times pending_phases{};
 	enum class fifo_idle_reason { running, empty, spin, nop };
@@ -52,6 +54,7 @@ namespace utils::frame_timing
 
 	inline std::atomic<bool> enabled{false};
 	inline std::atomic<bool> waits_only{false};
+	inline std::atomic<bool> readback_probe{false};
 	inline std::mutex mutex;
 	inline std::vector<sample> samples;
 	inline std::uint32_t frame = 0;

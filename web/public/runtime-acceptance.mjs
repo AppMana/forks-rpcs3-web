@@ -441,7 +441,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       untilDraw: untilDraw && !dispatchCompletion,
       diagnostics: options.diagnostics === true,
       benchmark: options.benchmark === true,
-      frameTiming: options.frameTiming === "waits" ? "waits" : options.frameTiming === true,
+      frameTiming: options.frameTiming,
       spuDispatchCache: options.spuDispatchCache !== false,
       spuExecutionSlices: options.spuExecutionSlices !== false,
       spuPortableCalls: options.spuPortableCalls === true,
