@@ -83,7 +83,7 @@ import { hardwareChromeArgs, useChromeShm } from "./chrome-gpu.mjs";
 import { checkpointPreview } from "./replay-checkpoint.mjs";
 import { chromium } from "playwright";
 import { PNG } from "pngjs";
-import { parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter, parseSpuCallRegisterFilters,
+import { matchesSpuCallCapture, parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter, parseSpuCallRegisterFilters,
   parseSpuCallReturnFilters } from "./spu-capture-options.mjs";
 
 // Local AOT fixtures are fetched from the web server, even when supplied as
@@ -686,13 +686,18 @@ try {
       / ((pressureDuringGameplay.hostMs - pressureBeforeGameplay.hostMs) * 10)).toFixed(2)),
   };
   const spuDmaCapture = result.spuDmaCapture ?? result.shutdown?.spuDmaCapture;
+  const callCapture = captureSpuCall && matchesSpuCallCapture(spuDmaCapture, runOptions.watchSpuLs);
   if (spuDmaCapture && spuDmaCapturePath) {
     const { lsa, ea, watchedPc, bytes, gprs, threadId } = spuDmaCapture;
-    await writeFile(spuDmaCapturePath, bytes, { flag: "wx" });
-    if (gprs) await writeFile(`${spuDmaCapturePath}.gpr`, gprs, { flag: "wx" });
+    const auxiliaryCapture = captureSpuCall && !callCapture;
+    const { ext, name, dir } = path.parse(spuDmaCapturePath);
+    const capturePath = auxiliaryCapture ? path.join(dir, `${name}-unexpected${ext}`) : spuDmaCapturePath;
+    await writeFile(capturePath, bytes, { flag: "wx" });
+    if (gprs) await writeFile(`${capturePath}.gpr`, gprs, { flag: "wx" });
     const origin = captureSpuFault ? `local store at SPU fault${ea ? ` (DMA address 0x${ea.toString(16)})` : ""}` :
+      auxiliaryCapture ? `auxiliary SPU snapshot${ea ? ` (DMA address 0x${ea.toString(16)})` : ""}` :
       ea ? `DMA source 0x${ea.toString(16)}` : "live local store";
-    console.error(`Captured ${bytes.length} SPU bytes from ${origin} at LS 0x${lsa.toString(16)} for PC 0x${watchedPc.toString(16)}${threadId ? ` on thread 0x${threadId.toString(16)}` : ""}`);
+    console.error(`Captured ${bytes.length} SPU bytes from ${origin} at LS 0x${lsa.toString(16)} for PC 0x${watchedPc.toString(16)}${threadId ? ` on thread 0x${threadId.toString(16)}` : ""}${auxiliaryCapture ? ` in ${capturePath}` : ""}`);
   }
   delete result.spuDmaCapture;
   if (result.shutdown) delete result.shutdown.spuDmaCapture;
@@ -712,15 +717,15 @@ try {
       captureErrors.push("No paired MLAA framebuffer transfers were captured");
     }
   }
-  if (captureSpuCallRegisters && spuDmaCapturePath && !spuDmaCapture) {
+  if (captureSpuCallRegisters && spuDmaCapturePath && !callCapture) {
     const filters = captureSpuCallRegisters.map(([register, value, mask]) =>
       `r${register}=${value}${mask === undefined ? "" : ` with mask 0x${mask.toString(16)}`}`);
     captureErrors.push(`No SPU call matched ${filters.join(" and ")}`);
   }
-  if (captureSpuCallLs && spuDmaCapturePath && !spuDmaCapture) {
+  if (captureSpuCallLs && spuDmaCapturePath && !callCapture) {
     captureErrors.push(`No SPU call matched the local-store filter ${env.RPCS3_CAPTURE_SPU_CALL_LS}`);
   }
-  if (captureSpuCallReturns && !spuDmaCapture) {
+  if (captureSpuCallReturns && !callCapture) {
     captureErrors.push(`No SPU call matched the return filter ${env.RPCS3_CAPTURE_SPU_CALL_RETURN}`);
   }
   if (captureSpuLsWrite && (spuDmaCapture?.ea !== 0 || spuDmaCapture?.bytes.length !== 0x40000)) {
@@ -729,7 +734,7 @@ try {
   if (captureSpuEventWait && (spuDmaCapture?.watchedPc !== runOptions.watchSpuLs || spuDmaCapture?.bytes.length !== 0x40000)) {
     captureErrors.push(`No SPU event wait was captured at ${env.RPCS3_WATCH_SPU_LS}`);
   }
-  if (captureSpuCall && !captureSpuCallRegisters && !captureSpuCallLs && !captureSpuCallReturns && !spuDmaCapture) {
+  if (captureSpuCall && !captureSpuCallRegisters && !captureSpuCallLs && !captureSpuCallReturns && !callCapture) {
     captureErrors.push(`No SPU call capture completed at ${env.RPCS3_WATCH_SPU_LS}`);
   }
   if (captureSpuPutPc !== undefined && spuDmaCapture?.watchedPc !== captureSpuPutPc) {

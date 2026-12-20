@@ -3835,6 +3835,9 @@ s32 _spurs::event_flag_wait(ppu_thread& ppu, vm::ptr<CellSpursEventFlag> eventFl
 		if (ppu.state & cpu_flag::again)
 		{
 			ppu.gpr[3] = argument;
+			// The event queue wait has no serialized payload of its own. Replace
+			// any old read buffer with the slot for this suspended wait.
+			savestate.clear();
 			savestate(result.slot);
 			return CELL_OK;
 		}

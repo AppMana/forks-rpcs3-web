@@ -1,3 +1,8 @@
+export function matchesSpuCallCapture(capture, entryPc) {
+  return capture?.watchedPc === entryPc && capture?.lsa === 0 && capture?.ea === 0 &&
+    capture.bytes?.length === 0x80000 && capture.gprs?.length === 0x1000;
+}
+
 export function parseSpuCallRegisterFilters(value) {
   const filters = value.split(",").map(filter => filter.split(":").map(Number));
   if (filters.length > 2 || filters.some(filter => ![2, 3].includes(filter.length) ||
