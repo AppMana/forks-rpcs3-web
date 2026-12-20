@@ -15,7 +15,11 @@ function base64Of(bytes) {
 // summary, without per-frame logs, stack reports, or packet summaries.
 function compactFrame(frame, keepDetail) {
   if (keepDetail) return frame;
-  const { logs: _logs, stackReport: _stack, packetSummaries: _summaries, textureWords: _words, gpu, ...rest } = frame;
+  const {
+    logs: _logs, stackReport: _stack, packetSummaries: _summaries, textureWords: _words,
+    dispatchProfile: _dispatchProfile, spuHotReport: _spuHotReport,
+    descriptorTimeline: _descriptorTimeline, gpu, ...rest
+  } = frame;
   return { ...rest, gpu: gpu && { ...gpu, drawDiagnostics: undefined, shaderPrograms: undefined, surfaceDumps: undefined, rgbaBase64: undefined, depthStates: undefined, rasterStates: undefined, scissorStates: undefined, targetStates: undefined } };
 }
 
@@ -100,6 +104,10 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
     activeWorker = worker;
     const events = [];
     const frames = [];
+    let latestFrame;
+    const preserveLatestFrame = () => {
+      if (latestFrame) frames[frames.length - 1] = latestFrame;
+    };
     const flipTimings = [];
     const workerErrors = [];
     let timingDrops = 0;
@@ -120,14 +128,16 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       if (failing) return;
       failing = true;
       clearDeadlines();
-      const snapshot = await requestWorker(worker, "snapshot", "runtime-progress", 1_000);
+      const snapshot = await requestWorker(worker, "stall-snapshot", "runtime-stall-snapshot", 1_000);
       await stopHostProfilers();
       worker.terminate();
       const error = new Error(message);
       const recentEvents = events.slice(snapshot ? -39 : -40);
-      if (snapshot) recentEvents.push(compactFrame(snapshot, false));
+      const { descriptorTimeline, ...snapshotProgress } = snapshot ?? {};
+      if (snapshot) recentEvents.push(compactFrame(snapshotProgress, false));
+      preserveLatestFrame();
       error.partial = { ok: false, detail: error.message, frames, flipTimings, timingDrops,
-        events: recentEvents };
+        events: recentEvents, descriptorTimeline };
       reject(error);
     };
     abortActiveRun = failTimeout;
@@ -145,6 +155,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
         failing = true;
         clearDeadlines();
         const error = new Error(`real RPCS3 runtime failed: ${event.data.detail}; logs=${JSON.stringify(event.data.logs ?? [])}`);
+        preserveLatestFrame();
         error.partial = { ok: false, detail: event.data.detail, logs: event.data.logs,
           frames, flipTimings, timingDrops, events: events.slice(-40), spuDmaCapture: event.data.spuDmaCapture,
           descriptorTimeline: event.data.descriptorTimeline, descriptorLogs: event.data.descriptorLogs };
@@ -311,8 +322,9 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
           };
           const finalFrame = dispatchCompletion || frameCount(frame) >= requestedFrames || Boolean(renderError)
             || (untilDraw && (frame.drawPacketCount ?? 0) > 0 && packetBuffers.length > 0);
+          latestFrame = frame;
           frames.push(compactFrame(frame, keepDetail(frames.length, finalFrame)));
-          if (options.progressEvery > 0 && frames.length % options.progressEvery === 0) {
+          if (options.progressEvery > 0 && (finalFrame || frames.length % options.progressEvery === 0)) {
             lastProgressLog = performance.now();
             console.info(`[rpcs3-progress] flip=${frame.emuFlipId} captures=${frames.length} draws=${frame.directStats?.draws ?? 0} wgsl=${frame.spuAotTable?.wgslDispatches ?? 0}`);
           }
@@ -392,6 +404,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
           if (failing) return;
           failing = true;
           if (error instanceof Error) {
+            preserveLatestFrame();
             error.partial ??= { ok: false, detail: error.message, frames, flipTimings, timingDrops,
               events: events.slice(-40), workerErrors };
           }
@@ -405,6 +418,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       clearDeadlines();
       worker.terminate();
       const error = new Error(`real RPCS3 runtime worker failed: ${event.message || ""} ${event.filename || ""}:${event.lineno || 0} ${String(event.error ?? "")}; events=${JSON.stringify(events.slice(-40))}`.trim());
+      preserveLatestFrame();
       error.partial = { ok: false, detail: error.message, frames, flipTimings, timingDrops, events: events.slice(-40) };
       reject(error);
     }, { once: true });

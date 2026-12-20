@@ -1,4 +1,5 @@
 import { calibrateCpuProfileClock, createWorkerProfiler, writeCpuProfiles } from "./worker-profiler.mjs";
+import { writeReplayReport } from "./replay-report.mjs";
 // Hardware (physical-adapter) acceptance runner. Drives the same page API
 // (`__rpcs3Runtime.run`) as the Playwright lanes and the hosted-origin iPad
 // runner, from a persistent Chrome profile whose origin-private storage holds
@@ -642,10 +643,12 @@ try {
     if (!stallMs) return;
     let lastFlip = 0;
     let lastProgress;
-    const arm = (ms) => {
+    const arm = (ms, reachedTarget = false) => {
       clearTimeout(watchdog);
       watchdog = setTimeout(() => {
-        const detail = `No guest flip progress for ${ms} ms after flip ${lastFlip}`;
+        const detail = reachedTarget
+          ? `Replay at flip ${lastFlip} did not finish collecting evidence within ${ms} ms`
+          : `No guest flip progress for ${ms} ms after flip ${lastFlip}`;
         process.stderr.write(`${detail}\n`);
         stall = { lastFlip, lastProgress, timeoutMs: ms, detail };
         onProgress = undefined;
@@ -660,7 +663,9 @@ try {
       const flip = Number(line.match(/\bflip=(\d+)/)?.[1]);
       if (!(flip > lastFlip)) return;
       lastFlip = flip;
-      arm(runOptions.saveState && flip >= frames - runOptions.progressEvery ? Math.max(90_000, stallMs) : stallMs);
+      const reachedTarget = flip >= frames;
+      const nearSavestate = runOptions.saveState && flip >= frames - runOptions.progressEvery;
+      arm(reachedTarget || nearSavestate ? Math.max(90_000, stallMs) : stallMs, reachedTarget);
     };
   });
   const result = await Promise.race([replay, stalled]).finally(() => {
@@ -815,11 +820,10 @@ try {
     result: resultWithoutFixture,
     browserConsole,
   };
-  const json = `${JSON.stringify(report, null, 2)}\n`;
   process.stdout.write(`${JSON.stringify({ target, adapter: adapterIdentity, acceptance: report.acceptance, summary: report.summary }, null, 2)}\n`);
   if (outputPath) {
     await mkdir(path.dirname(outputPath), { recursive: true });
-    await writeFile(outputPath, json);
+    await writeReplayReport(outputPath, report);
     if (rgbaBase64 && result.gpu?.width && result.gpu?.height) {
       const png = new PNG({ width: result.gpu.width, height: result.gpu.height });
       png.data.set(Buffer.from(rgbaBase64, "base64"));

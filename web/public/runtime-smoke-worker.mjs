@@ -139,6 +139,11 @@ function sampleDescriptorHistory() {
   }
 }
 
+function descriptorHistorySnapshot() {
+  const events = sampleDescriptorHistory();
+  return collectDescriptorHistory ? [...descriptorHistory.values()] : events;
+}
+
 function recordLog(line) {
   const text = String(line);
   logs.push(text);
@@ -372,7 +377,7 @@ function runHostTasks() {
 
 let progressInFlight = false;
 
-async function progress(includeThreads = false) {
+async function progress(includeThreads = false, includeDescriptorHistory = false) {
   if (!module || progressInFlight) return;
   progressInFlight = true;
   try {
@@ -382,8 +387,9 @@ async function progress(includeThreads = false) {
     return;
   }
   scope.postMessage({
-    type: "runtime-progress",
+    type: includeDescriptorHistory ? "runtime-stall-snapshot" : "runtime-progress",
     frameTimings: frameTimings(),
+    descriptorTimeline: includeDescriptorHistory ? descriptorHistorySnapshot() : undefined,
     bootResult,
     heapBytes: module.HEAPU8?.byteLength ?? 0,
     workingSet: workingSet(),
@@ -743,9 +749,9 @@ scope.addEventListener("message", async (event) => {
     }
     return;
   }
-  if (event.data?.type === "snapshot") {
+  if (event.data?.type === "snapshot" || event.data?.type === "stall-snapshot") {
     module?.ccall("rpcs3_web_sync_logs", null, [], []);
-    progress(true);
+    progress(true, event.data.type === "stall-snapshot");
     return;
   }
   if (event.data?.type === "pad") {
@@ -901,8 +907,7 @@ scope.addEventListener("message", async (event) => {
       const shutdownStackReport = stackReport();
       const shutdownWorkingSet = workingSet({ arena: true });
       const shutdownTimings = stoppedCleanly && module ? frameTimings() : undefined;
-      const latestDescriptorEvents = sampleDescriptorHistory();
-      const descriptorTimeline = collectDescriptorHistory ? [...descriptorHistory.values()] : latestDescriptorEvents;
+      const descriptorTimeline = descriptorHistorySnapshot();
       const stateProbe = stateProbeEnabled && module
         ? JSON.parse(module.ccall("rpcs3_web_state_probe_report", "string", [], [])) : undefined;
       const stoppedGuestFlip = stoppedCleanly && savestateBytes > 0
