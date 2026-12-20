@@ -507,6 +507,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       watchSpuFaultEa: options.watchSpuFaultEa,
       watchSpuFaultEas: options.watchSpuFaultEas,
       watchPpuDescriptorPublish: options.watchPpuDescriptorPublish,
+      descriptorWatchStartFlip: options.descriptorWatchStartFlip,
       captureSpuPutTransition: options.captureSpuPutTransition,
       watchSpuDmaSize: options.watchSpuDmaSize,
       captureSpuDmaOpcode: options.captureSpuDmaOpcode,

@@ -22,3 +22,38 @@ test("retains a long replay and its descriptor history in one compact report", a
   await writeReplayReport(output, report);
   assert.equal(await readFile(output, "utf8"), JSON.stringify(report) + "\n");
 });
+
+test("passes the descriptor start flip to the worker and preserves a stall snapshot", async t => {
+  const previous = { window: globalThis.window, document: globalThis.document, Worker: globalThis.Worker };
+  t.after(() => Object.assign(globalThis, previous));
+  let onBoot;
+  const boot = new Promise(resolve => { onBoot = resolve; });
+  const descriptorTimeline = [{ seq: 1, completedFlip: 80 }];
+  globalThis.window = {};
+  globalThis.document = { querySelector: () => null };
+  globalThis.Worker = class extends EventTarget {
+    postMessage(message) {
+      if (message.type === "boot") onBoot(message);
+      if (message.type === "stall-snapshot") {
+        this.dispatchEvent(new MessageEvent("message", {
+          data: { type: "runtime-stall-snapshot", descriptorTimeline },
+        }));
+      }
+    }
+
+    terminate() {}
+  };
+  await import("../public/runtime-acceptance.mjs");
+  const replay = window.__rpcs3Runtime.run("fixtures/test.elf", {
+    render: false, descriptorWatchStartFlip: 80, timeoutMs: 2_000,
+  });
+  const rejected = assert.rejects(replay, error => {
+    assert.equal(error.message, "test stall");
+    assert.deepEqual(error.partial.descriptorTimeline, descriptorTimeline);
+    return true;
+  });
+  const options = await Promise.race([boot, rejected.then(() => assert.fail("Worker did not boot"))]);
+  assert.equal(options.descriptorWatchStartFlip, 80);
+  await window.__rpcs3Runtime.abort("test stall");
+  await rejected;
+});
