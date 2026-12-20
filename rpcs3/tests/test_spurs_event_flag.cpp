@@ -304,6 +304,37 @@ TEST(SpursPolicy, TraceRequestPublishedDuringStartupRemainsPending)
 	EXPECT_TRUE(line.acknowledge_service_trace(1, true).notify);
 }
 
+TEST(SpursPolicy, TracePacketUsesAlignedSlotsAndWrapsOnlyWhenEnabled)
+{
+	const auto first = spurs_policy::reserve_trace_packet(0x1001, 0, 2);
+	EXPECT_EQ(first.address, 0x1000);
+	EXPECT_EQ(first.next, 1);
+	const auto wrapped = spurs_policy::reserve_trace_packet(0x1001, 1, 2);
+	EXPECT_EQ(wrapped.address, 0x1010);
+	EXPECT_EQ(wrapped.next, 0);
+	const auto last = spurs_policy::reserve_trace_packet(0x1000, 1, 2);
+	EXPECT_EQ(last.address, 0x1010);
+	EXPECT_EQ(last.next, 2);
+	EXPECT_EQ(spurs_policy::reserve_trace_packet(0x1000, 2, 2).address, 0);
+	EXPECT_EQ(spurs_policy::reserve_trace_packet(1, 0, 2).address, 0);
+	EXPECT_EQ(spurs_policy::reserve_trace_packet(0x1001, 0, 0).address, 0);
+}
+
+TEST(SpursPolicy, IdleGroupExitWaitsForEveryDistinctWorker)
+{
+	spurs_wkl_state_op line{};
+	line.sysSrvOnSpu = 0x07;
+	EXPECT_FALSE(line.arrive_at_service_exit(3, 3));
+	EXPECT_FALSE(line.arrive_at_service_exit(2, 3));
+	EXPECT_EQ(line.sysSrvOnSpu, 0x03);
+	EXPECT_FALSE(line.arrive_at_service_exit(2, 3));
+	EXPECT_FALSE(line.arrive_at_service_exit(0, 3));
+	EXPECT_TRUE(line.arrive_at_service_exit(1, 3));
+	EXPECT_FALSE(line.arrive_at_service_exit(1, 3));
+	EXPECT_EQ(line.sysSrvOnSpu, 0);
+	EXPECT_EQ(line.sysSrvExitBarrier, 0x07);
+}
+
 TEST(SpursPolicy, PreemptedWorkloadReleasesItsContentionBank)
 {
 	spurs_wkl_contention_op line{};

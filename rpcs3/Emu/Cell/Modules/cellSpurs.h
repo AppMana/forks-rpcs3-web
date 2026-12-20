@@ -1315,7 +1315,8 @@ struct alignas(128) spurs_wkl_state_op
 	u8 wklEvent1[0x10];                 // 0x20
 	be_t<u32> wklEnabled;               // 0x30
 	be_t<u32> wklMskB;                  // 0x34
-	u8 uns[0x5];                        // 0x38
+	u32 xB8;                            // 0x38
+	u8 sysSrvExitBarrier;               // 0x3C
 	u8 sysSrvMsgUpdateWorkload;         // 0x3D
 	u8 uns2;                            // 0x3E
 	u8 sysSrvMsgTerminate;              // 0x3F
@@ -1326,6 +1327,18 @@ struct alignas(128) spurs_wkl_state_op
 	SpursWorkloadState wklState2[0x10]; // 0x50
 	u8 wklStatus2[0x10];                // 0x60
 	u8 wklEvent2[0x10];                 // 0x70
+
+	bool arrive_at_service_exit(u32 spu, u32 workers)
+	{
+		if (spu >= workers || workers > CELL_SPURS_MAX_SPU)
+			return false;
+		const u8 bit = static_cast<u8>(1u << spu);
+		if (sysSrvExitBarrier & bit)
+			return false;
+		sysSrvExitBarrier |= bit;
+		sysSrvOnSpu &= ~bit;
+		return static_cast<u32>(std::popcount(sysSrvExitBarrier)) == workers;
+	}
 
 	bool start_system_service(u32 spu)
 	{

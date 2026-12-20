@@ -93,6 +93,25 @@ void cellSpursModulePutTrace(CellSpursTracePacket* /*packet*/, u32 /*dmaTagId*/)
 	// TODO: Implement this
 }
 
+static void spursSysServiceWriteTrace(spu_thread& spu, SpursKernelContext& ctxt, CellSpursTracePacket packet, u32 lsa)
+{
+	spu.set_ch_value(MFC_TagID, ctxt.dmaTagId);
+	if (ctxt.tempArea[offsetof(CellSpurs, sysSrvTraceControl)] != 1)
+		return;
+
+	const auto slot = spurs_policy::reserve_trace_packet(ctxt.traceBuffer, ctxt.traceMsgCount, ctxt.traceMaxCount);
+	if (!slot.address)
+		return;
+
+	ctxt.traceMsgCount = slot.next;
+	packet.header.length = 2;
+	packet.header.spu = static_cast<u8>(ctxt.spuNum);
+	packet.header.workload = static_cast<u8>(ctxt.wklCurrentId);
+	packet.header.time = 0u - static_cast<u32>(spu.get_ch_value(SPU_RdDec));
+	spu._ref<CellSpursTracePacket>(lsa) = packet;
+	spursDma(spu, MFC_PUT_CMD, slot.address, lsa, sizeof(packet), ctxt.dmaTagId);
+}
+
 // Check for execution right requests
 u32 cellSpursModulePollStatus(spu_thread& spu, u32* status)
 {
@@ -765,6 +784,48 @@ bool spursSysServiceEntry(spu_thread& spu)
 	return false;
 }
 
+static void spursSysServiceExitIdleGroup(spu_thread& spu, SpursKernelContext& ctxt, u32 workers)
+{
+	static_assert(offsetof(spurs_wkl_state_op, sysSrvExitBarrier) ==
+		offsetof(CellSpurs, sysSrvExitBarrier) - offsetof(CellSpurs, wklState1));
+	const u32 address = vm::cast(ctxt.spurs.addr());
+	const auto owner = vm::ptr<CellSpurs>::make(address);
+	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	bool last = false;
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
+	{
+		last = state.arrive_at_service_exit(ctxt.spuNum, workers);
+		std::memcpy(spu._ptr<void>(0x2d80), &state, sizeof(state));
+	});
+
+	if (!last)
+	{
+		// The last worker exits the group and wakes every other participant.
+		while (true)
+		{
+			const auto state = spu.state.load();
+			if (is_stopped(state))
+				return;
+			thread_ctrl::wait_on(spu.state, state);
+		}
+	}
+
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
+	{
+		state.xB8 = 0;
+		state.sysSrvExitBarrier = 0;
+		state.sysSrvMsgUpdateWorkload = 0xff;
+		std::memcpy(spu._ptr<void>(0x2d80), &state, sizeof(state));
+	});
+	const auto scheduling = vm::ptr<spurs_wkl_contention_op>::make(address);
+	vm::reservation_op<true>(spu, scheduling, [&](spurs_wkl_contention_op& state)
+	{
+		vm::get_super_ptr<CellSpurs>(address)->spuIdling = 0;
+		std::memcpy(ctxt.tempArea, &state, sizeof(state));
+	});
+	sys_spu_thread_group_exit(spu, 0);
+}
+
 // Wait for an external event or exit the SPURS thread group if no workloads can be scheduled
 bool spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt)
 {
@@ -849,7 +910,7 @@ bool spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt)
 
 		if ((spurs->flags1 & SF1_EXIT_IF_NO_WORK) && std::popcount(idling) == spurs->nSpus)
 		{
-			sys_spu_thread_group_exit(spu, 0);
+			spursSysServiceExitIdleGroup(spu, *ctxt, spurs->nSpus);
 			return false;
 		}
 
@@ -906,7 +967,7 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 		CellSpursTracePacket pkt{};
 		pkt.header.tag = CELL_SPURS_TRACE_TAG_SERVICE;
 		pkt.data.service.incident = CELL_SPURS_TRACE_SERVICE_INIT;
-		cellSpursModulePutTrace(&pkt, ctxt->dmaTagId);
+		spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2b90);
 	}
 
 	// Trace - START: Module='SYS '
@@ -915,7 +976,7 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 	std::memcpy(pkt.data.start._module, "SYS ", 4);
 	pkt.data.start.level = 1; // Policy module
 	pkt.data.start.ls = 0xA00 >> 2;
-	cellSpursModulePutTrace(&pkt, ctxt->dmaTagId);
+	spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2bc0);
 
 	while (true)
 	{
@@ -930,13 +991,13 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 			CellSpursTracePacket pkt{};
 			pkt.header.tag = CELL_SPURS_TRACE_TAG_SERVICE;
 			pkt.data.service.incident = CELL_SPURS_TRACE_SERVICE_EXIT;
-			cellSpursModulePutTrace(&pkt, ctxt->dmaTagId);
+			spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2bb0);
 
 			// Trace - STOP: GUID
 			pkt = {};
 			pkt.header.tag = CELL_SPURS_TRACE_TAG_STOP;
 			pkt.data.stop = SPURS_GUID_SYS_WKL;
-			cellSpursModulePutTrace(&pkt, ctxt->dmaTagId);
+			spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2ba0);
 
 			//spursDmaWaitForCompletion(spu, 1 << ctxt->dmaTagId);
 			break;
@@ -957,7 +1018,7 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 		CellSpursTracePacket pkt{};
 		pkt.header.tag = CELL_SPURS_TRACE_TAG_SERVICE;
 		pkt.data.service.incident = CELL_SPURS_TRACE_SERVICE_WAIT;
-		cellSpursModulePutTrace(&pkt, ctxt->dmaTagId);
+		spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2b80);
 
 		if (!spursSysServiceIdleHandler(spu, ctxt))
 			return;

@@ -60,6 +60,22 @@ namespace spurs_policy
 		commands[3] = 0;
 		return true;
 	}
+
+	struct trace_packet_slot
+	{
+		std::uint64_t address = 0;
+		std::uint32_t next = 0;
+	};
+
+	constexpr trace_packet_slot reserve_trace_packet(std::uint64_t buffer, std::uint32_t count, std::uint32_t capacity)
+	{
+		const auto base = buffer & ~std::uint64_t{15};
+		if (!base || count >= capacity)
+			return {};
+
+		const auto next = count + 1;
+		return {base + std::uint64_t{count} * 16, (buffer & 1) && next == capacity ? 0 : next};
+	}
 }
 enum SpursTasksetRequest
 {
