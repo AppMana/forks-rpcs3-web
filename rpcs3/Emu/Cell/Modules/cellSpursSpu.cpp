@@ -31,7 +31,7 @@ static void cellSpursModuleExit(spu_thread& spu);
 
 static bool spursDma(spu_thread& spu, u32 cmd, u64 ea, u32 lsa, u32 size, u32 tag);
 static u32 spursDmaGetCompletionStatus(spu_thread& spu, u32 tagMask);
-static u32 spursDmaWaitForCompletion(spu_thread& spu, u32 tagMask, bool waitForAll = true);
+static bool spursDmaWaitForCompletion(spu_thread& spu, u32 tagMask);
 static void spursHalt(spu_thread& spu);
 
 //
@@ -49,13 +49,13 @@ bool spursKernelEntry(spu_thread& spu);
 static bool spursSysServiceEntry(spu_thread& spu);
 // TODO: Exit
 static bool spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt);
-static void spursSysServiceMain(spu_thread& spu, u32 pollStatus);
+static bool spursSysServiceMain(spu_thread& spu);
 static bool spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt);
 static void spursSysServiceActivateWorkload(spu_thread& spu, SpursKernelContext* ctxt);
 static bool spursSysServiceRetireWorkloads(spu_thread& spu, const SpursKernelContext& ctxt);
 // TODO: Deactivate workload
 
-static void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt);
+static bool spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt);
 static bool spursSysServiceTraceRetire(spu_thread& spu, const SpursKernelContext& ctxt, bool group_exit);
 // TODO: Deactivate trace
 // TODO: System workload entry
@@ -182,11 +182,11 @@ u32 spursDmaGetCompletionStatus(spu_thread& spu, u32 tagMask)
 }
 
 // Wait for DMA operations to complete
-u32 spursDmaWaitForCompletion(spu_thread& spu, u32 tagMask, bool waitForAll)
+bool spursDmaWaitForCompletion(spu_thread& spu, u32 tagMask)
 {
-	spu.set_ch_value(MFC_WrTagMask, tagMask);
-	spu.set_ch_value(MFC_WrTagUpdate, waitForAll ? MFC_TAG_UPDATE_ALL : MFC_TAG_UPDATE_ANY);
-	return static_cast<u32>(spu.get_ch_value(MFC_RdTagStat));
+	return spu.set_ch_value(MFC_WrTagMask, tagMask) &&
+		spu.set_ch_value(MFC_WrTagUpdate, MFC_TAG_UPDATE_ALL) &&
+		spu.get_ch_value(MFC_RdTagStat) >= 0;
 }
 
 // Halt the SPU
@@ -766,20 +766,14 @@ bool spursKernelEntry(spu_thread& spu)
 bool spursSysServiceEntry(spu_thread& spu)
 {
 	const auto ctxt = spu._ptr<SpursKernelContext>(spu.gpr[3]._u32[3]);
-	//auto arg = spu.gpr[4]._u64[1];
-	auto pollStatus = spu.gpr[5]._u32[3];
-
+	if (ctxt->wklCurrentId == CELL_SPURS_SYS_SERVICE_WORKLOAD_ID)
 	{
-		if (ctxt->wklCurrentId == CELL_SPURS_SYS_SERVICE_WORKLOAD_ID)
-		{
-			spursSysServiceMain(spu, pollStatus);
-		}
-		else
-		{
-			// TODO: If we reach here it means the current workload was preempted to start the
-			// system workload. Need to implement this.
-		}
-
+		if (spursSysServiceMain(spu))
+			cellSpursModuleExit(spu);
+	}
+	else
+	{
+		// TODO: Implement system workload preemption before enabling this entry.
 		cellSpursModuleExit(spu);
 	}
 
@@ -934,7 +928,7 @@ bool spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt)
 }
 
 // Main function for the system service
-void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
+bool spursSysServiceMain(spu_thread& spu)
 {
 	const auto ctxt = spu._ptr<SpursKernelContext>(0x100);
 
@@ -942,6 +936,7 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 	{
 		spu_log.error("spursSysServiceMain(): invalid spurs alignment");
 		spursHalt(spu);
+		return false;
 	}
 
 	// Initialise the system service if this is the first time its being started on this SPU
@@ -962,13 +957,14 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 		{
 			spu_log.error("spursSysServiceMain(): invalid or already initialized SPU %u", ctxt->spuNum);
 			spursHalt(spu);
-			return;
+			return false;
 		}
 		ctxt->sysSrvInitialised = 1;
 
 		ctxt->traceBuffer = 0;
 		ctxt->traceMsgCount = -1;
-		spursSysServiceTraceUpdate(spu, ctxt);
+		if (!spursSysServiceTraceUpdate(spu, ctxt))
+			return false;
 		spursSysServiceCleanupAfterSystemWorkload(spu, ctxt);
 
 		// Trace - SERVICE: INIT
@@ -990,7 +986,7 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 	{
 		// Process requests for the system service
 		if (!spursSysServiceProcessRequests(spu, ctxt))
-			return;
+			return false;
 
 	poll:
 		if (cellSpursModulePollStatus(spu, nullptr))
@@ -1007,8 +1003,7 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 			pkt.data.stop = SPURS_GUID_SYS_WKL;
 			spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2ba0);
 
-			spursDmaWaitForCompletion(spu, 1u << ctxt->dmaTagId);
-			break;
+			return spursDmaWaitForCompletion(spu, 1u << ctxt->dmaTagId);
 		}
 
 		// If we reach here it means that either there are more system service messages to be processed
@@ -1029,7 +1024,7 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 		spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2b80);
 
 		if (!spursSysServiceIdleHandler(spu, ctxt))
-			return;
+			return false;
 
 		goto poll;
 	}
@@ -1060,10 +1055,8 @@ bool spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt)
 	}
 
 	// Process update trace message
-	if (requests.update_trace)
-	{
-		spursSysServiceTraceUpdate(spu, ctxt);
-	}
+	if (requests.update_trace && !spursSysServiceTraceUpdate(spu, ctxt))
+		return false;
 
 	// Process terminate request
 	if (requests.terminate)
@@ -1158,7 +1151,8 @@ static bool spursSysServiceTraceSaveCount(spu_thread& spu, const SpursKernelCont
 		return true;
 
 	// The count publishes trace packets written on the service's DMA tag.
-	spursDmaWaitForCompletion(spu, 1u << ctxt.dmaTagId);
+	if (!spursDmaWaitForCompletion(spu, 1u << ctxt.dmaTagId))
+		return false;
 
 	const u32 index = ctxt.spuNum;
 	const u64 buffer = spu._ref<be_t<u64>>(spurs_trace_local);
@@ -1202,7 +1196,7 @@ bool spursSysServiceTraceRetire(spu_thread& spu, const SpursKernelContext& ctxt,
 }
 
 // Update trace control
-void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt)
+bool spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt)
 {
 	constexpr u32 trace_offset = offsetof(CellSpurs, traceBuffer);
 	constexpr u32 index_offset = spurs_trace_local + offsetof(CellSpurs, traceStartIndex) - trace_offset;
@@ -1214,7 +1208,7 @@ void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt)
 
 	// Flush the old header before the PPU receives completion and can free it.
 	if (!spursSysServiceTraceSaveCount(spu, *ctxt))
-		return;
+		return false;
 	spursDma(spu, MFC_GETLLAR_CMD, owner.addr() + trace_offset, spurs_trace_local, 128, 0);
 	const u64 buffer = spu._ref<be_t<u64>>(spurs_trace_local);
 
@@ -1224,13 +1218,13 @@ void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt)
 		{
 			spu_log.error("SPURS trace has no buffer index for SPU %u", spu_index);
 			spursHalt(spu);
-			return;
+			return false;
 		}
 		if (buffer != previous_buffer && !vm::try_access(spursTraceCounterAddress(buffer, spu_index), &ctxt->traceMsgCount, sizeof(ctxt->traceMsgCount), false))
 		{
 			spu_log.error("SPURS trace count read failed for SPU %u", spu_index);
 			spursHalt(spu);
-			return;
+			return false;
 		}
 		const auto starts = spu._ptr<be_t<u32>>(index_offset);
 		ctxt->traceBuffer = buffer + u64{starts[spu_index]} * sizeof(CellSpursTracePacket);
@@ -1253,8 +1247,7 @@ void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt)
 		return ack.completed || state.trace.sysSrvTraceInitialised != initial_mask;
 	});
 
-	if (ack.notify)
-		spursSysServiceTraceNotify(spu, owner);
+	return !ack.notify || spursSysServiceTraceNotify(spu, owner);
 }
 
 // Restore state after executing the system workload
@@ -1702,10 +1695,8 @@ s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args, bool& 
 	// If the 0x10 bit is set in syscallNum then its the 2nd version of the
 	// syscall (e.g. cellSpursYield2 instead of cellSpursYield) and so don't wait
 	// for DMA completion
-	if ((syscallNum & 0x10) == 0)
-	{
-		spursDmaWaitForCompletion(spu, 0xFFFFFFFF);
-	}
+	if ((syscallNum & 0x10) == 0 && !spursDmaWaitForCompletion(spu, 0xFFFFFFFF))
+		spu_runtime::g_escape(&spu);
 
 	s32 rc = 0;
 	u32 incident = 0;
