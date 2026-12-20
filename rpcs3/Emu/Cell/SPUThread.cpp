@@ -1052,7 +1052,7 @@ static atomic_t<u32> g_spu_web_capture_ls_offset{0};
 static atomic_t<u32> g_spu_web_capture_ls_word{0};
 static atomic_t<u32> g_spu_web_capture_ls_mask{umax};
 static atomic_t<u32> g_spu_web_capture_ls_indirect_offset{umax};
-enum class spu_web_capture_mode : u32 { disabled, live, fault, entry, call, ls_write };
+enum class spu_web_capture_mode : u32 { disabled, live, fault, entry, call, ls_write, event_wait };
 static constexpr u32 spu_web_capture_waiting_for_return = 3;
 static atomic_t<spu_web_capture_mode> g_spu_web_capture_mode{spu_web_capture_mode::disabled};
 struct spu_web_dma_capture
@@ -1231,7 +1231,7 @@ void spu_web_set_dma_capture(u32 opcode, u32 mode)
 	g_spu_web_capture_calls_to_skip = mode >> 8;
 	mode &= 0xff;
 	g_spu_web_capture_dma_state = 0;
-	g_spu_web_capture_mode = mode <= static_cast<u32>(spu_web_capture_mode::ls_write) ?
+	g_spu_web_capture_mode = mode <= static_cast<u32>(spu_web_capture_mode::event_wait) ?
 		static_cast<spu_web_capture_mode>(mode) : spu_web_capture_mode::disabled;
 	g_spu_web_capture_dma_opcode = opcode;
 }
@@ -4182,7 +4182,7 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 			const bool fault_capture = capture_mode == spu_web_capture_mode::fault;
 			const bool live_capture = capture_mode == spu_web_capture_mode::live &&
 				(watch == umax || watch == spu.pc) && (opcode == umax || opcode == live_word);
-			if (fault_capture || live_capture || (!capture_ls_write && spu.pc == watch && opcode == live_word))
+			if (fault_capture || live_capture || (!capture_ls_write && capture_mode != spu_web_capture_mode::event_wait && spu.pc == watch && opcode == live_word))
 			{
 				if (fault_capture && last_dispatch_entry < SPU_LS_SIZE)
 				{
@@ -5085,7 +5085,7 @@ void spu_thread::push_snr(u32 number, u32 value)
 {
 	const auto capture_mode = g_spu_web_capture_mode.load();
 	if (capture_mode == spu_web_capture_mode::entry || capture_mode == spu_web_capture_mode::call ||
-		capture_mode == spu_web_capture_mode::ls_write)
+		capture_mode == spu_web_capture_mode::ls_write || capture_mode == spu_web_capture_mode::event_wait)
 		return;
 
 	const u32 offset = watch - (args.lsa & (SPU_LS_SIZE - 1));
@@ -9275,6 +9275,14 @@ s64 spu_thread::get_ch_value_impl(u32 ch)
 		{
 			return events.events & mask1;
 		}
+
+#ifdef RPCS3_WEB
+		if (g_spu_web_capture_mode.load() == spu_web_capture_mode::event_wait &&
+			pc == g_spu_web_watch_ls_address.load()) [[unlikely]]
+		{
+			spu_web_capture_local_store(*this, pc, SPU_LS_SIZE);
+		}
+#endif
 
 		spu_function_logger logger(*this, "MFC Events read");
 

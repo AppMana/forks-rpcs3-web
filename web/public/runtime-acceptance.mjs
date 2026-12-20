@@ -498,6 +498,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       captureSpuLive: options.captureSpuLive,
       spuDmaTraceRange: options.spuDmaTraceRange,
       captureSpuEntry: options.captureSpuEntry,
+      captureSpuEventWait: options.captureSpuEventWait,
       captureSpuCall: options.captureSpuCall,
       captureSpuCallSkip: options.captureSpuCallSkip,
       captureSpuCallRegister: options.captureSpuCallRegister,

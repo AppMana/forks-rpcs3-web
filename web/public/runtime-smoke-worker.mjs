@@ -1205,6 +1205,7 @@ scope.addEventListener("message", async (event) => {
     }
     module._rpcs3_web_set_spu_dma_capture?.(watchCaptureCallOpcode === undefined ? event.data.captureSpuDmaOpcode ?? 0xffffffff : 0xffffffff,
       event.data.captureSpuCall === true ? captureSpuCallMode : event.data.captureSpuEntry === true ? 3 :
+        event.data.captureSpuEventWait === true ? 6 :
         event.data.captureSpuLsWrite === true ? (watchCaptureLsWriteOpcode === undefined ? 5 : 0) :
         event.data.captureSpuLive === true && !watchCaptureLive ? 1 : event.data.captureSpuFault === true ? 2 : 0);
     if (event.data.spuFallbackHistogram === true) {

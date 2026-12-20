@@ -183,12 +183,13 @@ function parseArgs(argv) {
     else if (a === "--trace-pc" && argv[i + 1]) opts.tracePc = argv[++i];
     else if (a === "--watch-address" && argv[i + 1]) opts.watchAddress = Number(argv[++i]) >>> 0;
     else if (a === "--watch-toc-thread" && argv[i + 1]) opts.watchTocThread = Number(argv[++i]) >>> 0;
-    else if (a === "--watch-spu-ls" && argv[i + 1]) opts.watchSpuLs = Number(argv[++i]) >>> 0;
+    else if (a === "--watch-spu-ls" && argv[i + 1]) opts.watchSpuLs = Number(argv[++i]);
     else if (a === "--watch-spu-dma-size" && argv[i + 1]) opts.watchSpuDmaSize = Number(argv[++i]) >>> 0;
     else if (a === "--capture-spu-dma" && argv[i + 1]) opts.captureSpuDmaPath = path.resolve(argv[++i]);
     else if (a === "--capture-spu-dma-opcode" && argv[i + 1]) opts.captureSpuDmaOpcode = Number(argv[++i]) >>> 0;
     else if (a === "--capture-spu-live") opts.captureSpuLive = true;
     else if (a === "--capture-spu-entry") opts.captureSpuEntry = true;
+    else if (a === "--capture-spu-event-wait") opts.captureSpuEventWait = true;
     else if (a === "--capture-spu-call") opts.captureSpuCall = true;
     else if (a === "--capture-spu-call-ls" && argv[i + 1]) opts.captureSpuCallLs = parseSpuCallLsFilter(argv[++i]);
     else if (a === "--capture-spu-call-skip" && argv[i + 1]) {
@@ -239,7 +240,12 @@ function parseArgs(argv) {
   if ((opts.captureSpuEntry || opts.captureSpuCall) && (!opts.captureSpuDmaPath || opts.watchSpuLs === undefined || opts.captureSpuDmaOpcode === undefined)) {
     throw new Error("SPU entry and call capture require --capture-spu-dma, --watch-spu-ls and --capture-spu-dma-opcode");
   }
-  if (opts.captureSpuDmaPath && !opts.captureSpuLive && !opts.captureSpuFault &&
+  if (opts.captureSpuEventWait && (!opts.captureSpuDmaPath || !Number.isInteger(opts.watchSpuLs) ||
+      opts.watchSpuLs < 0 || opts.watchSpuLs >= 0x40000 || opts.watchSpuLs % 4 || opts.captureSpuLive || opts.captureSpuFault ||
+      opts.captureSpuEntry || opts.captureSpuCall || opts.captureSpuLsWrite)) {
+    throw new Error("SPU event wait capture requires --capture-spu-dma, an aligned --watch-spu-ls PC and no other capture mode");
+  }
+  if (opts.captureSpuDmaPath && !opts.captureSpuLive && !opts.captureSpuFault && !opts.captureSpuEventWait &&
       (opts.watchSpuLs === undefined || opts.captureSpuDmaOpcode === undefined)) {
     throw new Error("--capture-spu-dma requires --capture-spu-live, --capture-spu-fault, or both --watch-spu-ls and --capture-spu-dma-opcode");
   }
@@ -565,6 +571,7 @@ async function main() {
       captureSpuDmaOpcode: opts.captureSpuDmaPath ? opts.captureSpuDmaOpcode : undefined,
       captureSpuLive: opts.captureSpuLive,
       captureSpuEntry: opts.captureSpuEntry,
+      captureSpuEventWait: opts.captureSpuEventWait,
       captureSpuCall: opts.captureSpuCall,
       captureSpuCallLs: opts.captureSpuCallLs,
       captureSpuCallSkip: opts.captureSpuCallSkip,
@@ -813,6 +820,12 @@ async function main() {
       };
     }
     writeSpuDmaCapture(shutdown?.spuDmaCapture);
+    const captureError = opts.captureSpuEventWait && (shutdown?.spuDmaCapture?.watchedPc !== opts.watchSpuLs ||
+      shutdown?.spuDmaCapture?.bytes?.byteLength !== 0x40000) ? "No SPU event wait was captured" : undefined;
+    if (captureError) {
+      report.captureError = captureError;
+      report.ok = false;
+    }
     report.shutdown = {
       stoppedCleanly: shutdown?.stoppedCleanly === true,
       stopMs: shutdown?.stopMs,
@@ -873,6 +886,7 @@ async function main() {
 
     if (gpuError) throw new Error(gpuError);
     if (strictAotError) throw new Error(strictAotError);
+    if (captureError) throw new Error(captureError);
     if (mlaaError) throw new Error(mlaaError);
   } finally {
     if (!shutdownRequested && worker.threadId !== -1) await stopRuntime();

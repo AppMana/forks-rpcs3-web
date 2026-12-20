@@ -47,6 +47,7 @@ import { calibrateCpuProfileClock, createWorkerProfiler, writeCpuProfiles } from
 //   RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH=PC:GPR:OFFSET[:SOURCE_STACK_OFFSET]   Sample the destination and optional copy source
 //   RPCS3_TRACE_SPU_DMA_RANGE=START:END[:SIZE[:LR]]   With live SPU capture, log the first 256 matching transfers
 //   RPCS3_CAPTURE_SPU_ENTRY=1 with RPCS3_CAPTURE_SPU_DMA, RPCS3_WATCH_SPU_LS and RPCS3_CAPTURE_SPU_DMA_OPCODE
+//   RPCS3_CAPTURE_SPU_EVENT_WAIT=1 captures the first blocking event read at RPCS3_WATCH_SPU_LS.
 //   RPCS3_CAPTURE_SPU_CALL=1 uses the same selectors and saves the entry and return snapshots in that order
 //   RPCS3_CAPTURE_SPU_CALL_SKIP=N skips N matching call entries after the watch is armed
 //   RPCS3_CAPTURE_SPU_CALL_GPR=8:1280   Require the preferred lane of r8 to equal 1280
@@ -177,6 +178,14 @@ if ((captureSpuEntry || captureSpuCall) && (!spuDmaCapturePath || !env.RPCS3_WAT
   throw new Error("SPU entry and call capture require RPCS3_CAPTURE_SPU_DMA, RPCS3_WATCH_SPU_LS and RPCS3_CAPTURE_SPU_DMA_OPCODE");
 }
 const captureSpuFault = env.RPCS3_CAPTURE_SPU_FAULT === "1";
+const captureSpuEventWait = env.RPCS3_CAPTURE_SPU_EVENT_WAIT === "1";
+if (captureSpuEventWait) {
+  const pc = Number(env.RPCS3_WATCH_SPU_LS);
+  if (!spuDmaCapturePath || !Number.isInteger(pc) || pc < 0 || pc >= 0x40000 || pc % 4 ||
+      captureSpuLive || captureSpuFault || captureSpuEntry || captureSpuCall || captureSpuLsWrite) {
+    throw new Error("SPU event wait capture requires a capture path, an aligned RPCS3_WATCH_SPU_LS PC and no other capture mode");
+  }
+}
 const watchSpuDmaAddress = env.RPCS3_WATCH_SPU_DMA_EA === undefined ? undefined : Number(env.RPCS3_WATCH_SPU_DMA_EA);
 const captureSpuPutPc = env.RPCS3_CAPTURE_SPU_PUT_PC === undefined ? undefined : Number(env.RPCS3_CAPTURE_SPU_PUT_PC);
 const captureSpuPutWord = env.RPCS3_CAPTURE_SPU_PUT_WORD === undefined ? undefined : Number(env.RPCS3_CAPTURE_SPU_PUT_WORD);
@@ -223,9 +232,9 @@ if (watchSpuFaultEas.length && ((!captureSpuFault && !captureSpuPutTransition) |
   new Set(watchSpuFaultEas).size !== watchSpuFaultEas.length)) {
   throw new Error("RPCS3_WATCH_SPU_FAULT_EA requires fault capture and up to eight distinct aligned guest addresses");
 }
-if (spuDmaCapturePath && !captureSpuLive && !captureSpuLsWrite && !captureSpuFault && !captureSpuPutTransition &&
+if (spuDmaCapturePath && !captureSpuLive && !captureSpuLsWrite && !captureSpuFault && !captureSpuEventWait && !captureSpuPutTransition &&
   (!env.RPCS3_WATCH_SPU_LS || !env.RPCS3_CAPTURE_SPU_DMA_OPCODE)) {
-  throw new Error("RPCS3_CAPTURE_SPU_DMA requires live capture, fault capture, or both RPCS3_WATCH_SPU_LS and RPCS3_CAPTURE_SPU_DMA_OPCODE");
+  throw new Error("RPCS3_CAPTURE_SPU_DMA requires a capture mode or both RPCS3_WATCH_SPU_LS and RPCS3_CAPTURE_SPU_DMA_OPCODE");
 }
 const completion = env.RPCS3_COMPLETION || (target.endsWith("web_dispatch_conformance.self") ? "dispatch" : "frame");
 const expectedVerdict = env.RPCS3_EXPECTED_VERDICT || (target.endsWith("web_dispatch_conformance.self") ? "76ec98ba0e352b1c" : undefined);
@@ -319,6 +328,7 @@ const runOptions = {
   captureSpuLsWrite,
   spuDmaTraceRange,
   captureSpuEntry,
+  captureSpuEventWait,
   captureSpuCall,
   captureSpuCallSkip,
   captureSpuCallRegister: captureSpuCallRegisters?.[0],
@@ -714,6 +724,9 @@ try {
   }
   if (captureSpuLsWrite && (spuDmaCapture?.ea !== 0 || spuDmaCapture?.bytes.length !== 0x40000)) {
     captureErrors.push(`No SPU block wrote ${env.RPCS3_CAPTURE_SPU_DMA_OPCODE} to local store at ${env.RPCS3_WATCH_SPU_LS}`);
+  }
+  if (captureSpuEventWait && (spuDmaCapture?.watchedPc !== runOptions.watchSpuLs || spuDmaCapture?.bytes.length !== 0x40000)) {
+    captureErrors.push(`No SPU event wait was captured at ${env.RPCS3_WATCH_SPU_LS}`);
   }
   if (captureSpuCall && !captureSpuCallRegisters && !captureSpuCallLs && !captureSpuCallReturns && !spuDmaCapture) {
     captureErrors.push(`No SPU call capture completed at ${env.RPCS3_WATCH_SPU_LS}`);
