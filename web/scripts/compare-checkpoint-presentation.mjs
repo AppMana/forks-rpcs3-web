@@ -48,6 +48,43 @@ if (cold.inputEntriesDue !== coldInputs.filter(({ frame }) => frame < cold.final
 const inputScheduleMatches = expectedInputs.length === actualInputs.length &&
   expectedInputs.every((event, index) => event === actualInputs[index]);
 const presentationMatches = expected.sha256 === actual.sha256;
+
+function observedPackets(replay, origin) {
+  return replay.padDelivery.flatMap(({ requested, firstReport }) => {
+    const scheduledFlip = origin + requested.frame;
+    // The checkpoint's initial pad state carries input from before the save.
+    if (scheduledFlip <= restored.checkpointFlip || scheduledFlip >= expected.frame) return [];
+    const deliveredFlip = firstReport && origin + firstReport.frame;
+    return [{ requested: { ...requested, frame: scheduledFlip },
+      packet: firstReport && deliveredFlip < expected.frame
+        ? { ...firstReport, frame: deliveredFlip } : null }];
+  });
+}
+
+let padDelivery;
+if (Array.isArray(cold.padDelivery) && Array.isArray(restored.padDelivery)) {
+  const coldPackets = observedPackets(cold, 0);
+  const restoredPackets = observedPackets(restored, restored.checkpointFlip);
+  const packetKey = packet => packet ? eventKey(packet) : null;
+  let matched = 0;
+  let unobserved = 0;
+  let mismatched = 0;
+  let firstDifference;
+  for (let index = 0; index < Math.max(coldPackets.length, restoredPackets.length); ++index) {
+    const before = coldPackets[index];
+    const after = restoredPackets[index];
+    if (packetKey(before?.requested) !== packetKey(after?.requested) ||
+        packetKey(before?.packet) !== packetKey(after?.packet)) {
+      mismatched++;
+      firstDifference ??= { cold: before ?? null, restored: after ?? null };
+    } else if (before.packet === null) {
+      unobserved++;
+    } else {
+      matched++;
+    }
+  }
+  padDelivery = { matched, unobserved, mismatched, firstDifference };
+}
 console.log(JSON.stringify({
   flip: expected.frame,
   checkpointFlip: restored.checkpointFlip,
@@ -55,8 +92,9 @@ console.log(JSON.stringify({
   expectedInputs: expectedInputs.length,
   restoredInputs: actualInputs.length,
   inputScheduleMatches,
+  padDelivery,
   presentationMatches,
   coldSha256: expected.sha256,
   restoredSha256: actual.sha256,
 }, null, 2));
-if (!inputScheduleMatches || !presentationMatches) process.exitCode = 1;
+if (!inputScheduleMatches || !presentationMatches || padDelivery?.mismatched) process.exitCode = 1;

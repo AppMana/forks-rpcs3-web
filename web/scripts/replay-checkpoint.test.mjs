@@ -129,6 +129,31 @@ test("compares a checkpoint presentation at the same absolute flip and rejects s
     const shifted = run();
     assert.equal(shifted.status, 1, shifted.stderr);
     assert.equal(JSON.parse(shifted.stdout).inputScheduleMatches, false);
+
+    const coldSummary = { ...replay, inputTrace: coldTrace, finalFlip: 31, presentationHash,
+      padDelivery: [{ requested: entries[1], firstReport: entries[1] }] };
+    const restoredInput = { frame: 4, digital2: 64 };
+    const restoredSummary = { ...replay, inputTrace: restoredTrace, checkpointDiagnostic: true,
+      checkpointFlip: 20, finalFlip: 10, presentationHash: { ...presentationHash, frame: 10 } };
+    await writeFile(restoredTrace, JSON.stringify({ entries: checkpointInputs(entries, 20) }));
+    await writeFile(coldPath, JSON.stringify(coldSummary));
+    await writeFile(restoredPath, JSON.stringify({ ...restoredSummary, padDelivery: [
+      { requested: { frame: 0 }, firstReport: { frame: 1 } },
+      { requested: restoredInput, firstReport: restoredInput },
+    ] }));
+    const delivered = run();
+    assert.equal(delivered.status, 0, delivered.stderr);
+    assert.deepEqual(JSON.parse(delivered.stdout).padDelivery, { matched: 1, unobserved: 0, mismatched: 0 });
+
+    await writeFile(restoredPath, JSON.stringify({ ...restoredSummary, padDelivery: [
+      { requested: restoredInput, firstReport: { ...restoredInput, frame: 5 } },
+    ] }));
+    const delayed = run();
+    assert.equal(delayed.status, 1, delayed.stderr);
+    const difference = JSON.parse(delayed.stdout);
+    assert.equal(difference.inputScheduleMatches, true);
+    assert.equal(difference.padDelivery.mismatched, 1);
+    assert.equal(difference.padDelivery.firstDifference.restored.packet.frame, 25);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
