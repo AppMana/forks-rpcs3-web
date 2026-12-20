@@ -15,6 +15,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { percentile } from "./performance-metrics.mjs";
+import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { fileURLToPath } from "node:url";
 import { replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
 
@@ -310,7 +311,7 @@ const summary = {
   stoppedCleanly,
   spuDispatchProfile: report.result?.spuDispatchProfile ?? null,
   fiberContextHle,
-  descriptorTimeline: report.result?.shutdown?.descriptorTimeline,
+  descriptorTimeline: descriptorTimeline(report),
   accurateSpuDma: env.RPCS3_ACCURATE_SPU_DMA === undefined ? null : env.RPCS3_ACCURATE_SPU_DMA === "1",
   spuAotRegions: env.RPCS3_SPU_AOT_REGIONS !== "0",
   requestedResolutionScale: env.RPCS3_RESOLUTION_SCALE ? Number(env.RPCS3_RESOLUTION_SCALE) : null,

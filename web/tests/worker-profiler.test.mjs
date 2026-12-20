@@ -129,7 +129,7 @@ describe("benchmark accounting", () => {
       writeFileSync(report, JSON.stringify({ browserConsole: [put,
         "RPCS3 Web PPU descriptor publish history: seq=11 thread=0x1000000 pc=0x00613d1c ea=0x135d0a18 word=0x14248b90 source_ea=0x135d0798 source_word=0x14248b90",
         put,
-        "RPCS3 Web SPU watched EA history: seq=13 direction=GET thread=0x2000000 pc=0x8bd8 ea=0x135d0a18 word=0x3f800000 code=21a00a5121a00ad333000082",
+        "RPCS3 Web SPU watched EA history: seq=13 direction=GET thread=0x2000000 pc=0x8bd8 ea=0x135d0a18 word=0x3f800000 code=21a00a5121a00ad333000082 transfer_ea=0x135d0980 lsa=0x3de90 size=0xf0",
       ] }));
       const output = execFileSync(process.execPath, [indexer, report, "--descriptor-timeline", "--top", "3"], { encoding: "utf8" });
       expect(JSON.parse(output)).toMatchObject({ records: 3, matches: 3, events: [
@@ -141,6 +141,7 @@ describe("benchmark accounting", () => {
       expect(JSON.parse(paired)).toMatchObject({ records: 3, matches: 1,
         observations: { publishedWord: 0, overwrittenWord: 1 }, reads: [{
         seq: 13, word: "0x3f800000", code: "21a00a5121a00ad333000082", publicationsObserved: 1,
+        transferEa: "0x135d0980", lsa: "0x0003de90", size: 0xf0, offset: 0x98,
         priorWrite: { seq: 12, kind: "put", word: "0x3f800000" },
         priorPublication: { seq: 11, kind: "publish", word: "0x14248b90" },
       }] });

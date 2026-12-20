@@ -1628,7 +1628,8 @@ static void spu_web_append_descriptor_timeline(std::string& report)
 		if (transfer.publish_source_ea)
 			fmt::append(report, R"(,"sourceEa":%u,"sourceWord":%u)", transfer.publish_source_ea, transfer.publish_source_word);
 		if (!ppu_publish)
-			fmt::append(report, R"(,"code":"%08x%08x%08x")", transfer.code[0], transfer.code[1], transfer.code[2]);
+			fmt::append(report, R"(,"code":"%08x%08x%08x","transferEa":%u,"lsa":%u,"size":%u)",
+				transfer.code[0], transfer.code[1], transfer.code[2], transfer.ea, transfer.lsa, transfer.size);
 		report += '}';
 		first = false;
 	}

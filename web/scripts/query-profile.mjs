@@ -35,6 +35,7 @@
 //   node web/scripts/query-profile.mjs native.log --native-dma-timeline --state-reference native-flips.json --gameplay-start-flip 4601
 //   node web/scripts/query-profile.mjs capture.ls --spu-call
 import fs from "node:fs";
+import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -192,29 +193,14 @@ function pairDescriptorReads(events, opts, format, inWindow = () => true) {
 }
 
 function summarizeDescriptorTimeline(data, result, opts) {
-  let timeline = result.shutdown?.descriptorTimeline ?? result.spuDispatchProfile?.descriptorTimeline ?? result.descriptorTimeline;
-  if (!timeline?.length) {
-    const events = new Map();
-    for (const line of data.browserConsole ?? []) {
-      const putOrGet = /SPU watched EA history: seq=(\d+) direction=(GET|PUT) thread=(0x[\da-f]+) pc=(0x[\da-f]+) ea=(0x[\da-f]+) word=(0x[\da-f]+)(?: code=([\da-f]{24}))?/i.exec(line);
-      const publish = /PPU descriptor publish history: seq=(\d+) thread=(0x[\da-f]+) pc=(0x[\da-f]+) ea=(0x[\da-f]+) word=(0x[\da-f]+)(?: source_ea=(0x[\da-f]+) source_word=(0x[\da-f]+))?/i.exec(line);
-      if (putOrGet) {
-        const [, seq, direction, thread, pc, ea, word, code] = putOrGet;
-        events.set(Number(seq), { seq: Number(seq), kind: direction.toLowerCase(), thread: Number(thread), pc: Number(pc), ea: Number(ea), word: Number(word), code });
-      } else if (publish) {
-        const [, seq, thread, pc, ea, word, sourceEa, sourceWord] = publish;
-        events.set(Number(seq), { seq: Number(seq), kind: "publish", thread: Number(thread), pc: Number(pc), ea: Number(ea), word: Number(word),
-          ...(Number(sourceEa) ? { sourceEa: Number(sourceEa), sourceWord: Number(sourceWord) } : {}) });
-      }
-    }
-    timeline = [...events.values()].sort((a, b) => a.seq - b.seq);
-  }
+  const timeline = descriptorTimeline(data, result);
   const hex = value => `0x${value.toString(16).padStart(8, "0")}`;
   const filter = opts.search ? new RegExp(opts.search, "i") : null;
-  const format = ({ seq, kind, thread, pc, ea, word, sourceEa, sourceWord, code }) => ({
+  const format = ({ seq, kind, thread, pc, ea, word, sourceEa, sourceWord, code, transferEa, lsa, size }) => ({
     seq, kind, thread: hex(thread), pc: hex(pc), ea: hex(ea), word: hex(word),
     ...(code ? { code } : {}),
     ...(sourceEa ? { sourceEa: hex(sourceEa), sourceWord: hex(sourceWord) } : {}),
+    ...(transferEa !== undefined ? { transferEa: hex(transferEa), lsa: hex(lsa), size, offset: ea - transferEa } : {}),
   });
   if (opts.descriptorGetPc !== undefined) {
     return pairDescriptorReads([...timeline].sort((a, b) => a.seq - b.seq), opts, format);
