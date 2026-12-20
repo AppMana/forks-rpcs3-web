@@ -16,6 +16,7 @@ if (!target || !directory || !config) throw new Error("usage: run-native-perform
 // RPCS3_NATIVE_SPU_DMA_PROBE=put:PC:OFFSET samples a completed PUT's local-store word.
 // RPCS3_NATIVE_SPU_DMA_PROBE=ea:ADDRESS samples both DMA directions at a guest address.
 // RPCS3_NATIVE_SPU_DMA_PROBE_START_FLIP=N arms the native DMA probe after flip N.
+// RPCS3_NATIVE_SPU_DMA_PROBE_SHAPE=LSA:SIZE selects a transfer shape in hexadecimal.
 // RPCS3_NATIVE_SPU_DMA_PROBE_CODE=LS_OFFSET:WORD_PAIR requires two adjacent big-endian instruction words.
 // RPCS3_NATIVE_PPU_PUBLISH_PROBE=PC:REGISTER:OFFSET:ADDRESS samples the word at register + offset.
 // Use hexadecimal fields except for the decimal register number. It shares the DMA probe's start flip.
@@ -151,8 +152,10 @@ try {
       if (owner !== child.pid) throw new Error(`refusing to close window owned by PID ${owner}`);
       const title = execFileSync("xdotool", ["getwindowname", window], { encoding: "utf8" });
       if (!title.includes("FPS:")) continue;
-      try { execFileSync("import", ["-window", window, path.join(output, `frame-${index}.png`)], { timeout: 10_000 }); }
-      catch (error) { report.failures.push(`screenshot: ${error.message}`); }
+      if (captureWindow) {
+        try { execFileSync("import", ["-window", window, path.join(output, `frame-${index}.png`)], { timeout: 10_000 }); }
+        catch (error) { report.failures.push(`screenshot: ${error.message}`); }
+      }
       execFileSync("wmctrl", ["-i", "-c", window]);
     }
     const graceful = await Promise.race([exited, new Promise((resolve) => setTimeout(() => resolve(null), 30_000))]);
