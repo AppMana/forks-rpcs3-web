@@ -398,10 +398,19 @@ TEST(SpursPolicy, PreemptedWorkloadReleasesItsContentionBank)
 	EXPECT_EQ(line.wklCurrentContention[3], 0x32);
 	EXPECT_TRUE(line.release_preempted_workload(19, true));
 	EXPECT_EQ(line.wklCurrentContention[3], 0x22);
-	EXPECT_EQ(line.wklReadyCount1[3], 2);
-	EXPECT_EQ(line.wklIdleSpuCountOrReadyCount2[3], 2);
+	EXPECT_EQ(line.wklReadyCount1[3], 3);
+	EXPECT_EQ(line.wklIdleSpuCountOrReadyCount2[3], 1);
 	EXPECT_TRUE(line.release_preempted_workload(3, true));
 	EXPECT_EQ(line.wklCurrentContention[3], 0x21);
 	EXPECT_EQ(line.wklReadyCount1[3], 2);
 	EXPECT_EQ(line.wklIdleSpuCountOrReadyCount2[3], 1);
+
+	spurs_wkl_contention_op legacy{};
+	legacy.wklCurrentContention[3] = 1;
+	legacy.wklReadyCount1[3] = 2;
+	legacy.wklIdleSpuCountOrReadyCount2[3] = 4;
+	EXPECT_TRUE(legacy.release_preempted_workload(3, false));
+	EXPECT_EQ(legacy.wklCurrentContention[3], 0);
+	EXPECT_EQ(legacy.wklReadyCount1[3], 1);
+	EXPECT_EQ(legacy.wklIdleSpuCountOrReadyCount2[3], 4);
 }

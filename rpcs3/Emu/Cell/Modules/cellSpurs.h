@@ -1302,7 +1302,7 @@ struct alignas(128) spurs_wkl_contention_op
 		const u32 index = wid & 15;
 		const bool upper_bank = wid >= CELL_SPURS_MAX_WORKLOAD;
 		wklCurrentContention[index] -= upper_bank ? 0x10 : 0x01;
-		auto& requested = upper_bank ? wklReadyCount1[index] : wklIdleSpuCountOrReadyCount2[index];
+		auto& requested = upper_bank ? wklIdleSpuCountOrReadyCount2[index] : wklReadyCount1[index];
 		--requested;
 		return true;
 	}
