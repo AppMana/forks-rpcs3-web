@@ -1049,7 +1049,9 @@ namespace rsx
 
 		last_guest_flip_timestamp = get_system_time() - 1000000;
 
-		vblank_count = 0;
+		// A restored pending flip compares against the serialized vblank ordinal.
+		if (!serialized)
+			vblank_count = 0;
 
 		if (restore_fifo_count)
 		{
