@@ -199,6 +199,21 @@ struct BlitOut { @builtin(position) position: vec4f, @location(0) uv: vec2f };
 		}
 	}
 
+	u32 color_texture_bytes_per_pixel(WGPUTextureFormat format)
+	{
+		switch (format)
+		{
+		case WGPUTextureFormat_R8Unorm: return 1;
+		case WGPUTextureFormat_RG8Unorm: return 2;
+		case WGPUTextureFormat_BGRA8Unorm:
+		case WGPUTextureFormat_RGBA8Unorm:
+		case WGPUTextureFormat_R32Float: return 4;
+		case WGPUTextureFormat_RGBA16Float: return 8;
+		case WGPUTextureFormat_RGBA32Float: return 16;
+		default: return 0;
+		}
+	}
+
 	const char* format_name(WGPUTextureFormat format)
 	{
 		switch (format)
@@ -478,6 +493,15 @@ EM_JS(void, rpcs3_web_direct_unmap_readback, (WGPUBuffer buffer), {
 	WebGPU.getJsObject(buffer).unmap();
 });
 
+EM_JS(void, rpcs3_web_direct_copy_color_snapshot, (u8* dst, u32 row_bytes, u32 rows, u32 src_pitch), {
+	const words = self.__rpcs3MappedReadback;
+	const pixels = new Uint8Array(words.buffer, words.byteOffset, words.byteLength);
+	for (let y = 0; y < rows; ++y) {
+		const input = y * src_pitch;
+		HEAPU8.set(pixels.subarray(input, input + row_bytes), (dst >>> 0) + y * row_bytes);
+	}
+});
+
 // A canvas whose control the page transferred presents what was drawn into it when this worker's
 // event loop turns, so the frame is released by suspending here rather than by copying it out.
 EM_ASYNC_JS(void, rpcs3_web_direct_present, (u32 frame, WGPUDevice device, WGPUTexture target), {
@@ -700,6 +724,7 @@ void WebGPUDirectGSRender::on_init_thread()
 	m_queue = wgpuDeviceGetQueue(m_device);
 	m_ready = configure_surface();
 #ifdef RPCS3_WEB_JSPI
+	restore_color_surfaces();
 	if (!mlaa_verify_bundle.empty())
 		rpcs3_web_direct_mlaa_prepare(m_device, mlaa_verify_bundle.c_str(), mlaa_capture_width, mlaa_capture_height);
 #endif
@@ -712,6 +737,8 @@ void WebGPUDirectGSRender::on_exit()
 	GSRender::on_exit();
 
 #ifdef RPCS3_WEB_JSPI
+	if (saving_renderer_state.load())
+		save_color_surfaces();
 	rpcs3_web_direct_mlaa_release();
 	release_surface_readback();
 	if (m_surface_readback_storage)
@@ -1029,6 +1056,117 @@ void WebGPUDirectGSRender::release_surface_readback()
 		rpcs3_web_direct_unmap_readback(m_surface_readback.buffer);
 		m_surface_readback = {};
 	}
+}
+
+void WebGPUDirectGSRender::save_color_surfaces()
+{
+	if (!m_ready)
+		return;
+
+	release_surface_readback();
+	std::vector<rsx::webgpu::render_target*> buffers;
+	m_rtts.for_each_color_buffer([&](rsx::webgpu::render_target& target)
+	{
+		if (target.last_use_tag || !target.old_contents.empty())
+			buffers.push_back(&target);
+	});
+	std::ranges::sort(buffers, {}, &rsx::webgpu::render_target::last_use_tag);
+
+	// Resolve inherited contents before the live GPU cache is destroyed.
+	for (auto* target : buffers)
+		target->read_barrier(m_surface_ops);
+	apply_surface_ops();
+	saved_color_buffers.clear();
+	for (const auto* target : buffers)
+	{
+		const auto* image = surface_by_id(target->id);
+		if (!image || !image->texture || image->samples_x != 1 || image->samples_y != 1 ||
+			image->width != image->surface_width || image->height != image->surface_height)
+			continue;
+
+		const u32 row_bytes = image->width * color_texture_bytes_per_pixel(image->format);
+		if (!row_bytes || !image->height)
+			continue;
+		const u32 row_pitch = utils::align(row_bytes, 256u);
+		const usz bytes = usz{row_pitch} * image->height;
+
+		WGPUBufferDescriptor descriptor{};
+		descriptor.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+		descriptor.size = bytes;
+		const auto buffer = wgpuDeviceCreateBuffer(m_device, &descriptor);
+		if (!buffer)
+			continue;
+
+		end_pass();
+		const WGPUTexelCopyTextureInfo source{image->texture, 0, {0, 0, 0}, WGPUTextureAspect_All};
+		const WGPUTexelCopyBufferInfo destination{{0, row_pitch, image->height}, buffer};
+		const WGPUExtent3D extent{image->width, image->height, 1};
+		wgpuCommandEncoderCopyTextureToBuffer(encoder(), &source, &destination, &extent);
+		submit_commands();
+		if (rpcs3_web_direct_map_readback(buffer, static_cast<double>(bytes)))
+		{
+			auto& saved = saved_color_buffers.emplace_back();
+			saved.address = image->address;
+			saved.pitch = image->pitch;
+			saved.width = image->width;
+			saved.height = image->height;
+			saved.format = static_cast<rsx::surface_color_format>(image->rsx_format);
+			saved.raster = target->raster_type;
+			saved.pixels.resize(usz{row_bytes} * image->height);
+			rpcs3_web_direct_copy_color_snapshot(saved.pixels.data(), row_bytes, image->height, row_pitch);
+			rpcs3_web_direct_unmap_readback(buffer);
+		}
+		wgpuBufferRelease(buffer);
+	}
+	rsx_log.notice("WebGPU direct: saved %u of %u color buffers", saved_color_buffers.size(), buffers.size());
+}
+
+void WebGPUDirectGSRender::restore_color_surfaces()
+{
+	if (saved_color_buffers.empty() || !m_ready)
+		return;
+
+	const rsx::surface_scaling_config_t scaling
+	{
+		.scale_percent = static_cast<u16>(g_cfg.video.resolution_scale_percent),
+		.min_scalable_dimension = static_cast<u16>(g_cfg.video.min_scalable_dimension),
+	};
+	usz restored = 0;
+	for (const auto& saved : saved_color_buffers)
+	{
+		const auto host_format = rsx::webgpu::host_surface_format_of(saved.format);
+		const u32 host_bpp = color_texture_bytes_per_pixel(surface_texture_format(host_format));
+		if (!host_bpp || !saved.width || !saved.height || saved.width > 4096 || saved.height > 4096)
+			continue;
+		const auto [width, height] = rsx::apply_resolution_scale<true>(scaling,
+			static_cast<u16>(saved.width), static_cast<u16>(saved.height));
+		if (width != saved.width || height != saved.height)
+			continue;
+		const u32 row_bytes = saved.width * host_bpp;
+		const u32 guest_row_bytes = saved.width * get_format_block_size_in_bytes(saved.format);
+		const u64 guest_size = (saved.height - 1ull) * saved.pitch + guest_row_bytes;
+		if (saved.pixels.size() != usz{row_bytes} * saved.height || saved.pitch < guest_row_bytes ||
+			guest_size >= umax || saved.address + guest_size > (1ull << 32) ||
+			!vm::check_addr(saved.address, vm::page_readable, static_cast<u32>(guest_size)))
+			continue;
+
+		const auto* target = m_rtts.restore_color_buffer(m_surface_ops, saved.address, saved.format,
+			saved.width, saved.height, saved.pitch, saved.raster, scaling);
+		apply_surface_ops();
+		const auto* image = surface_by_id(target->id);
+		if (!image || !image->texture)
+			continue;
+
+		if (m_encoder)
+			submit_commands();
+		const WGPUTexelCopyTextureInfo destination{image->texture, 0, {0, 0, 0}, WGPUTextureAspect_All};
+		const WGPUTexelCopyBufferLayout layout{0, row_bytes, saved.height};
+		const WGPUExtent3D extent{saved.width, saved.height, 1};
+		wgpuQueueWriteTexture(m_queue, &destination, saved.pixels.data(), saved.pixels.size(), &layout, &extent);
+		restored++;
+	}
+	rsx_log.notice("WebGPU direct: restored %u of %u color buffers", restored, saved_color_buffers.size());
+	saved_color_buffers.clear();
 }
 
 bool WebGPUDirectGSRender::load_color_surface(gpu_surface& surface, rsx::surface_raster_type raster_type)

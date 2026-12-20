@@ -205,6 +205,8 @@ private:
 #ifdef RPCS3_WEB_JSPI
 	bool scaled_image_from_memory(const rsx::blit_src_info& src, const rsx::blit_dst_info& dst, bool interpolate) override;
 	bool load_color_surface(gpu_surface& surface, rsx::surface_raster_type raster_type);
+	void save_color_surfaces();
+	void restore_color_surfaces();
 	void release_surface_readback();
 #endif
 

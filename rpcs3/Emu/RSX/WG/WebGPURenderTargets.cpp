@@ -132,6 +132,16 @@ namespace rsx::webgpu
 		state_flags &= ~(rsx::surface_state_flags::erase_bkgnd | rsx::surface_state_flags::force_data_load);
 	}
 
+	render_target* surface_cache::restore_color_buffer(surface_command_list& cmd, u32 address, surface_color_format format,
+		u32 width, u32 height, u32 pitch, surface_raster_type raster, const surface_scaling_config_t& scaling)
+	{
+		cache_tag = rsx::get_shared_tag();
+		auto* surface = bind_address_as_render_targets(cmd, address, format, surface_antialiasing::center_1_sample,
+			width, height, pitch, scaling);
+		surface->on_write(cache_tag, surface_state_flags::ready, raster);
+		return surface;
+	}
+
 	void render_target::initialize_memory(surface_command_list& cmd)
 	{
 		const bool read_buffers_config = is_depth_surface() ?

@@ -3695,6 +3695,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 
 	if (auto rsx = g_fxo->try_get<rsx::thread>())
 	{
+		rsx->set_saving_renderer_state(savestate);
 		*static_cast<cpu_thread*>(rsx) = thread_state::aborting;
 	}
 

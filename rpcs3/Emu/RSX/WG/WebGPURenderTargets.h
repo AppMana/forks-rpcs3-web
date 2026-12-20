@@ -250,6 +250,18 @@ namespace rsx::webgpu
 		// vk::surface_cache::trim: retire invalidated surfaces nobody references anymore
 		void trim(surface_command_list& cmd, rsx::problem_severity memory_pressure);
 
+		render_target* restore_color_buffer(surface_command_list& cmd, u32 address, surface_color_format format,
+			u32 width, u32 height, u32 pitch, surface_raster_type raster, const surface_scaling_config_t& scaling);
+
+		template <typename F>
+		void for_each_color_buffer(F&& callback)
+		{
+			if (!m_render_targets_memory_range.valid())
+				return;
+			for (auto it = m_render_targets_storage.begin_range(m_render_targets_memory_range); it != m_render_targets_storage.end(); ++it)
+				callback(*it->second);
+		}
+
 		// Surfaces whose guest memory overlaps the range (both storages)
 		template <typename F>
 		void for_each_overlapping(const rsx::address_range32& range, F&& callback)

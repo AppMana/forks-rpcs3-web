@@ -629,6 +629,11 @@ namespace rsx
 		g_access_violation_handler = nullptr;
 	}
 
+	void thread::saved_color_buffer::save(utils::serial& ar)
+	{
+		ar(address, pitch, width, height, format, raster, pixels);
+	}
+
 	void thread::save(utils::serial& ar)
 	{
 		[[maybe_unused]] const s32 version = GET_OR_USE_SERIALIZATION_VERSION(ar.is_writing(), rsx);
@@ -702,6 +707,23 @@ namespace rsx
 		{
 			restore_fifo_count = count;
 			ar(restore_fifo_cmd);
+		}
+
+		if (ar.is_writing() || version >= 4)
+		{
+			u32 count = ar.is_writing() ? ::narrow<u32>(saved_color_buffers.size()) : 0;
+			ar(count);
+			if (ar.is_writing())
+			{
+				for (auto& buffer : saved_color_buffers)
+					buffer.save(ar);
+			}
+			else
+			{
+				saved_color_buffers.clear();
+				for (u32 index = 0; index < count; index++)
+					saved_color_buffers.emplace_back().save(ar);
+			}
 		}
 	}
 

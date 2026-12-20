@@ -338,6 +338,21 @@ namespace rsx
 
 		thread() : thread(static_cast<utils::serial*>(nullptr)) {}
 
+		struct saved_color_buffer
+		{
+			u32 address = 0;
+			u32 pitch = 0;
+			u32 width = 0;
+			u32 height = 0;
+			surface_color_format format{};
+			surface_raster_type raster{};
+			std::vector<u8> pixels;
+
+			void save(utils::serial& ar);
+		};
+		std::vector<saved_color_buffer> saved_color_buffers;
+		atomic_t<bool> saving_renderer_state{false};
+
 		virtual void on_task();
 		virtual void on_exit();
 
@@ -354,6 +369,7 @@ namespace rsx
 		thread(const thread&) = delete;
 		thread& operator=(const thread&) = delete;
 		void save(utils::serial& ar);
+		void set_saving_renderer_state(bool enabled) { saving_renderer_state.store(enabled); }
 
 		virtual void clear_surface(u32 /*arg*/) {}
 		virtual void begin();

@@ -135,6 +135,7 @@ function parseArgs(argv) {
     }
     else if (a === "--packet-webgpu") opts.directRenderer = false;
     else if (a === "--read-color-buffers") opts.readColorBuffers = true;
+    else if (a === "--save-state") opts.saveState = true;
     else if (a === "--png" && argv[i + 1]) opts.pngPath = path.resolve(argv[++i]);
     else if (a === "--json" && argv[i + 1]) opts.jsonPath = path.resolve(argv[++i]);
     else if (a === "--opfs" && argv[i + 1]) opts.opfsDir = path.resolve(argv[++i]);
@@ -595,6 +596,7 @@ async function main() {
       capture: opts.presentationHashFrame ? { hashFrame: opts.presentationHashFrame } : undefined,
       gpuCanvas: opts.directRenderer ? { width: opts.width, height: opts.height, headless: true } : undefined,
       readColorBuffers: opts.readColorBuffers,
+      saveState: opts.saveState,
       autoRecomp: opts.autoRecomp,
       spuLlvmWorkers: opts.workers,
       pthreadPoolSize: opts.pthreadPoolSize,
@@ -864,7 +866,7 @@ async function main() {
       worker.postMessage({ type: "spu-dispatch-profile" });
       report.spuDispatchProfile = (await profile).report;
     }
-    const shutdownPromise = stopRuntime();
+    const shutdownPromise = stopRuntime(opts.saveState);
     const shutdown = await shutdownPromise;
     if (opts.frameTiming) {
       report.rsxFrameTiming = {
@@ -884,7 +886,16 @@ async function main() {
       stoppedCleanly: shutdown?.stoppedCleanly === true,
       stopMs: shutdown?.stopMs,
       descriptorTimeline: shutdown?.descriptorTimeline,
+      savestatePath: shutdown?.savestatePath,
+      savestateBytes: shutdown?.savestateBytes,
+      savestateFlip: shutdown?.savestateFlip,
     };
+    const saveError = opts.saveState && (!shutdown?.savestatePath || !(shutdown.savestateBytes > 0))
+      ? "Desktop replay did not produce a savestate" : undefined;
+    if (saveError) {
+      report.saveError = saveError;
+      report.ok = false;
+    }
     let strictAotError;
     if (bundleOptions.strictAot) {
       const failedChecks = [
@@ -941,6 +952,7 @@ async function main() {
       throw new Error(`Desktop replay applied ${inputEntriesApplied ?? "an unknown number of"} inputs, expected at least ${inputEntriesDue}`);
     }
     if (captureError) throw new Error(captureError);
+    if (saveError) throw new Error(saveError);
     if (mlaaError) throw new Error(mlaaError);
   } catch (error) {
     if (!reportWritten) {
@@ -995,10 +1007,10 @@ async function main() {
     console.error(`[desktop-wasm] Captured ${bytes.length} SPU bytes from ${origin} at LS 0x${lsa.toString(16)} for PC 0x${watchedPc.toString(16)} in ${opts.captureSpuDmaPath}`);
   }
 
-  function stopRuntime() {
+  function stopRuntime(saveState = false) {
     shutdownRequested = true;
-    const result = waitNextResult("runtime-shutdown", 10_000).catch(() => null);
-    worker.postMessage({ type: "shutdown" });
+    const result = waitNextResult("runtime-shutdown", saveState ? 90_000 : 10_000).catch(() => null);
+    worker.postMessage({ type: "shutdown", saveState });
     return result;
   }
 }

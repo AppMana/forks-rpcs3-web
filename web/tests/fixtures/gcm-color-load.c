@@ -39,10 +39,14 @@ void fixture_main(void)
 	rsxClearSurface(context, GCM_CLEAR_R);
 
 	check("RPCS3-DISPATCH/1 FAIL gcm-display-buffer\n", gcmSetDisplayBuffer(0, 0, pitch, width, height), 0);
-	gcmResetFlipStatus();
-	check("RPCS3-DISPATCH/1 FAIL gcm-flip\n", gcmSetFlip(context, 0), 0);
-	rsxFlushBuffer(context);
-	while (gcmGetFlipStatus() != 0)
-		sysUsleep(1000);
-	finish(0);
+	// Present the same target after a checkpoint. The guest backing still
+	// has the original red channel because only the GPU performed the clear.
+	for (;;)
+	{
+		gcmResetFlipStatus();
+		check("RPCS3-DISPATCH/1 FAIL gcm-flip\n", gcmSetFlip(context, 0), 0);
+		rsxFlushBuffer(context);
+		while (gcmGetFlipStatus() != 0)
+			sysUsleep(1000);
+	}
 }
