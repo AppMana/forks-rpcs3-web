@@ -8,6 +8,18 @@ export function parseSpuCallRegisterFilters(value) {
   return filters;
 }
 
+export function parseSpuCallReturnFilters(value) {
+  const filters = value.split(",").map(filter => filter.split(":").map(Number));
+  if (filters.length > 2 || filters.some(filter => {
+    const [address, word, mask = 0xffffffff] = filter;
+    return ![2, 3].includes(filter.length) || !filter.every(Number.isInteger) ||
+      address < 0 || address >= 0x40000 || address % 4 || word < 0 || word > 0xffffffff || mask <= 0 || mask > 0xffffffff;
+  })) {
+    throw new Error("SPU call return capture accepts up to two ADDRESS:WORD[:MASK] filters separated by a comma");
+  }
+  return filters;
+}
+
 export function parseSpuCallLsFilter(value) {
   const filter = value.split(":").map(field => field.trim() ? Number(field) : NaN);
   const [register, offset, word, mask = 0xffffffff, indirectOffset = 0] = filter;

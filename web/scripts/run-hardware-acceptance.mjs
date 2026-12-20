@@ -81,7 +81,8 @@ import { hardwareChromeArgs, useChromeShm } from "./chrome-gpu.mjs";
 import { checkpointPreview } from "./replay-checkpoint.mjs";
 import { chromium } from "playwright";
 import { PNG } from "pngjs";
-import { parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter, parseSpuCallRegisterFilters } from "./spu-capture-options.mjs";
+import { parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter, parseSpuCallRegisterFilters,
+  parseSpuCallReturnFilters } from "./spu-capture-options.mjs";
 
 // Local AOT fixtures are fetched from the web server, even when supplied as
 // origin-relative URLs. Other absolute paths refer to the emulator filesystem.
@@ -158,13 +159,10 @@ const captureSpuCallRegisters = env.RPCS3_CAPTURE_SPU_CALL_GPR === undefined
   ? undefined : parseSpuCallRegisterFilters(env.RPCS3_CAPTURE_SPU_CALL_GPR);
 const captureSpuCallLs = env.RPCS3_CAPTURE_SPU_CALL_LS === undefined
   ? undefined : parseSpuCallLsFilter(env.RPCS3_CAPTURE_SPU_CALL_LS);
-const captureSpuCallReturns = env.RPCS3_CAPTURE_SPU_CALL_RETURN?.split(",").map(filter => filter.split(":").map(Number));
-for (const filter of captureSpuCallReturns ?? []) {
-  const [address, word, mask = 0xffffffff] = filter;
-  if (!captureSpuCall || captureSpuCallReturns.length > 2 || ![2, 3].includes(filter.length) || !filter.every(Number.isInteger) ||
-    address < 0 || address >= 0x40000 || address % 4 || word < 0 || word > 0xffffffff || mask <= 0 || mask > 0xffffffff) {
-    throw new Error("SPU call return capture accepts up to two ADDRESS:WORD[:MASK] filters separated by a comma");
-  }
+const captureSpuCallReturns = env.RPCS3_CAPTURE_SPU_CALL_RETURN === undefined
+  ? undefined : parseSpuCallReturnFilters(env.RPCS3_CAPTURE_SPU_CALL_RETURN);
+if (captureSpuCallReturns && !captureSpuCall) {
+  throw new Error("RPCS3_CAPTURE_SPU_CALL_RETURN requires RPCS3_CAPTURE_SPU_CALL=1");
 }
 if (captureSpuCallLs && !captureSpuCall) {
   throw new Error("RPCS3_CAPTURE_SPU_CALL_LS requires RPCS3_CAPTURE_SPU_CALL=1");
