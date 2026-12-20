@@ -885,6 +885,8 @@ scope.addEventListener("message", async (event) => {
         : undefined;
       const stateProbe = stateProbeEnabled && module
         ? JSON.parse(module.ccall("rpcs3_web_state_probe_report", "string", [], [])) : undefined;
+      const stoppedGuestFlip = stoppedCleanly && savestateBytes > 0
+        ? module?._rpcs3_web_pad_schedule_frame?.() >>> 0 : 0;
       const liveThreadNames = module ? module.ccall("rpcs3_web_live_thread_names", "string", [], []).split("\n").filter(Boolean) : [];
       const keepRuntime = event.data.keepRuntime === true && stoppedCleanly;
       if (!keepRuntime) module?.PThread?.terminateAllThreads();
@@ -895,6 +897,7 @@ scope.addEventListener("message", async (event) => {
         stoppedCleanly,
         savestatePath,
         savestateBytes,
+        savestateFlip: stoppedGuestFlip || undefined,
         spuDmaCapture,
         descriptorTimeline,
         stateProbe,

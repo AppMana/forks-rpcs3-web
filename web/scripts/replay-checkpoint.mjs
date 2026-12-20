@@ -48,7 +48,7 @@ export async function replayCheckpoint(summary, explicitTrace, lookup = previous
 
   // A repeated restore starts at the same guest frame. Only a new save
   // advances the checkpoint and consumes part of its input schedule.
-  const advance = capture ? summary.finalFlip ?? summary.lastGameplayFlip : 0;
+  const advance = capture ? summary.savestateFlip ?? summary.finalFlip ?? summary.lastGameplayFlip : 0;
   const origin = repeat ? summary.checkpointFlip : 0;
   const flip = Number.isSafeInteger(origin) && Number.isSafeInteger(advance) ? origin + advance : undefined;
   if (explicitTrace || !summary.inputTrace || summary.traceEntries === 0) return { game, flip };

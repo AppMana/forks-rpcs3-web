@@ -62,6 +62,7 @@ test("advances input and held state only for a newly saved checkpoint", async ()
   assert.equal(next.flip, 4612);
   assert.deepEqual(checkpointInputs(entries, 12), [{ frame: 0, digital1: 0 }, { frame: 68, digital1: 8 }]);
   assert.equal((await replayCheckpoint(saved)).flip, 12);
+  assert.equal((await replayCheckpoint({ ...saved, savestateFlip: 13 })).flip, 13);
 });
 
 test("restores a valid capture made before the draw threshold", async () => {
@@ -106,7 +107,7 @@ test("compares a checkpoint presentation at the same absolute flip and rejects s
   const entries = [{ frame: 9, digital2: 0 }, { frame: 24, digital2: 64 }];
   try {
     await writeFile(coldTrace, JSON.stringify({ entries }));
-    await writeFile(coldPath, JSON.stringify({ ...replay, inputTrace: coldTrace, finalFlip: 30, presentationHash }));
+    await writeFile(coldPath, JSON.stringify({ ...replay, inputTrace: coldTrace, finalFlip: 31, presentationHash }));
     await writeFile(restoredPath, JSON.stringify({
       ...replay, inputTrace: restoredTrace, checkpointDiagnostic: true, checkpointFlip: 20, finalFlip: 10,
       presentationHash: { ...presentationHash, frame: 10 },

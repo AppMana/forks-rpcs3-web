@@ -345,6 +345,7 @@ const summary = {
   workerErrors: report.workerErrors ?? [],
   savestatePath: report.result?.shutdown?.savestatePath,
   savestateBytes: report.result?.shutdown?.savestateBytes,
+  savestateFlip: report.result?.shutdown?.savestateFlip,
   replayOptions: Object.fromEntries(replayKeys.map((key) => [key, env[key]])),
   msPerFrame: probe ? undefined : {
     samples: intervals.length, unobserved: gameplayFlips - intervals.length,

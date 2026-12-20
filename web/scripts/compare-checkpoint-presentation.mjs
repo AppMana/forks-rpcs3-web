@@ -19,11 +19,12 @@ for (const [label, replay] of [["cold", cold], ["restored", restored]]) {
     throw new Error(`The ${label} summary must show a clean replay with all due inputs and zero interpretation`);
   }
   const capture = replay.presentationHash;
-  if (!Number.isSafeInteger(capture?.frame) || capture.frame !== replay.finalFlip ||
+  if (!Number.isSafeInteger(capture?.frame) || capture.frame < 1 ||
+      !Number.isSafeInteger(replay.finalFlip) || capture.frame > replay.finalFlip ||
       !Number.isSafeInteger(capture.width) || capture.width < 1 ||
       !Number.isSafeInteger(capture.height) || capture.height < 1 ||
       !/^[a-f0-9]{64}$/.test(capture.sha256)) {
-    throw new Error(`The ${label} summary has no presentation hash at the final guest flip`);
+    throw new Error(`The ${label} summary has no presentation hash within the completed guest flips`);
   }
 }
 const expected = cold.presentationHash;
@@ -40,8 +41,8 @@ const eventKey = ({ frame, digital1 = 0, digital2 = 0, leftX = 128, leftY = 128,
 const expectedInputs = checkpointInputs(coldInputs, restored.checkpointFlip)
   .filter(({ frame }) => frame < actual.frame).map(eventKey);
 const actualInputs = restoredInputs.filter(({ frame }) => frame < actual.frame).map(eventKey);
-if (cold.inputEntriesDue !== coldInputs.filter(({ frame }) => frame < expected.frame).length ||
-    restored.inputEntriesDue !== actualInputs.length) {
+if (cold.inputEntriesDue !== coldInputs.filter(({ frame }) => frame < cold.finalFlip).length ||
+    restored.inputEntriesDue !== restoredInputs.filter(({ frame }) => frame < restored.finalFlip).length) {
   throw new Error("The saved input trace no longer agrees with its replay summary");
 }
 const inputScheduleMatches = expectedInputs.length === actualInputs.length &&
