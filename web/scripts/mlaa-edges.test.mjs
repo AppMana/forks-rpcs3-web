@@ -586,6 +586,7 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
       refreshStripColors: process.env.RPCS3_TEST_MLAA_REFRESH_STRIP_COLORS !== "0",
       partitionBlend: process.env.RPCS3_TEST_MLAA_PARTITION_BLEND !== "0",
       copyBoundaryPairBuffers: process.env.RPCS3_TEST_MLAA_COPY_BOUNDARY_PAIRS === "1",
+      rescanBoundaryRows: process.env.RPCS3_TEST_MLAA_RESCAN_BOUNDARY_ROWS === "1",
       hleRunScan: process.env.RPCS3_TEST_MLAA_HLE_RUN_SCAN === undefined ? undefined : process.env.RPCS3_TEST_MLAA_HLE_RUN_SCAN === "1",
       classifyBeforeBlend: process.env.RPCS3_TEST_MLAA_CLASSIFY_BEFORE_BLEND === "1",
       sharedEdges,
@@ -1052,14 +1053,17 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
     }
     const pairingReferencePath = process.env.RPCS3_TEST_MLAA_REFERENCE_PAIR_BUNDLE;
     const compareBoundaryMerge = process.env.RPCS3_TEST_MLAA_COMPARE_BOUNDARY_MERGE === "1";
-    if (pairingReferencePath || compareBoundaryMerge || process.env.RPCS3_TEST_MLAA_COMPARE_SERIAL_PAIRING === "1") {
+    const compareBoundaryRuns = process.env.RPCS3_TEST_MLAA_COMPARE_BOUNDARY_RUNS === "1";
+    if (pairingReferencePath || compareBoundaryMerge || compareBoundaryRuns || process.env.RPCS3_TEST_MLAA_COMPARE_SERIAL_PAIRING === "1") {
       assert.ok(kernels.parallelPair && directions.every(work => work.arguments.pairBatch));
       const referencePair = pairingReferencePath && parseMlaaFramebufferKernels(
         JSON.parse(await readFile(pairingReferencePath, "utf8"))).kernels.parallelPair;
       if (pairingReferencePath) assert.ok(referencePair);
+      const referenceOptions = compareBoundaryMerge || compareBoundaryRuns
+        ? { copyBoundaryPairBuffers: compareBoundaryMerge, rescanBoundaryRows: compareBoundaryRuns }
+        : { kernels: { ...kernels, parallelPair: referencePair || undefined } };
       const referencePass = await createMlaaFramebufferPass(device, {
-        ...passOptions,
-        ...(compareBoundaryMerge ? { copyBoundaryPairBuffers: true } : { kernels: { ...kernels, parallelPair: referencePair || undefined } }),
+        ...passOptions, ...referenceOptions,
       });
       const referenceReadback = device.createBuffer({ size: surfaceBytes, usage: COPY_DST | MAP_READ });
       try {

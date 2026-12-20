@@ -821,9 +821,7 @@ export async function createMlaaSpuStripInputPass(device, { classifyOnImport = f
   };
 }
 
-const MLAA_PREPARE_SPU_RUNS_WGSL = /* wgsl */ `
-${SPU_LEAF_STATE_WGSL}
-
+const MLAA_RUN_INPUT_WGSL = /* wgsl */ `
 struct RunInput {
   distanceRows: vec4u,
   candidateLists: vec4u,
@@ -831,6 +829,11 @@ struct RunInput {
   // Width, edge mask, and return PC.
   options: vec4u,
 }
+`;
+
+const MLAA_PREPARE_SPU_RUNS_WGSL = /* wgsl */ `
+${SPU_LEAF_STATE_WGSL}
+${MLAA_RUN_INPUT_WGSL}
 
 @group(0) @binding(0) var<storage, read_write> states: array<SpuContext>;
 @group(0) @binding(1) var<storage, read> inputs: array<RunInput>;
@@ -891,6 +894,55 @@ fn scanSpuRuns(@builtin(local_invocation_index) row: u32, @builtin(workgroup_id)
   }
   states[id.x].gpr[3u + row].x = start + runs * 16u;
   if (row == 0u) { states[id.x].status = 0u; }
+}
+`;
+
+const MLAA_REUSE_BOUNDARY_RUNS_WGSL = /* wgsl */ `
+${SPU_LEAF_STATE_WGSL}
+${MLAA_RUN_INPUT_WGSL}
+@group(0) @binding(0) var<storage, read> source: array<SpuContext>;
+@group(0) @binding(1) var<storage, read_write> boundary: array<SpuContext>;
+@group(0) @binding(2) var<storage, read> sourceInputs: array<RunInput>;
+@group(0) @binding(3) var<storage, read> boundaryInputs: array<RunInput>;
+override firstSlot: u32;
+override lastRow: u32;
+
+@compute @workgroup_size(64)
+fn reuseBoundaryRuns(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let context = group.x;
+  let row = group.y;
+  let physicalRow = min(firstSlot - 1u + context * 4u + row, lastRow);
+  let sourceContext = physicalRow / 4u;
+  let sourceRow = physicalRow % 4u;
+  let input = sourceInputs[sourceContext];
+  let output = boundaryInputs[context];
+  let quads = output.options.x / 4u;
+  let sourceColor = input.colorRows[sourceRow] / 16u;
+  if (row == 4u) {
+    for (var quad = lane; quad < quads; quad += 64u) {
+      boundary[context].ls[0x11080u / 16u + quad] = source[sourceContext].ls[sourceColor + quad];
+    }
+    return;
+  }
+
+  let sourceDistance = input.distanceRows[sourceRow] / 16u;
+  let boundaryDistance = output.distanceRows[row] / 16u;
+  let boundaryColor = output.colorRows[row] / 16u;
+  for (var quad = lane; quad < quads; quad += 64u) {
+    boundary[context].ls[boundaryDistance + quad] = source[sourceContext].ls[sourceDistance + quad];
+    boundary[context].ls[boundaryColor + quad] = source[sourceContext].ls[sourceColor + quad];
+  }
+
+  let sourceList = input.candidateLists[sourceRow] / 16u;
+  let boundaryList = output.candidateLists[row] / 16u;
+  let runCount = source[sourceContext].gpr[3u + sourceRow].x / 16u - sourceList;
+  for (var run = lane; run < runCount; run += 64u) {
+    boundary[context].ls[boundaryList + run][row] = source[sourceContext].ls[sourceList + run][sourceRow];
+  }
+  if (lane == 0u) {
+    boundary[context].gpr[3u + row].x = output.candidateLists[row] + runCount * 16u;
+    if (row == 0u) { boundary[context].status = 0u; }
+  }
 }
 `;
 
@@ -1312,7 +1364,7 @@ export async function createMlaaBoundaryPairContexts(device, {
         firstPixels: rows.map(row => (row - 1) * direction.pixelRowStride), pixelRows: rows.map(row => [row, row + 1]),
         candidateLists: rows.map(() => 1), availableRows: rows.map(row => Math.min(5, rowCount - row + 1)),
       });
-      contexts.push({ direction, context, firstSlot });
+      contexts.push({ direction, context, firstSlot, rowCount });
     }
     return contexts;
   } catch (error) {
@@ -1375,7 +1427,7 @@ fn preparePairNeighbors(@builtin(global_invocation_id) id: vec3u) {
 
 export async function createMlaaFramebufferPass(device, { width, height, kernels, directions, bufferUsage = globalThis.GPUBufferUsage,
   edgeThreshold, edgeThresholdScale, outputAlpha, classifyBeforeBlend = false, sharedEdges = true, refreshStripColors = true,
-  partitionBlend = true, boundaryPairContexts = [], copyBoundaryPairBuffers = false,
+  partitionBlend = true, boundaryPairContexts = [], copyBoundaryPairBuffers = false, rescanBoundaryRows = false,
   publishedSeamHalos = 0,
   hleRunScan = kernels.parallelPair?.preparedPairNeighbors === true && directions.every(direction => direction.arguments.pairBatch) }) {
   if (!directions.length || directions.some(({ width }) => !Number.isSafeInteger(width) || width < 4 || width % 4 !== 0)) {
@@ -1410,7 +1462,9 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
   const canOrderPairs = pairShader && kernels.parallelPair.orderedJobs && directions.some(direction => direction.pairOrder);
   const mergeModule = boundaryPairContexts.length && !copyBoundaryPairBuffers &&
     device.createShaderModule({ code: MLAA_MERGE_BOUNDARY_PAIRS_WGSL });
-  const [parallelPair, seamPair, orderedPair, orderPairs, boundaryMerges] = await Promise.all([
+  const reuseModule = boundaryPairContexts.length && hleRunScan && sharedEdges && !rescanBoundaryRows &&
+    device.createShaderModule({ code: MLAA_REUSE_BOUNDARY_RUNS_WGSL });
+  const [parallelPair, seamPair, orderedPair, orderPairs, boundaryMerges, boundaryReuse] = await Promise.all([
     pairShader && pairPipeline(),
     Promise.all(directions.map(direction => direction.seamBuffers && kernels.parallelPair?.sparseJobs &&
       pairPipeline({ jobOffset: direction.tileColumns - 1, jobStride: direction.tileColumns,
@@ -1425,6 +1479,14 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
       return boundary && mergeModule && device.createComputePipelineAsync({
         label: "mergeBoundaryPairs", layout: "auto",
         compute: { module: mergeModule, entryPoint: "mergeBoundaryPairs", constants: { firstSlot: boundary.firstSlot } },
+      });
+    })),
+    Promise.all(directions.map(direction => {
+      const boundary = boundaryByDirection.get(direction);
+      return boundary && reuseModule && device.createComputePipelineAsync({
+        label: "reuseBoundaryRuns", layout: "auto",
+        compute: { module: reuseModule, entryPoint: "reuseBoundaryRuns",
+          constants: { firstSlot: boundary.firstSlot, lastRow: boundary.rowCount - 1 } },
       });
     })),
   ]);
@@ -1465,22 +1527,34 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
         width: direction.width, pixels: classifier ? classifier.classified : transfer.pixels, state: direction.state, strips: direction.arguments.edges,
         colors: refreshStripColors ? transfer.pixels : undefined,
       });
-      const findCandidates = direction => {
+      const scanRuns = direction => {
         const { state, arguments: args } = direction;
         prepareRuns(encoder, { state, input: args.runs });
         if (hleRunScan) encodeMlaaPass(device, encoder, runs, [state], [state.size / SPU_LEAF_STATE_BYTES]);
         else runs(encoder, state);
+      };
+      const shapeCandidates = direction => {
+        const { state, arguments: args } = direction;
         prepareShapes(encoder, { state, input: args.shape });
         shape(encoder, state);
       };
       if (classifyBeforeBlend) {
         directions.forEach(classify);
-        for (const { context } of boundaryPairContexts) classify(context);
+        if (!reuseModule) {
+          for (const { context } of boundaryPairContexts) classify(context);
+        }
       }
       for (const [index, direction] of directions.entries()) {
         const { state, arguments: args, pairs, strip } = direction;
         if (!classifyBeforeBlend) classify(direction);
-        findCandidates(direction);
+        scanRuns(direction);
+        const boundary = boundaryByDirection.get(direction);
+        if (boundaryReuse[index]) {
+          const { context } = boundary;
+          encodeMlaaPass(device, encoder, boundaryReuse[index], [state, context.state, args.runs, context.arguments.runs],
+            [context.strip.size / 16, 5]);
+        }
+        shapeCandidates(direction);
         const prepareNeighbors = pipeline => {
           if (pipeline) encodeMlaaPass(device, encoder, pipeline, [state, classifier ? classifier.classified : transfer.pixels],
             [Math.ceil(direction.width / 256), state.size / SPU_LEAF_STATE_BYTES]);
@@ -1508,11 +1582,13 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
             exports[slot](encoder, { state, pairs, strip, input: job.export });
           }
         };
-        const boundary = boundaryByDirection.get(direction);
         if (boundary) {
           const { context } = boundary;
-          if (!classifyBeforeBlend) classify(context);
-          findCandidates(context);
+          if (!boundaryReuse[index]) {
+            if (!classifyBeforeBlend) classify(context);
+            scanRuns(context);
+          }
+          shapeCandidates(context);
           const bindings = [context.state, context.arguments.pairBatch, context.pairs, context.strip];
           if (kernels.parallelPair.orderedJobs) bindings.push(context.arguments.pairBatch);
           const jobs = context.strip.size / 16;
