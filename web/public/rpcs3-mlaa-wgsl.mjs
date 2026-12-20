@@ -1315,7 +1315,7 @@ fn preparePairNeighbors(@builtin(global_invocation_id) id: vec3u) {
 
 export async function createMlaaFramebufferPass(device, { width, height, kernels, directions, bufferUsage = globalThis.GPUBufferUsage,
   edgeThreshold, edgeThresholdScale, outputAlpha, classifyBeforeBlend = false, sharedEdges = true, refreshStripColors = true,
-  partitionBlend = true,
+  partitionBlend = true, horizontalBoundaryPairs,
   publishedSeamHalos = 0,
   hleRunScan = kernels.parallelPair?.preparedPairNeighbors === true && directions.every(direction => direction.arguments.pairBatch) }) {
   if (!directions.length || directions.some(({ width }) => !Number.isSafeInteger(width) || width < 4 || width % 4 !== 0)) {
@@ -1339,6 +1339,11 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
   const blends = await Promise.all(directions.map(direction => createMlaaSpanBlendBatch(device, { ...direction, partitionBlend })));
   const pairShader = serialDirections.length < directions.length &&
     device.createShaderModule({ code: kernels.parallelPair.wgsl });
+  const boundaryDirection = horizontalBoundaryPairs && directions.find(direction =>
+    direction.pixelRowStride === width && direction.pixelColumnStride === 1);
+  if (horizontalBoundaryPairs && (!boundaryDirection || !pairShader || kernels.parallelPair.diagnostics)) {
+    throw new Error("Horizontal boundary pairs require a horizontal scan and the parallel pairing pipeline");
+  }
   const pairPipeline = constants => device.createComputePipelineAsync({
     label: "mlaa_pair_jobs", layout: "auto",
     compute: { module: pairShader, entryPoint: kernels.parallelPair.entryFnName, constants },
@@ -1392,15 +1397,22 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
         width: direction.width, pixels: classifier ? classifier.classified : transfer.pixels, state: direction.state, strips: direction.arguments.edges,
         colors: refreshStripColors ? transfer.pixels : undefined,
       });
-      if (classifyBeforeBlend) directions.forEach(classify);
-      for (const [index, direction] of directions.entries()) {
-        const { state, arguments: args, pairs, strip } = direction;
-        if (!classifyBeforeBlend) classify(direction);
+      const findCandidates = direction => {
+        const { state, arguments: args } = direction;
         prepareRuns(encoder, { state, input: args.runs });
         if (hleRunScan) encodeMlaaPass(device, encoder, runs, [state], [state.size / SPU_LEAF_STATE_BYTES]);
         else runs(encoder, state);
         prepareShapes(encoder, { state, input: args.shape });
         shape(encoder, state);
+      };
+      if (classifyBeforeBlend) {
+        directions.forEach(classify);
+        if (horizontalBoundaryPairs) classify(horizontalBoundaryPairs);
+      }
+      for (const [index, direction] of directions.entries()) {
+        const { state, arguments: args, pairs, strip } = direction;
+        if (!classifyBeforeBlend) classify(direction);
+        findCandidates(direction);
         const prepareNeighbors = pipeline => {
           if (pipeline) encodeMlaaPass(device, encoder, pipeline, [state, classifier ? classifier.classified : transfer.pixels],
             [Math.ceil(direction.width / 256), state.size / SPU_LEAF_STATE_BYTES]);
@@ -1435,6 +1447,23 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
         prepareNeighbors(firstOwnerNeighbors[index]);
         prepareNeighbors(secondOwnerNeighbors[index]);
         encodePairs(Boolean(secondOwnerNeighbors[index]));
+        if (direction === boundaryDirection) {
+          // The SDK gives the first pair of each group a preceding row.
+          // Preserve the other pairs and retain the framebuffer's blend order.
+          const context = horizontalBoundaryPairs;
+          if (!classifyBeforeBlend) classify(context);
+          findCandidates(context);
+          const bindings = [context.state, context.arguments.pairBatch, context.pairs, context.strip];
+          if (kernels.parallelPair.orderedJobs) bindings.push(context.arguments.pairBatch);
+          const jobs = context.strip.size / 16;
+          const pairBytes = context.pairs.size / jobs;
+          encodeMlaaPass(device, encoder, parallelPair, bindings, [Math.ceil(jobs / (kernels.parallelPair.workgroupSize ?? 1))]);
+          for (let job = 0; job < jobs; job++) {
+            const slot = (job + 1) * 4;
+            encoder.copyBufferToBuffer(context.pairs, job * pairBytes, pairs, slot * pairBytes, pairBytes);
+            encoder.copyBufferToBuffer(context.strip, job * 16, strip, slot * 16, 16);
+          }
+        }
         blends[index](encoder, { ...direction, pixels: transfer.pixels, seamHaloOrder }, prepareFirstOwner);
       }
       transfer.write(encoder, destination);

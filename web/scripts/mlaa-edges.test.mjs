@@ -570,6 +570,15 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
       classifyBeforeBlend: process.env.RPCS3_TEST_MLAA_CLASSIFY_BEFORE_BLEND === "1",
       sharedEdges,
       ...(livePath ? { edgeThreshold, edgeThresholdScale, outputAlpha: 0 } : {}) };
+    if (process.env.RPCS3_TEST_MLAA_HORIZONTAL_BOUNDARY_PAIRS === "1") {
+      assert.ok(allDirections && size.height >= 8);
+      const rows = Array.from({ length: Math.floor((size.height - 2) / 4) }, (_, index) => (index + 1) * 4);
+      passOptions.horizontalBoundaryPairs = await createMlaaFramebufferDirection(device, {
+        bundle, width: size.width, pixelRowStride: size.width, pixelColumnStride: 1, edgeMask: 0x40000000, orientation: 0, bufferUsage,
+        firstPixels: rows.map(row => (row - 1) * size.width), pixelRows: rows.map(row => [row, row + 1]),
+        candidateLists: rows.map(() => 1), availableRows: rows.map(row => Math.min(5, size.height - row + 1)),
+      });
+    }
     const pass = await createMlaaFramebufferPass(device, passOptions);
     const seamHaloOrder = process.env.RPCS3_TEST_MLAA_PUBLISHED_SEAM_HALOS === undefined ? undefined :
       device.createBuffer({ size: 4, usage: bufferUsage.STORAGE | bufferUsage.COPY_DST });
@@ -680,13 +689,19 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
       const encoder = device.createCommandEncoder();
       encoder.copyBufferToBuffer(work.strip, first * 16, read, 0, slots * 16);
       encoder.copyBufferToBuffer(work.pairs, first * pairStride, read, slots * 16, slots * pairStride);
+      const inputSource = index => {
+        const boundary = axis === 1 && passOptions.horizontalBoundaryPairs;
+        const boundaryIndex = index / 4 - 1;
+        if (boundary && Number.isInteger(boundaryIndex) && boundaryIndex >= 0 && boundaryIndex < boundary.strip.size / 16) {
+          return { state: boundary.state, offset: boundaryIndex * SPU_LEAF_STATE_BYTES + 2048, list: 1 };
+        }
+        return { state: work.state, offset: Math.floor(index / 4) * SPU_LEAF_STATE_BYTES + 2048, list: index % 4 };
+      };
       // The four generated lists use consecutive count words. The parallel
       // pairing shader leaves them intact for inspection after blending.
       for (let slot = 0; slot < slots; slot++) {
-        const index = first + slot;
-        const stateBase = Math.floor(index / 4) * SPU_LEAF_STATE_BYTES + 2048;
-        const list = index % 4;
-        encoder.copyBufferToBuffer(work.state, stateBase + 0x2c8cc + list * 4, read, pairBytes + slot * 4, 4);
+        const { state, offset, list } = inputSource(first + slot);
+        encoder.copyBufferToBuffer(state, offset + 0x2c8cc + list * 4, read, pairBytes + slot * 4, 4);
       }
       device.queue.submit([encoder.finish()]);
       await read.mapAsync(globals.GPUMapMode.READ);
@@ -711,25 +726,27 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
             const guestCount = reg(10) & 0xffffff;
             const gpuCount = words[pairBytes / 4] & 0xffffff;
             const tileEdge = work.tileColumns && (first + 1) % work.tileColumns === 0;
+            const input = inputSource(first);
             const rowAddresses = first % 4 === 3 && kernels.parallelPair.preparedPairNeighbors
               ? [tileEdge ? 0x16080 : 0xe880, 0xfc80, 0x13880, 0x14c80] : [0xc080, 0xd480, 0xe880, 0xfc80];
-            const listAddress = [0x2a0b0, 0x22880, 0x25090, 0x278a0][first % 4];
+            const listAddress = [0x2a0b0, 0x22880, 0x25090, 0x278a0][input.list];
             const candidateWords = Math.min(guestCount, gpuCount, 640) * 4;
             const segments = rowAddresses.map((address, index) => [address, reg(3 + index), work.width, `distance row ${index}`]);
             if (candidateWords) segments.push([listAddress, reg(7), candidateWords, "candidate list"]);
             const inputBytes = segments.reduce((size, [, , count]) => size + count * 4, 0);
             const inputs = device.createBuffer({ size: inputBytes, usage: COPY_DST | MAP_READ });
             const inputEncoder = device.createCommandEncoder();
-            const stateBase = Math.floor(first / 4) * SPU_LEAF_STATE_BYTES + 2048;
             let offset = 0;
             for (const [address, , count] of segments) {
-              inputEncoder.copyBufferToBuffer(work.state, stateBase + address, inputs, offset, count * 4);
+              inputEncoder.copyBufferToBuffer(input.state, input.offset + address, inputs, offset, count * 4);
               offset += count * 4;
             }
             device.queue.submit([inputEncoder.finish()]);
             await inputs.mapAsync(globals.GPUMapMode.READ);
             const values = new Uint32Array(inputs.getMappedRange());
-            t.diagnostic(`Candidate counts for slot ${first}, guest ${guestCount}, WGSL ${gpuCount}`);
+            const guestSelector = reg(10) >>> 24;
+            const gpuSelector = words[pairBytes / 4] >>> 24;
+            t.diagnostic(`Pair slot ${first} candidate counts and selectors, guest ${guestCount}/${guestSelector}, WGSL ${gpuCount}/${gpuSelector}`);
             offset = 0;
             const watchPositions = process.env.RPCS3_TEST_MLAA_PAIR_POSITIONS?.split(",").map(Number) ?? [];
             assert.ok(watchPositions.length <= 12 && watchPositions.every(position => Number.isInteger(position) && position >= 0 && position < work.width));
@@ -833,8 +850,10 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
         const start = slots * 4 + slot * pairStride / 4;
         const records = Array.from({ length: Math.min(count, slots === 1 ? 16 : 4) }, (_, pair) =>
           [...words.subarray(start + pair * 4, start + (pair + 1) * 4)].map(word => word.toString(16).padStart(8, "0")));
-        const candidates = words[pairBytes / 4 + slot] & 0xffffff;
-        t.diagnostic(`Pair slot ${first + slot}, rows ${rowA}/${rowB}, candidates ${candidates}, pairs ${count}, endpoints and weights ${JSON.stringify(records)}`);
+        const candidateWord = words[pairBytes / 4 + slot];
+        const candidates = candidateWord & 0xffffff;
+        const selector = candidateWord >>> 24;
+        t.diagnostic(`Pair slot ${first + slot}, rows ${rowA}/${rowB}, candidates ${candidates}, selector ${selector}, pairs ${count}, endpoints and weights ${JSON.stringify(records)}`);
       }
       if (unmatchedGuestRecords !== undefined) {
         assert.fail(`No slot in ${first}–${last} matched the ${unmatchedGuestRecords} captured SPU pair records`);
