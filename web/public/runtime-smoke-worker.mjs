@@ -29,6 +29,8 @@ function setSpuDmaWatch(armed) {
   else module._rpcs3_web_set_spu_dma_watch_address?.(armed ? watchSpuDmaAddress : 0);
 }
 let watchStartFlip = 0;
+let pendingDescriptorWatch;
+let descriptorWatchActualFlip;
 let watchCaptureLive = false;
 let watchCaptureLsWriteOpcode;
 let watchCaptureCallOpcode;
@@ -588,6 +590,11 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
   const drawRequired = untilDraw;
   const frameOk = initialized === 1 && bootResult === 0 && flipPacketCount === 1 && (!drawRequired || drawPacketCount > 0);
   const emuFlipId = module.ccall("rpcs3_webgpu_frame_counter", "number", [], []) >>> 0;
+  if (pendingDescriptorWatch && emuFlipId >= pendingDescriptorWatch.startFlip) {
+    pendingDescriptorWatch.arm();
+    pendingDescriptorWatch = undefined;
+    descriptorWatchActualFlip = emuFlipId;
+  }
   if (watchStartFlip && emuFlipId >= watchStartFlip) {
     if (watchCaptureLive) module._rpcs3_web_set_spu_dma_capture?.(0xffffffff, 1);
     if (watchCaptureLsWriteOpcode !== undefined) module._rpcs3_web_set_spu_dma_capture?.(watchCaptureLsWriteOpcode, 5);
@@ -648,6 +655,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     presentedSkips,
     skippedFrames,
     padScheduleApplied: module.ccall("rpcs3_web_pad_schedule_applied", "number", [], []) >>> 0,
+    descriptorWatchActualFlip,
     captureMs,
     workingSet: workingSet(),
     liveThreadNames: diagnostics ? module.ccall("rpcs3_web_live_thread_names", "string", [], []).split("\n").filter(Boolean) : undefined,
@@ -1148,6 +1156,8 @@ scope.addEventListener("message", async (event) => {
     module._rpcs3_web_set_spu_dma_trace_range?.(spuDmaTraceRange?.[0] ?? 0, spuDmaTraceRange?.[1] ?? 0,
       spuDmaTraceRange?.[2] ?? 0, spuDmaTraceRange?.[3] ?? 0);
     const faultWatch = event.data.watchSpuFaultEas ?? (event.data.watchSpuFaultEa ? [event.data.watchSpuFaultEa] : []);
+    pendingDescriptorWatch = undefined;
+    descriptorWatchActualFlip = undefined;
     descriptorTraceEnabled = event.data.captureSpuFault === true && faultWatch.length > 0;
     if (faultWatch.length > 1 && !module._rpcs3_web_set_spu_fault_watch_ea_slot) {
       throw new Error("This core does not support watching multiple SPU DMA fault addresses");
@@ -1155,17 +1165,27 @@ scope.addEventListener("message", async (event) => {
     if (faultWatch.length && !module._rpcs3_web_set_spu_fault_watch_ea) {
       throw new Error("This core does not support SPU DMA fault history by guest address");
     }
-    module._rpcs3_web_set_spu_fault_watch_ea?.(faultWatch[0] ?? 0);
-    for (let slot = 1; slot < faultWatch.length; slot++) module._rpcs3_web_set_spu_fault_watch_ea_slot(slot, faultWatch[slot]);
     const publishWatch = event.data.watchPpuDescriptorPublish;
     if (publishWatch && !module._rpcs3_web_set_ppu_descriptor_publish_watch) {
       throw new Error("This core does not support tracing PPU descriptor publications");
     }
-    module._rpcs3_web_set_ppu_descriptor_publish_watch?.(publishWatch?.[0] ?? 0, publishWatch?.[1] ?? 0, publishWatch?.[2] ?? 0);
     if (publishWatch?.[3] !== undefined && !module._rpcs3_web_set_ppu_descriptor_publish_source_stack) {
       throw new Error("This core does not support tracing PPU descriptor copy sources");
     }
-    module._rpcs3_web_set_ppu_descriptor_publish_source_stack?.(publishWatch?.[3] ?? 0xffffffff);
+    const armDescriptorWatch = () => {
+      module._rpcs3_web_set_ppu_descriptor_publish_source_stack?.(publishWatch?.[3] ?? 0xffffffff);
+      module._rpcs3_web_set_ppu_descriptor_publish_watch?.(publishWatch?.[0] ?? 0, publishWatch?.[1] ?? 0, publishWatch?.[2] ?? 0);
+      for (let slot = 1; slot < faultWatch.length; slot++) module._rpcs3_web_set_spu_fault_watch_ea_slot(slot, faultWatch[slot]);
+      module._rpcs3_web_set_spu_fault_watch_ea?.(faultWatch[0] ?? 0);
+    };
+    const descriptorWatchStartFlip = Number(event.data.descriptorWatchStartFlip) >>> 0;
+    if (descriptorTraceEnabled && descriptorWatchStartFlip) {
+      module._rpcs3_web_set_spu_fault_watch_ea(0);
+      module._rpcs3_web_set_ppu_descriptor_publish_watch?.(0, 0, 0);
+      pendingDescriptorWatch = { startFlip: descriptorWatchStartFlip, arm: armDescriptorWatch };
+    } else {
+      armDescriptorWatch();
+    }
     const putTransition = event.data.captureSpuPutTransition;
     if (putTransition && !module._rpcs3_web_set_spu_put_transition) {
       throw new Error("This core does not support SPU DMA PUT transition capture");

@@ -21,3 +21,12 @@ export function parsePpuDescriptorPublish(value, captureFault, watchedAddresses)
   }
   return filter;
 }
+
+export function parseDescriptorWatchStartFlip(value, watchedAddresses) {
+  if (value === undefined) return undefined;
+  const flip = Number(value);
+  if (!Number.isInteger(flip) || flip < 1 || flip > 0xffffffff || !watchedAddresses?.length) {
+    throw new Error("A descriptor watch start flip requires a positive guest flip and watched SPU fault addresses");
+  }
+  return flip;
+}

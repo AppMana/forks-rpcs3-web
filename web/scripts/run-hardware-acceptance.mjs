@@ -45,6 +45,7 @@ import { calibrateCpuProfileClock, createWorkerProfiler, writeCpuProfiles } from
 //   RPCS3_CAPTURE_SPU_PUT_PC=PC   Capture a watched DMA PUT only at the supplied SPU instruction
 //   RPCS3_CAPTURE_SPU_PUT_WORD=WORD   Also require the value written at the watched address
 //   RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH=PC:GPR:OFFSET[:SOURCE_STACK_OFFSET]   Sample the destination and optional copy source
+//   RPCS3_DESCRIPTOR_WATCH_START_FLIP=N   Arm the descriptor timeline at the requested guest flip
 //   RPCS3_TRACE_SPU_DMA_RANGE=START:END[:SIZE[:LR]]   With live SPU capture, log the first 256 matching transfers
 //   RPCS3_CAPTURE_SPU_ENTRY=1 with RPCS3_CAPTURE_SPU_DMA, RPCS3_WATCH_SPU_LS and RPCS3_CAPTURE_SPU_DMA_OPCODE
 //   RPCS3_CAPTURE_SPU_EVENT_WAIT=1 captures the first blocking event read at RPCS3_WATCH_SPU_LS.
@@ -78,7 +79,7 @@ import { hardwareChromeArgs, useChromeShm } from "./chrome-gpu.mjs";
 import { checkpointPreview } from "./replay-checkpoint.mjs";
 import { chromium } from "playwright";
 import { PNG } from "pngjs";
-import { parsePpuDescriptorPublish, parseSpuCallLsFilter } from "./spu-capture-options.mjs";
+import { parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter } from "./spu-capture-options.mjs";
 
 // Local AOT fixtures are fetched from the web server, even when supplied as
 // origin-relative URLs. Other absolute paths refer to the emulator filesystem.
@@ -212,6 +213,7 @@ if (watchSpuDmaAddress !== undefined &&
 }
 const watchSpuFaultEas = env.RPCS3_WATCH_SPU_FAULT_EA?.split(",").map(Number) ?? [];
 const watchPpuDescriptorPublish = parsePpuDescriptorPublish(env.RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH, captureSpuFault, watchSpuFaultEas);
+const descriptorWatchStartFlip = parseDescriptorWatchStartFlip(env.RPCS3_DESCRIPTOR_WATCH_START_FLIP, watchSpuFaultEas);
 const captureSpuPutTransition = env.RPCS3_CAPTURE_SPU_PUT_TRANSITION?.split(":").map(Number);
 if (captureSpuPutTransition && (!spuDmaCapturePath || !watchSpuFaultEas.length ||
   captureSpuPutTransition.length !== 2 || captureSpuPutTransition[0] === captureSpuPutTransition[1] ||
@@ -334,6 +336,7 @@ const runOptions = {
   captureSpuFault,
   watchSpuFaultEas,
   watchPpuDescriptorPublish,
+  descriptorWatchStartFlip,
   captureSpuPutTransition,
   debugAddresses: env.RPCS3_DEBUG_ADDRESSES ? env.RPCS3_DEBUG_ADDRESSES.split(",").map((value) => Number(value)) : [],
   progressIntervalMs: 1_000,

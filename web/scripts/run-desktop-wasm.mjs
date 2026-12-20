@@ -16,7 +16,7 @@ import { Worker as NodeWorker } from "node:worker_threads";
 import { runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { percentile } from "./performance-metrics.mjs";
-import { parsePpuDescriptorPublish, parseSpuCallLsFilter } from "./spu-capture-options.mjs";
+import { parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter } from "./spu-capture-options.mjs";
 
 if (typeof WebAssembly.Suspending !== "function") {
   const node26 = path.join(os.homedir(), ".nvm", "versions", "node", "v26.12.1", "bin", "node");
@@ -183,6 +183,7 @@ function parseArgs(argv) {
     }
     else if (a === "--trace-pc" && argv[i + 1]) opts.tracePc = argv[++i];
     else if (a === "--watch-ppu-descriptor-publish" && argv[i + 1]) opts.watchPpuDescriptorPublish = argv[++i];
+    else if (a === "--descriptor-watch-start-flip" && argv[i + 1]) opts.descriptorWatchStartFlip = argv[++i];
     else if (a === "--watch-address" && argv[i + 1]) opts.watchAddress = Number(argv[++i]) >>> 0;
     else if (a === "--watch-toc-thread" && argv[i + 1]) opts.watchTocThread = Number(argv[++i]) >>> 0;
     else if (a === "--watch-spu-ls" && argv[i + 1]) opts.watchSpuLs = Number(argv[++i]);
@@ -240,6 +241,7 @@ function parseArgs(argv) {
     throw new Error("--watch-spu-fault-ea requires --capture-spu-fault and up to eight distinct aligned guest addresses");
   }
   opts.watchPpuDescriptorPublish = parsePpuDescriptorPublish(opts.watchPpuDescriptorPublish, opts.captureSpuFault, watchedFaultAddresses);
+  opts.descriptorWatchStartFlip = parseDescriptorWatchStartFlip(opts.descriptorWatchStartFlip, watchedFaultAddresses);
   if ((opts.captureSpuEntry || opts.captureSpuCall) && (!opts.captureSpuDmaPath || opts.watchSpuLs === undefined || opts.captureSpuDmaOpcode === undefined)) {
     throw new Error("SPU entry and call capture require --capture-spu-dma, --watch-spu-ls and --capture-spu-dma-opcode");
   }
@@ -602,6 +604,7 @@ async function main() {
       captureSpuFault: opts.captureSpuFault,
       watchSpuFaultEas: opts.watchSpuFaultEas,
       watchPpuDescriptorPublish: opts.watchPpuDescriptorPublish,
+      descriptorWatchStartFlip: opts.descriptorWatchStartFlip,
       benchmark: true,
       progressIntervalMs: 1_000,
     });
@@ -746,10 +749,13 @@ async function main() {
     if (opts.presentationHashFrame && (presentationHash?.frame !== opts.presentationHashFrame || !/^[0-9a-f]{64}$/.test(presentationHash.sha256))) {
       throw new Error(`No presentation hash for frame ${opts.presentationHashFrame}`);
     }
+    const inputEntriesDue = inputTrace.filter(({ frame }) => frame < lastFrameResult.emuFlipId).length;
+    const inputEntriesApplied = lastFrameResult.padScheduleApplied;
+    const replayInputVerified = inputEntriesDue === 0 || inputEntriesApplied >= inputEntriesDue;
     const report = {
       host: "desktop-node-wasm-dawn-webgpu",
       nodeVersion: process.version,
-      ok: lastFrameResult.ok,
+      ok: lastFrameResult.ok && replayInputVerified,
       completion: opts.completion,
       verdict: lastFrameResult.verdict,
       framesCaptured,
@@ -770,7 +776,11 @@ async function main() {
       },
       presentationHash,
       emuFlipId: lastFrameResult.emuFlipId,
-      padScheduleApplied: lastFrameResult.padScheduleApplied,
+      padScheduleApplied: inputEntriesApplied,
+      inputEntriesDue,
+      inputEntriesApplied,
+      replayInputVerified,
+      descriptorWatchActualFlip: lastFrameResult.descriptorWatchActualFlip,
       steadyStateFps: steadyFrames > 0 ? Number((steadyFrames / steadyWallSec).toFixed(2)) : undefined,
       gameplay: heavyIntervals.length ? {
         stretchFrames: heavyIntervals.length,
@@ -912,6 +922,9 @@ async function main() {
 
     if (gpuError) throw new Error(gpuError);
     if (strictAotError) throw new Error(strictAotError);
+    if (!replayInputVerified) {
+      throw new Error(`Desktop replay applied ${inputEntriesApplied ?? "an unknown number of"} inputs, expected at least ${inputEntriesDue}`);
+    }
     if (captureError) throw new Error(captureError);
     if (mlaaError) throw new Error(mlaaError);
   } catch (error) {
@@ -927,6 +940,7 @@ async function main() {
         ppuInstructionsTotal: lastCompletedFrame?.ppuInstructions ?? lastProgress?.ppuInstructions,
         spuInstructionsTotal: lastCompletedFrame?.spuInstructions ?? lastProgress?.spuInstructions,
         spursHandlerHleEntries: lastCompletedFrame?.spursHandlerHleEntries,
+        descriptorWatchActualFlip: lastCompletedFrame?.descriptorWatchActualFlip,
         detail: error.message.split("\n", 1)[0],
         lastProgress,
         faultCapture,
