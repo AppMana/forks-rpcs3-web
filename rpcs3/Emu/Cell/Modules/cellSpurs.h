@@ -769,6 +769,18 @@ struct alignas(128) CellSpurs
 		return (flags1 & SF1_32_WORKLOADS ? CELL_SPURS_MAX_WORKLOAD2 : CELL_SPURS_MAX_WORKLOAD);
 	}
 
+	// Called with the scheduler reservation held.
+	void consume_workload_notification(u32 wid)
+	{
+		if (wid >= max_workloads())
+			return;
+
+		auto& signals = wid < CELL_SPURS_MAX_WORKLOAD ? wklSignal1 : wklSignal2;
+		signals &= static_cast<u16>(~(0x8000u >> (wid & 0xf)));
+		if (wid == wklFlagReceiver)
+			wklFlag.flag = -1;
+	}
+
 	atomic_t<SpursWorkloadState>& wklState(u32 wid)
 	{
 		if (wid & 0x10)

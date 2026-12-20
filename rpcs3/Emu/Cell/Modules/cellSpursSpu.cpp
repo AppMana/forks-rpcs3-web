@@ -390,15 +390,7 @@ bool spursKernel1SelectWorkload(spu_thread& spu)
 
 			if (!isPoll || wklSelectedId == ctxt->wklCurrentId)
 			{
-				// Clear workload signal for the selected workload
-				spurs->wklSignal1.raw() &= ~(0x8000 >> wklSelectedId);
-				spurs->wklSignal2.raw() &= ~(0x80000000u >> wklSelectedId);
-
-				// If the selected workload is the wklFlag workload then pull the wklFlag to all 1s
-				if (wklSelectedId == spurs->wklFlagReceiver)
-				{
-					spurs->wklFlag.flag = -1;
-				}
+				spurs->consume_workload_notification(wklSelectedId);
 			}
 		}
 
@@ -571,15 +563,7 @@ bool spursKernel2SelectWorkload(spu_thread& spu)
 
 			if (!isPoll || wklSelectedId == ctxt->wklCurrentId)
 			{
-				// Clear workload signal for the selected workload
-				spurs->wklSignal1.raw() &= ~(0x8000 >> wklSelectedId);
-				spurs->wklSignal2.raw() &= ~(0x80000000u >> wklSelectedId);
-
-				// If the selected workload is the wklFlag workload then pull the wklFlag to all 1s
-				if (wklSelectedId == spurs->wklFlagReceiver)
-				{
-					spurs->wklFlag.flag = -1;
-				}
+				spurs->consume_workload_notification(wklSelectedId);
 			}
 		}
 

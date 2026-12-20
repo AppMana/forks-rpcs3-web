@@ -134,6 +134,39 @@ TEST(SpursPolicy, SeparatesCurrentWorkloadFromResidentProgramAffinity)
 	EXPECT_EQ(spurs_policy::kernel1_workload_affinity(2, 1, 2, 0x10002), 0x02);
 }
 
+TEST(SpursPolicy, ConsumesOnlyTheSelectedWorkloadNotification)
+{
+	CellSpurs spurs{};
+	spurs.flags1 = SF1_32_WORKLOADS;
+	spurs.wklSignal1 = 0xffff;
+	spurs.wklSignal2 = 0xffff;
+	spurs.wklFlagReceiver = 16;
+	spurs.wklFlag.flag = 0;
+
+	spurs.consume_workload_notification(0);
+	spurs.consume_workload_notification(15);
+	EXPECT_EQ(spurs.wklSignal1.load(), 0x7ffe);
+	EXPECT_EQ(spurs.wklSignal2.load(), 0xffff);
+	EXPECT_EQ(spurs.wklFlag.flag.load(), 0u);
+
+	spurs.consume_workload_notification(CELL_SPURS_SYS_SERVICE_WORKLOAD_ID);
+	EXPECT_EQ(spurs.wklSignal1.load(), 0x7ffe);
+	EXPECT_EQ(spurs.wklSignal2.load(), 0xffff);
+	EXPECT_EQ(spurs.wklFlag.flag.load(), 0u);
+
+	spurs.consume_workload_notification(16);
+	spurs.consume_workload_notification(31);
+	EXPECT_EQ(spurs.wklSignal1.load(), 0x7ffe);
+	EXPECT_EQ(spurs.wklSignal2.load(), 0x7ffe);
+	EXPECT_EQ(spurs.wklFlag.flag.load(), 0xffffffffu);
+
+	spurs.flags1 = 0;
+	spurs.wklFlag.flag = 0;
+	spurs.consume_workload_notification(17);
+	EXPECT_EQ(spurs.wklSignal2.load(), 0x7ffe);
+	EXPECT_EQ(spurs.wklFlag.flag.load(), 0u);
+}
+
 TEST(SpursPolicy, PacksSparseStackAtEndOfContext)
 {
 	const spurs_policy::task_context layout{0x10002, {0x02000000, 0, 0, 1}};
