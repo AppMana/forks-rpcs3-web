@@ -5660,6 +5660,7 @@ static void ppu_native_publish_probe(u32 base)
 	const u32 address = base + probe.offset;
 	if (address != probe.ea || (probe.first_flip && utils::frame_timing::position() < probe.first_flip))
 		return;
+	const auto observed_at = utils::frame_timing::now_us();
 	spu_descriptor_sample sample;
 	if (!spu_sample_descriptor(address, sample))
 		return;
@@ -5668,7 +5669,7 @@ static void ppu_native_publish_probe(u32 base)
 	{
 		const auto span = sample.fingerprint ? spu_descriptor_span_hex(sample.span) : std::string{};
 		std::fprintf(stderr, "RPCS3 native PPU publish probe: pc=0x%08x ea=0x%08x monotonicUs=%.3f word=0x%08x fingerprint=%016llx span=%s\n",
-			probe.pc, address, utils::frame_timing::now_us(), sample.word, static_cast<unsigned long long>(sample.fingerprint), span.c_str());
+			probe.pc, address, observed_at, sample.word, static_cast<unsigned long long>(sample.fingerprint), span.c_str());
 	}
 }
 #endif

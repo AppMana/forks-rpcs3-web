@@ -5291,6 +5291,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			static atomic_t<u32> samples[2]{};
 			if (samples[is_get].fetch_add(1) >= 1024)
 				return;
+			const auto completed_at = utils::frame_timing::now_us();
 			be_t<u32> value;
 			std::memcpy(&value, word, sizeof(value));
 			const u32 pc = spu->pc;
@@ -5298,7 +5299,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			const u64 fingerprint = descriptor_dma_span(ea, offset, std::min<u32>(size, SPU_LS_SIZE - lsa), word - offset, bytes);
 			const auto span = fingerprint ? spu_descriptor_span_hex(bytes) : std::string{};
 			std::fprintf(stderr, "RPCS3 native SPU DMA probe: direction=%s thread=0x%x pc=0x%05x ea=0x%08x ls=0x%05x size=0x%x offset=0x%x monotonicUs=%.3f word=0x%08x code=%08x%08x%08x fingerprint=%016llx span=%s\n",
-				is_get ? "GET" : "PUT", spu->id, pc, ea, lsa, size, offset, utils::frame_timing::now_us(), +value,
+				is_get ? "GET" : "PUT", spu->id, pc, ea, lsa, size, offset, completed_at, +value,
 				+spu->_ref<be_t<u32>>((pc - 4) & 0x3fffc), +spu->_ref<be_t<u32>>(pc & 0x3fffc), +spu->_ref<be_t<u32>>((pc + 4) & 0x3fffc),
 				static_cast<unsigned long long>(fingerprint), span.c_str());
 		}
