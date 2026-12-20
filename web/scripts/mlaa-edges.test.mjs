@@ -608,17 +608,16 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
     for (let i = 0; i < repeats; i++) {
       device.queue.writeTexture({ texture }, pixels, { bytesPerRow: size.width * 4 }, size);
       const encoder = device.createCommandEncoder();
-      const timed = timestamps && i === repeats - 1;
-      pass.encode(timed ? timestamps.wrap(encoder) : encoder, { texture }, { texture }, { seamHaloOrder });
-      if (timed) timestamps.resolve(encoder);
+      pass.encode(timestamps ? timestamps.wrap(encoder) : encoder, { texture }, { texture }, { seamHaloOrder });
+      if (timestamps) timestamps.resolve(encoder);
       await device.queue.onSubmittedWorkDone();
       const started = performance.now();
       device.queue.submit([encoder.finish()]);
       await device.queue.onSubmittedWorkDone();
       timings.push((performance.now() - started).toFixed(2));
+      if (timestamps) t.diagnostic(`Frame ${i + 1}: ${await timestamps.summary()}`);
     }
     t.diagnostic(`${directions.length} direction(s), ${size.width}×${size.height} ${live ? "captured LBP2" : pattern} framebuffer writeback took ${timings.join(", ")} ms`);
-    if (timestamps) t.diagnostic(await timestamps.summary());
     const candidateCount = process.env.RPCS3_TEST_MLAA_FIND_CANDIDATE_COUNT;
     if (candidateCount !== undefined) {
       const count = Number(candidateCount);
@@ -1168,6 +1167,7 @@ function createMlaaTimestampCapture(device) {
         totals.set(label, (totals.get(label) ?? 0) + elapsed);
       }
       readback.unmap();
+      labels.length = 0;
       const stages = [...totals.entries()].sort((a, b) => b[1] - a[1]).map(([label, elapsed]) => `${label} ${elapsed.toFixed(2)} ms`).join(", ");
       return `${stages}. Pairing by direction: ${pairingByDirection.map(elapsed => elapsed.toFixed(2)).join(", ")} ms`;
     },
