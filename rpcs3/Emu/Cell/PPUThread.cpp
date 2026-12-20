@@ -699,12 +699,12 @@ std::atomic<u64> g_ppu_web_unregistered_hle_calls{0};
 std::atomic<u64> g_ppu_web_firmware_hle_call_count{0};
 
 // Diagnostic only. Count the actual post-resolution route, including cache
-// hits. The NID alone is not a binding key, so consumers must flag aliases.
+// hits. A NID can be shared by several modules, so keep the selected route.
 namespace
 {
 	struct import_sample
 	{
-		std::atomic<u32> nid{0};
+		std::atomic<u64> key{0};
 		std::atomic<u64> hle{0}, guest{0}, transfers{0};
 	};
 
@@ -712,13 +712,14 @@ namespace
 	std::atomic<bool> profile_imports{false};
 	std::atomic<u64> dropped_imports{0};
 
-	import_sample* sample_import(u32 nid)
+	import_sample* sample_import(u32 nid, u32 route = 0)
 	{
+		const u64 sample_key = (u64{route} << 32) | nid;
 		for (u32 probe = 0; probe < import_samples.size(); ++probe)
 		{
-			auto& slot = import_samples[(nid + probe) % import_samples.size()];
-			u32 key = slot.nid.load(std::memory_order_relaxed);
-			if ((!key && slot.nid.compare_exchange_strong(key, nid, std::memory_order_relaxed)) || key == nid)
+			auto& slot = import_samples[(nid + (route >> 2) + probe) % import_samples.size()];
+			u64 key = slot.key.load(std::memory_order_relaxed);
+			if ((!key && slot.key.compare_exchange_strong(key, sample_key, std::memory_order_relaxed)) || key == sample_key)
 				return &slot;
 		}
 		dropped_imports.fetch_add(1, std::memory_order_relaxed);
@@ -733,14 +734,47 @@ void ppu_web_profile_imports_enable()
 
 void ppu_web_append_import_profile(std::string& report)
 {
+	struct provider_info
+	{
+		const ppu_static_module* module = nullptr;
+		u32 nid = 0;
+	};
+
+	std::vector<provider_info> providers(ppu_function_manager::get().size());
+	for (const auto& [name, module] : ppu_module_manager::get())
+	{
+		if (!module)
+			continue;
+		for (const auto& [nid, function] : module->functions)
+		{
+			if (function.index < providers.size())
+				providers[function.index] = {module, nid};
+		}
+	}
+
 	fmt::append(report, R"(,"importProfile":{"dropped":%u,"calls":[)", dropped_imports.load());
 	bool first = true;
 	for (const auto& slot : import_samples)
 	{
-		if (const u32 nid = slot.nid.load())
+		if (const u64 key = slot.key.load(std::memory_order_relaxed))
 		{
-			fmt::append(report, R"(%s{"fnid":%u,"hle":%u,"guest":%u,"transfers":%u})",
-				first ? "" : ",", nid, slot.hle.load(), slot.guest.load(), slot.transfers.load());
+			const u32 route = static_cast<u32>(key >> 32);
+			fmt::append(report, R"(%s{"fnid":%u,"hle":%u,"guest":%u,"transfers":%u)",
+				first ? "" : ",", static_cast<u32>(key), slot.hle.load(), slot.guest.load(), slot.transfers.load());
+			if (route & 0x80000000u)
+			{
+				const u32 index = route & 0x7fffffffu;
+				if (index < providers.size() && providers[index].module)
+				{
+					const auto& provider = providers[index];
+					fmt::append(report, R"(,"provider":{"module":"%s","fnid":%u})", provider.module->name, provider.nid);
+				}
+			}
+			else if (route)
+			{
+				fmt::append(report, R"(,"guestTarget":%u)", route << 2);
+			}
+			report += '}';
 			first = false;
 		}
 	}
@@ -2397,7 +2431,7 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 		if (is_faddr && entry.opd_addr && entry.exec_pc)
 		{
 			if (profile_imports.load(std::memory_order_relaxed) && fnid) [[unlikely]]
-				if (auto* sample = sample_import(fnid))
+				if (auto* sample = sample_import(fnid, entry.exec_pc >> 2))
 					sample->guest.fetch_add(1, std::memory_order_relaxed);
 			ppu.gpr[12] = entry.opd_addr;
 			ppu.gpr[0] = entry.exec_pc;
@@ -2507,7 +2541,8 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 	import_sample* sample = nullptr;
 	if (profile_imports.load(std::memory_order_relaxed) && fnid) [[unlikely]]
 	{
-		sample = sample_import(fnid);
+		const u32 hle_base = g_fxo->get<ppu_function_manager>().addr;
+		sample = sample_import(fnid, 0x80000000u | ((exec_pc - hle_base) >> 3));
 		if (sample)
 			sample->hle.fetch_add(1, std::memory_order_relaxed);
 	}

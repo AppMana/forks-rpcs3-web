@@ -70,6 +70,16 @@ export function rankImportCalls(modules, profile, { search, top }) {
     if (operation) {
       return { ...call, candidates: ["cellFiber." + operation], audit: { operation, coverage: "hle" } };
     }
+    if (call.provider) {
+      const { module, fnid } = call.provider;
+      const entry = symbols.get(fnid)?.get(module);
+      const name = entry?.name ?? `0x${fnid.toString(16).padStart(8, "0")}`;
+      return {
+        ...call, candidates: [`${module}.${name}`],
+        ...(entry && { staticLinkPolicy: entry.policy }),
+        audit: firmwareOperation({ module, name, policy: "hle" }),
+      };
+    }
     const entries = [...(symbols.get(call.fnid)?.values() ?? [])];
     const candidates = entries.map(({ module, name }) => [module, name].filter(Boolean).join("."));
     return { ...call, candidates, ...(entries.length === 1 && { audit: firmwareOperation(entries[0]) }) };

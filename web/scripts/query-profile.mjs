@@ -765,7 +765,7 @@ function summarizeLinkReport(report, opts) {
     return summarizeSpuPolicies(report.modules, comparison);
   }
   if (opts.observedImports) {
-    if (opts.importer || opts.linkPolicy) throw new Error("Observed NID counters are global, use --search to filter");
+    if (opts.importer || opts.linkPolicy) throw new Error("Observed import calls are process-wide, use --search to filter");
     const summary = JSON.parse(fs.readFileSync(opts.observedImports, "utf8"));
     return rankImportCalls(report.modules, summary.spuDispatchProfile?.importProfile, { search, top: opts.top });
   }
