@@ -42,19 +42,114 @@ const batched = options.includes("--batch");
 const skipCompleted = options.includes("--skip-completed");
 const stores = options.includes("--stores");
 const cfg = options.includes("--cfg");
+const loopLiveness = options.includes("--loop-liveness");
 const instructions = options.includes("--instructions");
 const regionCatalogPath = options.find(option => option.startsWith("--region-catalog="))?.slice("--region-catalog=".length);
 const range = options.find(option => option.startsWith("--end="));
 const output = options.find(option => option.startsWith("--output="))?.slice("--output=".length);
-const entries = options.filter(option => !["--leaf", "--batch", "--skip-completed", "--validate-webgpu", "--stores", "--cfg", "--instructions"].includes(option)
+const entries = options.filter(option => !["--leaf", "--batch", "--skip-completed", "--validate-webgpu", "--stores", "--cfg", "--loop-liveness", "--instructions"].includes(option)
   && !option.startsWith("--output=") && !option.startsWith("--region-catalog=") && option !== range);
 const localStoreBytes = 256 * 1024;
 const addresses = entries.map(Number);
 if (!imagePath || !addresses.length || ((batched || skipCompleted || validate) && !leaf) || (output && (!leaf || addresses.length !== 1)) ||
-  (regionCatalogPath && (instructions || leaf || cfg || stores || range)) ||
+  (regionCatalogPath && (instructions || leaf || cfg || stores || loopLiveness || range)) ||
   addresses.some(pc => !Number.isInteger(pc) || pc < 0 || pc >= localStoreBytes || pc % 4)) {
-  throw new Error("usage: inspect-spu-wgsl.mjs LOCAL_STORE [--region-catalog=PATH | --leaf [--batch] [--skip-completed] [--validate-webgpu] [--output=SHADER.wgsl] | --stores | --cfg | --instructions [--end=PC]] PC [PC ...], or PAIRED_CALL [--entry-image=PATH | --pair-effects]");
+  throw new Error("usage: inspect-spu-wgsl.mjs LOCAL_STORE [--region-catalog=PATH | --leaf [--batch] [--skip-completed] [--validate-webgpu] [--output=SHADER.wgsl] | --stores | --cfg | --loop-liveness | --instructions [--end=PC]] PC [PC ...], or PAIRED_CALL [--entry-image=PATH | --pair-effects]");
 }
+
+function registerEffects(body, returns) {
+  const reads = new Set();
+  const writes = new Set();
+  const definitions = new Set();
+  for (const line of body.split("\n")) {
+    const assignment = /^(\s*)ctx\.gpr\[(\d+)u\] = /.exec(line);
+    const inputs = assignment ? line.slice(assignment[0].length) : line;
+    for (const [, register] of inputs.matchAll(/ctx\.gpr\[(\d+)u\]/g)) {
+      if (!definitions.has(+register)) reads.add(+register);
+    }
+    if (assignment) {
+      writes.add(+assignment[2]);
+      if (assignment[1] === "  ") definitions.add(+assignment[2]);
+    }
+  }
+  // r3 is the SPU ABI integer return value. The branch reads the return address itself.
+  if (returns && !definitions.has(3)) reads.add(3);
+  const loads = [...body.matchAll(/\bspu_lqd\(/g)].length;
+  const stores = [...body.matchAll(/\bspu_stqd\(/g)].length;
+  return { body, reads, writes, definitions, live: new Set(reads), loads, stores };
+}
+
+function selfLoopStoreInputs(body) {
+  // Follow register dataflow through the straight-line body. A load depends on
+  // its address registers here; possible local-store aliases need a separate audit.
+  const assigned = new Map();
+  const inputsOf = expression => new Set([...expression.matchAll(/ctx\.gpr\[(\d+)u\]/g)]
+    .flatMap(([, reg]) => [...(assigned.get(+reg) ?? [+reg])]));
+  const stores = [];
+  for (const line of body.split("\n")) {
+    const setRegister = /^  ctx\.gpr\[(\d+)u\] = (.*);$/.exec(line);
+    if (setRegister) assigned.set(+setRegister[1], inputsOf(setRegister[2]));
+    const store = /^  spu_stqd\((.*),\s*(ctx\.gpr\[\d+u\])\);$/.exec(line);
+    if (store) stores.push({ address: inputsOf(store[1]), value: inputsOf(store[2]) });
+  }
+  return stores;
+}
+
+function printLoopLiveness(graph) {
+  const predecessors = new Map([...graph.keys()].map(pc => [pc, new Set()]));
+  for (const [pc, block] of graph) {
+    for (const target of block.successors) predecessors.get(target).add(pc);
+  }
+  let changed;
+  do {
+    changed = false;
+    for (const block of graph.values()) {
+      for (const target of block.successors) {
+        for (const register of graph.get(target).live) {
+          if (block.live.has(register) || block.definitions.has(register)) continue;
+          block.live.add(register);
+          changed = true;
+        }
+      }
+    }
+  } while (changed);
+
+  const reachable = (start, neighbors) => {
+    const reached = new Set([start]);
+    for (const pc of reached) for (const target of neighbors(pc)) reached.add(target);
+    return reached;
+  };
+  const registers = values => [...values].sort((a, b) => a - b).map(value => `r${value}`);
+  const leafEntry = graph.keys().next().value;
+  const remaining = new Set(graph.keys());
+  for (const start of remaining) {
+    const forward = reachable(start, pc => graph.get(pc).successors);
+    const backward = reachable(start, pc => predecessors.get(pc));
+    const component = [...forward].filter(pc => backward.has(pc));
+    for (const pc of component) remaining.delete(pc);
+    if (component.length === 1 && !graph.get(start).successors.has(start)) continue;
+
+    const writes = new Set(component.flatMap(pc => [...graph.get(pc).writes]));
+    const loopEntries = component.filter(pc => pc === leafEntry ||
+      [...predecessors.get(pc)].some(source => !component.includes(source)));
+    const liveIn = new Set(loopEntries.flatMap(pc => [...graph.get(pc).live]));
+    const carried = [...liveIn].filter(register => writes.has(register));
+    const storeInputs = component.length === 1 ? selfLoopStoreInputs(graph.get(start).body) : [];
+    console.log(JSON.stringify({
+      loopEntries: loopEntries.map(hex),
+      blocks: component.map(hex),
+      carried: registers(carried),
+      invariant: registers([...liveIn].filter(register => !writes.has(register))),
+      localStoreLoads: component.reduce((count, pc) => count + graph.get(pc).loads, 0),
+      localStoreStores: component.reduce((count, pc) => count + graph.get(pc).stores, 0),
+      storeInputs: storeInputs.map(({ address, value }) => ({
+        addressCarried: registers(carried.filter(register => address.has(register))),
+        valueCarried: registers(carried.filter(register => value.has(register))),
+      })),
+    }));
+  }
+}
+
 const image = await readFile(imagePath);
 if (image.length !== localStoreBytes && image.length !== 2 * localStoreBytes) {
   throw new Error("expected one local-store image or a paired entry/return capture");
@@ -93,8 +188,9 @@ for (const pc of addresses) {
     }
     continue;
   }
-  if (stores || cfg) {
+  if (stores || cfg || loopLiveness) {
     const pending = new Set([pc]);
+    const graph = new Map();
     for (const start of pending) {
       if (pending.size > 256) throw new RangeError("SPU leaf exceeds 256 compiled blocks");
       const block = compileSpuBlockToWgsl(start, words, 128, { splitConditionalBranches: true });
@@ -104,12 +200,26 @@ for (const pc of addresses) {
         }
       }
       const last = block.inputWords.at(-1);
-      if (block.requiresHost || [0x1a8, 0x1a9, 0x128, 0x129].includes(last >>> 21)) continue;
-      const successors = spuWgslDirectTargets(block);
-      if (![0x060, 0x064].includes(last >>> 23)) successors.add((start + block.inputWords.length * 4) & 0x3fffc);
+      const terminal = block.requiresHost || [0x1a8, 0x1a9, 0x128, 0x129].includes(last >>> 21);
+      const successors = terminal ? new Set() : spuWgslDirectTargets(block);
+      if (!terminal && ![0x060, 0x064].includes(last >>> 23)) {
+        successors.add((start + block.inputWords.length * 4) & 0x3fffc);
+      }
+      if (loopLiveness) {
+        // Branch-and-link to the next instruction materializes a PC-relative address.
+        if ([0x062, 0x066].includes(last >>> 23) && successors.size !== 1) {
+          throw new Error(`loop liveness requires a leaf without calls, found a call in ${hex(start)}`);
+        }
+        if (terminal && (block.requiresHost || last >>> 21 !== 0x1a8 || ((last >>> 7) & 127) !== 0)) {
+          throw new Error(`loop liveness requires a fully lifted leaf, unresolved exit at ${hex(start)}`);
+        }
+        graph.set(start, { ...registerEffects(block.body, terminal), successors });
+      }
+      if (terminal) continue;
       if (cfg) console.log(`${hex(start)} ${block.inputWords.length} words → ${[...successors].map(hex).join(", ")}`);
       for (const target of successors) pending.add(target);
     }
+    if (loopLiveness) printLoopLiveness(graph);
     continue;
   }
   if (leaf) {

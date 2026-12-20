@@ -1027,6 +1027,7 @@ struct PairingInput {
   // Candidate list, pair output, count word, and leaf return byte addresses.
   addresses: vec4u,
   orientation: u32,
+  width: u32,
 }
 
 @group(0) @binding(0) var<storage, read_write> states: array<SpuContext>;
@@ -1049,6 +1050,7 @@ fn prepareSpuPairing(@builtin(workgroup_id) id: vec3u) {
   states[id.x].gpr[8u] = vec4u(input.addresses.y, 0u, 0u, 0u);
   states[id.x].gpr[9u] = vec4u(input.orientation);
   states[id.x].gpr[10u] = counts;
+  states[id.x].gpr[11u] = vec4u(input.width * 4u, 0u, 0u, 0u);
   states[id.x].pc = select(input.addresses.w, 0u, hasCandidates);
   if (!hasCandidates) {
     states[id.x].gpr[3u] = states[id.x].gpr[8u];

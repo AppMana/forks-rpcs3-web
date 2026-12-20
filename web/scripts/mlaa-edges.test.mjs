@@ -570,7 +570,7 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
         runs: records(16, () => run),
         shape: records(20, () => shape),
         pair: records(12, i => [...rows.slice(0, 4), reg(shapeRegisters, 8 + selectedList(i)), pairBase,
-          reg(shapeRegisters, 12 + selectedList(i)), reg(pairRegisters, 0), reg(pairRegisters, 9), 0, 0, 0]),
+          reg(shapeRegisters, 12 + selectedList(i)), reg(pairRegisters, 0), reg(pairRegisters, 9), width, 0, 0]),
         export: records(4, i => [pairBase, width, i * 5 + selectedList(i), i * 5 + selectedList(i) + 1]),
       },
     };
@@ -1416,7 +1416,7 @@ async function compareSpuBatch(t, pc, paths) {
         const args = pairingArguments(context);
         if (index === stripCount) context[512 + args[6] / 4] &= 0xff000000;
         records.set(args, index * 12);
-        context.fill(0, 3 * 4, 11 * 4);
+        context.fill(0, 3 * 4, 12 * 4);
       }
       const preparePairs = await createMlaaSpuPairingInputPass(device);
       preparePairs(encoder, { state, input: uploadSpuArguments(device, records) });
@@ -1424,11 +1424,12 @@ async function compareSpuBatch(t, pc, paths) {
     device.queue.writeBuffer(state, 0, input);
     encode(encoder, state);
     let exported;
-    const pairCapacity = 8;
+    const pairCapacity = pc === 0x8610 ? Math.max(1, ...captures.map(({ registers }) =>
+      (registers.readUInt32LE(2048 + 60) - registers.readUInt32LE(8 * 16 + 12)) / 16)) : 0;
     if (pc === 0x8610) {
       const pairInputs = Uint32Array.from({ length: stateCount * 4 }, (_, index) => {
         const { registers } = captures[Math.floor(index / 4) % captures.length];
-        return [registers.readUInt32LE(8 * 16 + 12), 720, 0, 1][index % 4];
+        return [registers.readUInt32LE(8 * 16 + 12), registers.readUInt32LE(11 * 16 + 12) / 4, 0, 1][index % 4];
       });
       const pairs = device.createBuffer({ size: stateCount * pairCapacity * 16, usage: STORAGE | COPY_SRC });
       const strip = device.createBuffer({ size: stateCount * 16, usage: STORAGE | COPY_SRC });
@@ -1478,7 +1479,7 @@ async function compareSpuBatch(t, pc, paths) {
         const { image, registers } = captures[index % captures.length];
         const start = registers.readUInt32LE(8 * 16 + 12);
         const count = index === stripCount ? 0 : (registers.readUInt32LE(2048 + 60) - start) / 16;
-        assert.deepEqual([...words.subarray(index * 4, index * 4 + 4)], [720, count, 0, 1]);
+        assert.deepEqual([...words.subarray(index * 4, index * 4 + 4)], [registers.readUInt32LE(11 * 16 + 12) / 4, count, 0, 1]);
         const offset = stateCount * 4 + index * pairCapacity * 4;
         const expected = Uint32Array.from({ length: count * 4 }, (_, word) => image.readUInt32BE(lsBytes + start + word * 4));
         assert.deepEqual(words.subarray(offset, offset + count * 4), expected);
@@ -1702,7 +1703,7 @@ function pairingArguments(context) {
     word === counts[0] && counts.every((value, lane) => value === context[start + (index & ~3) + ((index + lane) & 3)]));
   assert.ok(slot >= 0, "pairing count vector is in the preceding count table");
   return Uint32Array.of(...rows, context[7 * 4], output, countTable + slot * 4,
-    context[0] & 0x3fffc, context[9 * 4], 0, 0, 0);
+    context[0] & 0x3fffc, context[9 * 4], context[11 * 4] / 4, 0, 0);
 }
 
 function uploadSpuArguments(device, words) {
@@ -1779,11 +1780,12 @@ async function encodeLinkedRunVerification(device, encoder, state, edges, edgeRe
       const countAddress = shapeRegisters.readUInt32LE((12 + selectedList) * 16 + 12);
       const output = pairRegisters.readUInt32LE(8 * 16 + 12);
       const orientation = pairRegisters.readUInt32LE(9 * 16 + 12);
+      const width = pairRegisters.readUInt32LE(11 * 16 + 12) / 4;
       const returnPc = pairRegisters.readUInt32LE(12) & 0x3fffc;
       const rows = Array.from(expected.subarray(12, 28).filter((_, lane) => (lane & 3) === 0));
       const encodePairing = await createMlaaSpuLeafPass(device, compileSpuLeafToWgsl(0x8610, image, { skipCompleted: true }));
       const preparePairing = await createMlaaSpuPairingInputPass(device);
-      const pairingInput = uploadSpuArguments(device, Uint32Array.of(...rows, list, output, countAddress, returnPc, orientation, 0, 0, 0));
+      const pairingInput = uploadSpuArguments(device, Uint32Array.of(...rows, list, output, countAddress, returnPc, orientation, width, 0, 0));
       for (const pairingState of [state, reference]) {
         preparePairing(encoder, { state: pairingState, input: pairingInput });
         encodePairing(encoder, pairingState);

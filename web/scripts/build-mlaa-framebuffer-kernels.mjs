@@ -37,7 +37,7 @@ const words = Uint32Array.from({ length: image.length / 4 }, (_, index) => image
 const entries = { edges: 0x6f00, runs: 0x7820, shape: 0x7c00, pair: 0x8610 };
 // Each stage receives SDK argument registers. Later stages consume local-store
 // output and, for the run scan and pairer, the returned end pointers in r3.
-const lastArgument = { edges: 8, runs: 16, shape: 17, pair: 10 };
+const lastArgument = { edges: 8, runs: 16, shape: 17, pair: 11 };
 const kernels = Object.fromEntries(Object.entries(entries).map(([stage, pc]) => [
   stage, compileSpuLeafToWgsl(pc, words, {
     batched: true,
