@@ -477,6 +477,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       spuDecoder: options.spuDecoder,
       ppuProfile: options.ppuProfile === true,
       spuProfileStartFlip: options.spuProfileStartFlip,
+      spuReservationTraceUs: options.spuReservationTraceUs,
       ppuJit: options.ppuJit === true,
       ppuReturnDispatch: options.ppuReturnDispatch === true,
       ppuInlineReads: options.ppuInlineReads === true,

@@ -12,6 +12,7 @@
 //   node web/scripts/query-profile.mjs run.cpuprofile --combine-workers --cpu-report report.json --gameplay-start-flip 4613 --gameplay-end-flip 4702
 //   node web/scripts/query-profile.mjs run.cpuprofile --combine-workers --cpu-report report.json --gameplay-start-flip 4613 --gameplay-end-flip 4702 --semaphore-address 0x20300580 --semaphore-span
 //   Add --min-flip-ms or --max-flip-ms to select frames by RSX flip interval.
+//   node web/scripts/query-profile.mjs report.json --reservation-waits replay.log --semaphore-address 0x20300580
 //   node web/scripts/query-profile.mjs run.cpuprofile --category spu --window-sec 15
 //   node web/scripts/query-profile.mjs run.cpuprofile --search "cellGcm|sys_lwmutex|spu_"
 //   node web/scripts/query-profile.mjs run.cpuprofile --callers "rpcs3_hle_call" --depth 3
@@ -101,6 +102,11 @@ function parseArgs(argv) {
       opts.semaphoreAddress = address;
     }
     else if (a === "--semaphore-span") opts.semaphoreSpan = true;
+    else if (a === "--reservation-waits") {
+      const log = argv[++i];
+      if (!log || log.startsWith("--")) throw new Error("--reservation-waits requires a replay log");
+      opts.reservationWaits = log;
+    }
     else if (a === "--callers") opts.callers = argv[++i];
     else if (a === "--callers-regex") {
       const pattern = argv[++i];
@@ -788,6 +794,76 @@ function summarizeLinkReport(report, opts) {
   };
 }
 
+function intervalUnionUs(intervals) {
+  let total = 0;
+  let coveredThrough = 0;
+  for (const [begin, end] of intervals.sort(([left], [right]) => left - right)) {
+    total += Math.max(0, end - Math.max(begin, coveredThrough));
+    coveredThrough = Math.max(coveredThrough, end);
+  }
+  return total;
+}
+
+function summarizeReservationWaits(result, log, opts) {
+  const events = [];
+  const pattern = /reservation wait: event=(\d+) direction=(get|put) kind=(same-line|aliased-line|unknown) pc=(0x\w+) lr=(0x\w+) ea=(0x\w+) owner_pc=(0x\w+) owner_line=(0x\w+) start_us=(\d+) wait_us=(\d+) completed_flip=(\d+)/g;
+  for (const [, event, direction, kind, pc, lr, ea, ownerPc, ownerLine, start, duration, completedFlip] of log.matchAll(pattern)) {
+    events.push({ event: +event, direction, kind, pc, lr, ea, ownerPc, ownerLine, startUs: +start, waitUs: +duration, completedFlip: +completedFlip });
+  }
+  if (!(result.flipTimings?.length > 1)) throw new Error("Reservation waits require the same replay's RSX flip timings");
+  const windows = [];
+  for (let index = 1; index < result.flipTimings.length; index++) {
+    const timing = result.flipTimings[index];
+    const previous = result.flipTimings[index - 1];
+    const durationMs = timing.hostTimeMs - previous.hostTimeMs;
+    if (timing.emuFlipId !== previous.emuFlipId + 1 || timing.emuFlipId < opts.gameplayStartFlip ||
+        timing.emuFlipId > opts.gameplayEndFlip || !(durationMs > (opts.minFlipMs ?? 0)) ||
+        durationMs > (opts.maxFlipMs ?? Infinity)) continue;
+    if (opts.semaphoreAddress === undefined) {
+      windows.push([previous.monotonicUs, timing.monotonicUs]);
+      continue;
+    }
+    const stall = timing.longestSemaphore;
+    if (stall?.address === opts.semaphoreAddress && stall.durationUs > 0) {
+      windows.push([stall.startedUs, stall.startedUs + stall.durationUs]);
+    }
+  }
+  if (!windows.length || windows.some(([begin, end]) => !Number.isFinite(begin) || !(end > begin))) {
+    throw new Error("No matching RSX intervals with monotonic timestamps");
+  }
+  const byOwner = new Map();
+  const byRequester = new Map();
+  let selected = 0;
+  for (const event of events) {
+    const intersections = [];
+    for (const [begin, end] of windows) {
+      const start = Math.max(begin, event.startUs);
+      const stop = Math.min(end, event.startUs + event.waitUs);
+      if (stop > start) intersections.push([start, stop]);
+    }
+    const overlapUs = intersections.reduce((total, [begin, end]) => total + end - begin, 0);
+    if (!overlapUs) continue;
+    selected++;
+    const owner = byOwner.get(event.kind) ?? { count: 0, overlapUs: 0, intersections: [] };
+    owner.count++;
+    owner.overlapUs += overlapUs;
+    owner.intersections.push(...intersections);
+    byOwner.set(event.kind, owner);
+    const key = `${event.direction} ${event.pc}`;
+    const requester = byRequester.get(key) ?? { direction: event.direction, pc: event.pc, count: 0, overlapUs: 0, longest: event };
+    requester.count++;
+    requester.overlapUs += overlapUs;
+    if (event.waitUs > requester.longest.waitUs) requester.longest = event;
+    byRequester.set(key, requester);
+  }
+  const ownerSummary = Object.fromEntries([...byOwner].map(([kind, { count, overlapUs, intersections }]) =>
+    [kind, { count, overlapUs, wallOverlapUs: intervalUnionUs(intersections) }]));
+  return { events: events.length, selected, timingDrops: result.timingDrops ?? 0,
+    truncated: log.includes("reservation wait trace reached its 4096-event limit"),
+    windows: windows.length, wallOverlapUs: intervalUnionUs([...byOwner.values()].flatMap(owner => owner.intersections)),
+    byOwner: ownerSummary, top: [...byRequester.values()].sort((a, b) => b.overlapUs - a.overlapUs).slice(0, opts.top) };
+}
+
 const opts = parseArgs(process.argv);
 if (opts.spuCatalog && !opts.callers && !opts.edgeBaseline) {
   throw new Error("--spu-catalog requires --callers, --callers-regex, or --edge-baseline");
@@ -1120,6 +1196,9 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
   }
 } else if (raw?.version === 1 && Array.isArray(raw.modules) && raw.modules.every((module) => Array.isArray(module.imports))) {
   console.log(JSON.stringify(summarizeLinkReport(raw, opts), null, 2));
+} else if (opts.reservationWaits) {
+  const log = fs.readFileSync(opts.reservationWaits, "utf8");
+  console.log(JSON.stringify(summarizeReservationWaits(raw.result ?? raw, log, opts), null, 2));
 } else {
   console.log(JSON.stringify(summarizeReportJson(raw, opts), null, 2));
 }

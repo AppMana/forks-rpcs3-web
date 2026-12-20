@@ -79,6 +79,14 @@ let frameCounterAddress = 0;
 let benchmark = false;
 let spuProfileStartFlip;
 let spuProfileActualFlip;
+let spuReservationTraceUs;
+
+function startSpuProfile() {
+  module.ccall("rpcs3_web_spu_dispatch_profile_enable", null, [], []);
+  if (spuReservationTraceUs !== undefined) {
+    module._rpcs3_web_set_spu_reservation_trace_us(spuReservationTraceUs);
+  }
+}
 let collectFrameTiming = false;
 
 function spuAotStats() {
@@ -631,7 +639,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     watchStartFlip = 0;
   }
   if (spuProfileStartFlip !== undefined && spuProfileActualFlip === undefined && emuFlipId >= spuProfileStartFlip) {
-    module.ccall("rpcs3_web_spu_dispatch_profile_enable", null, [], []);
+    startSpuProfile();
     spuProfileActualFlip = emuFlipId;
   }
   const ppuInstructions = Number(module.ccall("rpcs3_web_ppu_instruction_count", "bigint", [], []));
@@ -810,7 +818,8 @@ scope.addEventListener("message", async (event) => {
   }
   if (event.data?.type === "spu-dispatch-profile") {
     const report = spuProfileActualFlip !== undefined && module
-      ? { startFlip: spuProfileActualFlip, ...JSON.parse(module.ccall("rpcs3_web_spu_dispatch_profile_report", "string", [], [])) }
+      ? { startFlip: spuProfileActualFlip, reservationTraceUs: spuReservationTraceUs,
+        ...JSON.parse(module.ccall("rpcs3_web_spu_dispatch_profile_report", "string", [], [])) }
       : undefined;
     scope.postMessage({ type: "spu-dispatch-profile", report });
     return;
@@ -1465,6 +1474,17 @@ scope.addEventListener("message", async (event) => {
     spuProfileStartFlip = Number.isSafeInteger(event.data.spuProfileStartFlip) && event.data.spuProfileStartFlip >= 0
       ? event.data.spuProfileStartFlip : undefined;
     spuProfileActualFlip = undefined;
+    module._rpcs3_web_set_spu_reservation_trace_us?.(0);
+    spuReservationTraceUs = event.data.spuReservationTraceUs;
+    if (spuReservationTraceUs !== undefined) {
+      if (!Number.isSafeInteger(spuReservationTraceUs) || spuReservationTraceUs < 1 ||
+          spuReservationTraceUs > 0xffffffff || spuProfileStartFlip === undefined) {
+        throw new Error("SPU reservation tracing requires a positive microsecond threshold and a profile start flip");
+      }
+      if (!module._rpcs3_web_set_spu_reservation_trace_us) {
+        throw new Error("This core does not support SPU reservation tracing");
+      }
+    }
     if (module._rpcs3_web_ppu_batched_diagnostics_enable) module.ccall("rpcs3_web_ppu_batched_diagnostics_enable", null, ["number"], [event.data.ppuBatchedDiagnostics === false ? 0 : 1]);
     module._rpcs3_web_ppu_boundary_history_enable?.(diagnostics ? 1 : 0);
     module.ccall("rpcs3_web_spu_dispatch_cache_enable", null, ["number"], [event.data.spuDispatchCache === false ? 0 : 1]);
@@ -1501,7 +1521,8 @@ scope.addEventListener("message", async (event) => {
       }
     }
     if (benchmark || spuProfileStartFlip === 0) {
-      module.ccall("rpcs3_web_spu_dispatch_profile_enable", null, [], []);
+      if (spuProfileStartFlip === 0) startSpuProfile();
+      else module.ccall("rpcs3_web_spu_dispatch_profile_enable", null, [], []);
       if (spuProfileStartFlip === 0) spuProfileActualFlip = 0;
     }
     if (suspendingCore || autoRecomp) {

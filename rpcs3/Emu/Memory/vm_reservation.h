@@ -117,7 +117,9 @@ namespace vm
 		return false;
 	}
 
-	inline std::pair<atomic_t<u64>&, u64> reservation_lock(u32 addr, u8 required_page_flags = page_writable, u32* slow_paths = nullptr)
+	template <typename OnContended = std::nullptr_t>
+	inline std::pair<atomic_t<u64>&, u64> reservation_lock(u32 addr, u8 required_page_flags = page_writable, u32* slow_paths = nullptr,
+		OnContended on_contended = nullptr)
 	{
 		auto res = &vm::reservation_acquire(addr);
 		auto rtime = res->load();
@@ -127,6 +129,8 @@ namespace vm
 			static atomic_t<u64> no_lock{};
 
 			if (slow_paths) ++*slow_paths;
+			if constexpr (!std::is_same_v<OnContended, std::nullptr_t>)
+				on_contended();
 			rtime = reservation_lock_internal(addr, *res, required_page_flags);
 
 			if (rtime == umax)

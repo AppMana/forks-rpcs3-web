@@ -163,6 +163,7 @@ function parseArgs(argv) {
       if (!Number.isSafeInteger(flip) || flip < 0) throw new Error("--spu-profile-start-flip requires a nonnegative integer");
       opts.spuProfileStartFlip = flip;
     }
+    else if (a === "--spu-reservation-trace-us" && argv[i + 1] !== undefined) opts.spuReservationTraceUs = Number(argv[++i]);
     else if (a === "--no-ppu-regions") opts.wasmRegions = false;
     else if (a === "--ppu-aot-bundle" && argv[i + 1]) opts.ppuAotBundle = argv[++i];
     else if (a === "--spu-aot-bundle" && argv[i + 1]) opts.spuAotBundle = argv[++i];
@@ -616,6 +617,7 @@ async function main() {
       spuSingleBlock: opts.spuSingleBlock,
       spuWgslMinPrefix: opts.spuWgslMinPrefix,
       spuProfileStartFlip: opts.spuProfileStartFlip,
+      spuReservationTraceUs: opts.spuReservationTraceUs,
       wasmRegions: opts.wasmRegions,
       ppuAotBundle: bundleOptions.strictAot ? bundleOptions.ppuAotBundle : undefined,
       spuAotBundle: bundleOptions.strictAot ? bundleOptions.spuAotBundle : undefined,

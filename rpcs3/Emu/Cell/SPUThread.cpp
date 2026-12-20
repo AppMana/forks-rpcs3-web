@@ -2032,6 +2032,16 @@ static u32 spu_web_find_put_transition(u32 ea, const u8* destination, const u8* 
 	return 0;
 }
 
+static std::atomic<u32> g_spu_web_reservation_trace_us{0};
+static std::atomic<u32> g_spu_web_reservation_trace_events{0};
+static std::array<std::atomic<u64>, 512> g_spu_web_dma_reservation_owners{};
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_reservation_trace_us(u32 minimum_us)
+{
+	g_spu_web_reservation_trace_events = 0;
+	g_spu_web_reservation_trace_us = minimum_us;
+}
+
 template <bool IsGet, bool Profile, bool CaptureTransition = false>
 static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* destination, const u8* source, u32 size,
 	bool watch_descriptor, u64 rule = 0)
@@ -2044,14 +2054,29 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 	// Serialize accurate GETs with PUTs and conditional stores at reservation-line granularity.
 	// PUTs advance the reservation stamp and notify waiters omitted by bulk page notifications.
 	const bool notify_waiters = !IsGet && size > 512;
+	const u32 trace_us = Profile && spu ? g_spu_web_reservation_trace_us.load(std::memory_order_relaxed) : 0;
 	const auto copy_line = [&]<u32 FixedSize>(u32 partial_size = 0)
 	{
 		const u32 chunk = FixedSize ? FixedSize : partial_size;
-		auto [reservation, stamp] = vm::reservation_lock(ea, IsGet ? vm::page_readable : vm::page_writable, Profile ? &slow_paths : nullptr);
+		constexpr u8 required = IsGet ? vm::page_readable : vm::page_writable;
+		// The reservation table shares a slot between lines 64 KiB apart.
+		auto* owner = trace_us ? &g_spu_web_dma_reservation_owners[(ea & 0xff80) >> 7] : nullptr;
+		double started = 0;
+		u64 observed_owner = 0;
+		auto [reservation, stamp] = owner
+			? vm::reservation_lock(ea, required, &slow_paths, [&]
+			{
+				started = utils::frame_timing::now_us();
+				observed_owner = owner->load(std::memory_order_relaxed);
+			})
+			: vm::reservation_lock(ea, required, Profile ? &slow_paths : nullptr);
+		const double wait_us = started ? utils::frame_timing::now_us() - started : 0;
 		if (stamp == umax) [[unlikely]]
 		{
 			fmt::throw_exception("SPU DMA could not reserve guest memory: eal=0x%x size=0x%x", ea, chunk);
 		}
+		if (owner)
+			owner->store((u64{1} << 63) | (u64{spu->pc} << 32) | (ea & -128u), std::memory_order_relaxed);
 		u32 transition = 0;
 		if constexpr (CaptureTransition)
 			transition = spu_web_find_put_transition(ea, destination, source, chunk, rule);
@@ -2059,7 +2084,22 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 		u64 transition_sequence = 0;
 		if (watch_descriptor) [[unlikely]]
 			transition_sequence = spu_web_record_descriptor_dma(*spu, transfer_ea, lsa, transfer_size, local_store, IsGet, ea, chunk, transition);
+		if (owner)
+			owner->store(0, std::memory_order_relaxed);
 		reservation.release(stamp + (IsGet ? 0 : 128));
+		if (owner && wait_us >= trace_us) [[unlikely]]
+		{
+			const u32 event = g_spu_web_reservation_trace_events.fetch_add(1);
+			if (event < 4096)
+			{
+				const char* kind = !observed_owner ? "unknown" : static_cast<u32>(observed_owner) == (ea & -128u) ? "same-line" : "aliased-line";
+				std::fprintf(stderr, "RPCS3 Web SPU reservation wait: event=%u direction=%s kind=%s pc=0x%05x lr=0x%05x ea=0x%08x owner_pc=0x%05x owner_line=0x%08x start_us=%.0f wait_us=%.0f completed_flip=%u\n",
+					event, IsGet ? "get" : "put", kind, spu->pc, spu->gpr[0]._u32[3], ea, static_cast<u32>((observed_owner >> 32) & 0x3ffff),
+					static_cast<u32>(observed_owner), started, wait_us, rpcs3_webgpu_frame_counter());
+			}
+			else if (event == 4096)
+				std::fprintf(stderr, "RPCS3 Web SPU reservation wait trace reached its 4096-event limit\n");
+		}
 		if constexpr (CaptureTransition)
 		{
 			if (transition && spu_web_capture_local_store(*spu, spu->pc, SPU_LS_SIZE))

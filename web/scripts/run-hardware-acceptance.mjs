@@ -27,6 +27,7 @@ import { writeReplayReport } from "./replay-report.mjs";
 //   RPCS3_DIRECT_SUBMIT_DRAWS=256   Submit pending direct-renderer commands after this many draws
 //   RPCS3_PACKET_TIMEOUT_MS=60000   Maximum time to wait for an individual frame
 //   RPCS3_SPU_PROFILE_START_FLIP=3340   Collect SPU dispatch counters from this flip onward
+//   RPCS3_SPU_RESERVATION_TRACE_US=100  Trace SPU reservation waits at least this long when SPU profiling starts
 //   RPCS3_SPURS_JOB_CHAIN_HLE=0   Run the firmware job-chain constructor through guest AOT
 //   RPCS3_SPURS_HANDLER_HLE=1      Use the host PPU scheduler for resource-backed SPURS
 //   RPCS3_SPURS_FIRMWARE_AOT=1     Use the offline firmware provider for cellSpurs exports
@@ -280,6 +281,7 @@ const runOptions = {
   spuWgslMinPrefix: env.RPCS3_SPU_WGSL_MIN_PREFIX === undefined ? undefined : Number(env.RPCS3_SPU_WGSL_MIN_PREFIX),
   frameTiming: env.RPCS3_FRAME_TIMING === "waits" ? "waits" : env.RPCS3_FRAME_TIMING === "1",
   spuProfileStartFlip: env.RPCS3_SPU_PROFILE_START_FLIP === undefined ? undefined : Number(env.RPCS3_SPU_PROFILE_START_FLIP),
+  spuReservationTraceUs: env.RPCS3_SPU_RESERVATION_TRACE_US === undefined ? undefined : Number(env.RPCS3_SPU_RESERVATION_TRACE_US),
   spuFallbackHistogram: env.RPCS3_SPU_FALLBACK_HIST === "1",
   spuDecoder: env.RPCS3_SPU_DECODER || undefined,
   ppuProfile: env.RPCS3_PPU_PROFILE === "1",
