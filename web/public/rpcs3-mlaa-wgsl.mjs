@@ -1372,7 +1372,14 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
     defaultSeamHaloOrder = device.createBuffer({ size: 4, usage: bufferUsage.STORAGE | bufferUsage.COPY_DST });
     device.queue.writeBuffer(defaultSeamHaloOrder, 0, Uint32Array.of(publishedSeamHalos));
   }
+  const pairDiagnostics = directions.map(({ arguments: { pairBatch } }) => {
+    if (!kernels.parallelPair?.diagnostics || !pairBatch) return null;
+    const jobs = pairBatch.size / 48;
+    return device.createBuffer({ size: jobs * 16,
+      usage: bufferUsage.STORAGE | bufferUsage.COPY_SRC | bufferUsage.COPY_DST });
+  });
   return {
+    pairDiagnostics,
     encode(encoder, source, destination, { seamHaloOrder = defaultSeamHaloOrder } = {}) {
       transfer.read(encoder, source);
       if (classifier) classifier.encode(encoder, transfer.pixels);
@@ -1393,6 +1400,7 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
           if (pipeline) encodeMlaaPass(device, encoder, pipeline, [state, classifier ? classifier.classified : transfer.pixels],
             [Math.ceil(direction.width / 256), state.size / SPU_LEAF_STATE_BYTES]);
         };
+        if (pairDiagnostics[index]) encoder.clearBuffer(pairDiagnostics[index]);
         const encodePairs = seamOnly => {
           if (parallelPair && args.pairBatch) {
             const sparsePipeline = seamOnly && seamPair[index];
@@ -1402,6 +1410,7 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
             if (reorder) encodeMlaaPass(device, encoder, orderPairs, [state, args.pairBatch, direction.pairOrder], [1]);
             const bindings = [state, args.pairBatch, pairs, strip];
             if (kernels.parallelPair.orderedJobs) bindings.push(direction.pairOrder ?? args.pairBatch);
+            if (pairDiagnostics[index]) bindings.push(pairDiagnostics[index]);
             encodeMlaaPass(device, encoder, sparsePipeline || (reorder ? orderedPair : parallelPair), bindings,
               [Math.ceil(jobs / workgroupSize)]);
             return;
@@ -1429,6 +1438,7 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
       transfer.destroy();
       if (classifier) classifier.classified.destroy();
       defaultSeamHaloOrder?.destroy();
+      for (const buffer of pairDiagnostics) buffer?.destroy();
     },
   };
 }

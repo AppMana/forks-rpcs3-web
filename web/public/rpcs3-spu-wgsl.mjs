@@ -1277,12 +1277,16 @@ struct PairJob {
 // Each MLAA pairing call reads the strip's distances and candidate list and
 // writes only its own packed pair records. Detach that output so the four
 // calls can run concurrently on a read-only strip local store.
-export function compileMlaaParallelPairingToWgsl(lsWords, { workgroupSize = 32, collapseSelfLoops = true } = {}) {
+export function compileMlaaParallelPairingToWgsl(lsWords, {
+  workgroupSize = 32, collapseSelfLoops = true, diagnostics = false,
+} = {}) {
   if (!Number.isInteger(workgroupSize) || workgroupSize < 1 || workgroupSize > 256) {
     throw new RangeError("MLAA pairing workgroup size must be an integer from 1 to 256");
   }
   const entryPc = 0x8610;
   const { helperSource, blocks, blockCount } = liftSpuLeafBlocks(entryPc, lsWords);
+  const record = (status, blocks = "0u", count = "0u", pairs = "0u") =>
+    diagnostics ? `recordPairJob(index, ${status}u, ${blocks}, ${count}, ${pairs}); ` : "";
   const cases = blocks.map(({ pc, fn, selfLoop }) => {
     if (!collapseSelfLoops || !selfLoop) return `      case ${u32Hex(pc)}: { ${fn}(); }`;
     // Keep the original block budget while staying in the static loop body.
@@ -1291,7 +1295,7 @@ export function compileMlaaParallelPairingToWgsl(lsWords, { workgroupSize = 32, 
           ${fn}();
           if (pairStatus != 0u || pairPc != ${u32Hex(pc)} || pairPc == job.addresses.w) { break; }
           block += 1u;
-          if (block >= 4096u) { return; }
+          if (block >= 4096u) { ${record(16, "block", "candidateCount")}return; }
         }
       }`;
   }).join("\n");
@@ -1312,6 +1316,14 @@ ${MLAA_PAIR_JOB_WGSL}
 @group(0) @binding(2) var<storage, read_write> pairs: array<vec4u>;
 @group(0) @binding(3) var<storage, read_write> strips: array<vec4u>;
 @group(0) @binding(4) var<storage, read> jobOrder: array<u32>;
+${diagnostics ? `
+@group(0) @binding(5) var<storage, read_write> pairJobDiagnostics: array<vec4u>;
+fn recordPairJob(index: u32, status: u32, blocks: u32, candidates: u32, pairs: u32) {
+  let earlier = pairJobDiagnostics[index];
+  pairJobDiagnostics[index] = vec4u(earlier.x | status, max(earlier.y, blocks),
+    max(earlier.z, candidates), max(earlier.w, pairs));
+}
+` : ""}
 override orderedDispatch: bool = false;
 override jobOffset: u32 = 0u;
 override jobStride: u32 = 1u;
@@ -1348,11 +1360,12 @@ fn ${entryFnName}(@builtin(global_invocation_id) id: vec3u) {
   let job = jobs[index];
   stripIndex = index / (arrayLength(&jobs) / arrayLength(&states));
   strips[index] = vec4u(job.output.y, 0u, job.output.zw);
-  if (states[stripIndex].status != 0u) { return; }
+  if (states[stripIndex].status != 0u) { ${record(1)}return; }
   let countQword = spu_lqd(job.addresses.z);
   let lane = (job.addresses.z >> 2u) & 3u;
   pair_r10 = vec4u(countQword[lane], countQword[(lane + 1u) & 3u], countQword[(lane + 2u) & 3u], countQword[(lane + 3u) & 3u]);
-  if ((pair_r10.x & 0xffffffu) == 0u) { return; }
+  let candidateCount = pair_r10.x & 0xffffffu;
+  if (candidateCount == 0u) { ${record(2)}return; }
 
   pairStart = job.addresses.y;
   pairCapacity = arrayLength(&pairs) / arrayLength(&jobs);
@@ -1369,21 +1382,24 @@ fn ${entryFnName}(@builtin(global_invocation_id) id: vec3u) {
   for (var block = 0u; block < 4096u; block++) {
     switch pairPc {
 ${cases}
-      default: { return; }
+      default: { ${record(4, "block", "candidateCount")}return; }
     }
-    if (pairStatus != 0u) { return; }
+    if (pairStatus != 0u) { ${record(8, "block + 1u", "candidateCount")}return; }
     if (pairPc == job.addresses.w) {
       let count = (pair_r3.x - pairStart) / 16u;
       if (pair_r3.x >= pairStart && count <= pairCapacity) {
         strips[index] = vec4u(job.output.y, count, job.output.zw);
+        ${record(32, "block + 1u", "candidateCount", "count")}
       }
+      ${diagnostics ? `else { ${record(64, "block + 1u", "candidateCount")}}` : ""}
       return;
     }
   }
+  ${record(16, "4096u", "candidateCount")}
 }
 `;
   return { entryFnName, wgsl, blockCount, workgroupSize, crossStripPairing: true, wrapRightPairing: true,
-    preparedPairNeighbors: true, sparseJobs: true, orderedJobs: true };
+    preparedPairNeighbors: true, sparseJobs: true, orderedJobs: true, ...(diagnostics && { diagnostics }) };
 }
 
 // Count the shortest possible execution of this bounded region. A conditional

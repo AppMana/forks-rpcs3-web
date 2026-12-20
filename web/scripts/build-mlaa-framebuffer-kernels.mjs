@@ -4,9 +4,10 @@ import { compileMlaaParallelPairingToWgsl, compileSpuLeafToWgsl } from "../publi
 
 const args = process.argv.slice(2);
 const collapseSelfLoops = !args.includes("--dispatch-loops");
-const [imagePath, output, pairWorkgroupSize] = args.filter(arg => arg !== "--dispatch-loops");
+const diagnostics = args.includes("--pair-diagnostics");
+const [imagePath, output, pairWorkgroupSize] = args.filter(arg => arg !== "--dispatch-loops" && arg !== "--pair-diagnostics");
 if (!imagePath || !output) {
-  throw new Error("usage: build-mlaa-framebuffer-kernels.mjs LOCAL_STORE OUTPUT.json [PAIR_WORKGROUP_SIZE] [--dispatch-loops]");
+  throw new Error("usage: build-mlaa-framebuffer-kernels.mjs LOCAL_STORE OUTPUT.json [PAIR_WORKGROUP_SIZE] [--dispatch-loops] [--pair-diagnostics]");
 }
 const capture = await readFile(imagePath);
 if (capture.length !== 0x40000 && capture.length !== 0x80000) {
@@ -33,6 +34,7 @@ const kernels = Object.fromEntries(Object.entries(entries).map(([stage, pc]) => 
 kernels.parallelPair = compileMlaaParallelPairingToWgsl(words, {
   workgroupSize: pairWorkgroupSize === undefined ? undefined : Number(pairWorkgroupSize),
   collapseSelfLoops,
+  diagnostics,
 });
 const constants = [...words.subarray(constantsAddress / 4, constantsEnd / 4)];
 const programHash = createHash("sha256")

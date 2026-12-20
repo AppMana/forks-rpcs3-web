@@ -618,6 +618,28 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
       if (timestamps) t.diagnostic(`Frame ${i + 1}: ${await timestamps.summary()}`);
     }
     t.diagnostic(`${directions.length} direction(s), ${size.width}×${size.height} ${live ? "captured LBP2" : pattern} framebuffer writeback took ${timings.join(", ")} ms`);
+    for (const [index, pairDiagnostics] of pass.pairDiagnostics.entries()) {
+      if (!pairDiagnostics) continue;
+      const result = device.createBuffer({ size: pairDiagnostics.size, usage: COPY_DST | MAP_READ });
+      const copy = device.createCommandEncoder();
+      copy.copyBufferToBuffer(pairDiagnostics, 0, result, 0, result.size);
+      device.queue.submit([copy.finish()]);
+      await result.mapAsync(globals.GPUMapMode.READ);
+      const words = new Uint32Array(result.getMappedRange());
+      const outcomes = { untouched: 0, invalidInput: 0, empty: 0, unknownBlock: 0, invalidStore: 0, budget: 0, complete: 0, invalidReturn: 0 };
+      const entries = Object.keys(outcomes).slice(1);
+      const jobs = [];
+      for (let i = 0; i < words.length; i += 4) {
+        const [status, blocks, candidates, pairs] = words.subarray(i, i + 4);
+        if (!status) outcomes.untouched++;
+        for (const [bit, name] of entries.entries()) outcomes[name] += Number((status & (1 << bit)) !== 0);
+        if (blocks) jobs.push({ index: i / 4, status, blocks, candidates, pairs });
+      }
+      jobs.sort((a, b) => b.blocks - a.blocks);
+      assert.ok(jobs.length > 0, "pair job diagnostics did not capture execution");
+      t.diagnostic(`Pair jobs in direction ${index}: ${JSON.stringify({ outcomes, longest: jobs.slice(0, 5) })}`);
+      result.destroy();
+    }
     const candidateCount = process.env.RPCS3_TEST_MLAA_FIND_CANDIDATE_COUNT;
     if (candidateCount !== undefined) {
       const count = Number(candidateCount);
@@ -1136,6 +1158,7 @@ function createMlaaTimestampCapture(device) {
   return {
     wrap(encoder) {
       return {
+        clearBuffer: encoder.clearBuffer.bind(encoder),
         copyBufferToBuffer: encoder.copyBufferToBuffer.bind(encoder),
         copyTextureToBuffer: encoder.copyTextureToBuffer.bind(encoder),
         copyBufferToTexture: encoder.copyBufferToTexture.bind(encoder),
