@@ -1297,10 +1297,23 @@ struct alignas(128) spurs_wkl_state_op
 	be_t<u32> wklMskB;                  // 0x34
 	u8 uns[0x5];                        // 0x38
 	u8 sysSrvMsgUpdateWorkload;         // 0x3D
-	u8 uns2[0x12];                      // 0x3E
+	u8 uns2[0x0a];                      // 0x3E
+	u8 sysSrvOnSpu;                      // 0x48
+	u8 uns3[7];                          // 0x49
 	SpursWorkloadState wklState2[0x10]; // 0x50
 	u8 wklStatus2[0x10];                // 0x60
 	u8 wklEvent2[0x10];                 // 0x70
+
+	bool start_system_service(u32 spu)
+	{
+		if (spu >= CELL_SPURS_MAX_SPU)
+			return false;
+		const u8 bit = static_cast<u8>(1u << spu);
+		if (sysSrvOnSpu & bit)
+			return false;
+		sysSrvOnSpu |= bit;
+		return true;
+	}
 
 	// The PPU shutdown waiter uses this same reservation line. Publish
 	// completion and retire the last active SPU in one transaction.

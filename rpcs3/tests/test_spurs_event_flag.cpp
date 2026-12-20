@@ -221,6 +221,18 @@ TEST(SpursPolicy, WorkloadFlagAndInvalidTransition)
 	EXPECT_EQ(std::memcmp(&state, &original, sizeof(state)), 0);
 }
 
+TEST(SpursPolicy, SystemServiceStartupPreservesOtherWorkers)
+{
+	spurs_wkl_state_op line{};
+	line.wklState1[0] = SPURS_WKL_STATE_RUNNABLE;
+	EXPECT_TRUE(line.start_system_service(5));
+	EXPECT_TRUE(line.start_system_service(1));
+	EXPECT_FALSE(line.start_system_service(5));
+	EXPECT_FALSE(line.start_system_service(CELL_SPURS_MAX_SPU));
+	EXPECT_EQ(line.sysSrvOnSpu, 0x22);
+	EXPECT_EQ(line.wklState1[0], SPURS_WKL_STATE_RUNNABLE);
+}
+
 TEST(SpursPolicy, OnlyLastSpuPublishesShutdown)
 {
 	spurs_wkl_state_op line{};

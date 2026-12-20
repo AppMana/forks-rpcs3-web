@@ -884,25 +884,24 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 	// Initialise the system service if this is the first time its being started on this SPU
 	if (ctxt->sysSrvInitialised == 0)
 	{
-		ctxt->sysSrvInitialised = 1;
-
-		//vm::reservation_acquire(ctxt->spurs.addr());
-
-		//vm::reservation_op(ctxt->spurs.ptr(&CellSpurs::wklState1).addr(), [&]()
+		static_assert(offsetof(spurs_wkl_state_op, sysSrvOnSpu) ==
+			offsetof(CellSpurs, sysSrvOnSpu) - offsetof(CellSpurs, wklState1));
+		const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt->spurs.addr()));
+		const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+		const bool started = vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
 		{
-			auto spurs = ctxt->spurs.get_ptr();
-
-			// Halt if already initialised
-			if (spurs->sysSrvOnSpu & (1 << ctxt->spuNum))
-			{
-				spu_log.error("spursSysServiceMain(): already initialized");
-				spursHalt(spu);
-			}
-
-			spurs->sysSrvOnSpu |= 1 << ctxt->spuNum;
-
-			std::memcpy(spu._ptr<void>(0x2D80), spurs->wklState1, 128);
-		}//);
+			if (!state.start_system_service(ctxt->spuNum))
+				return false;
+			std::memcpy(spu._ptr<void>(0x2D80), &state, sizeof(state));
+			return true;
+		});
+		if (!started)
+		{
+			spu_log.error("spursSysServiceMain(): invalid or already initialized SPU %u", ctxt->spuNum);
+			spursHalt(spu);
+			return;
+		}
+		ctxt->sysSrvInitialised = 1;
 
 		ctxt->traceBuffer = 0;
 		ctxt->traceMsgCount = -1;
