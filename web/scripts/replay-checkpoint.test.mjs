@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { checkpointInputs, checkpointPreview, replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
 
 test("selects all replay bundles from one build inventory", async () => {
@@ -89,4 +91,37 @@ test("live FPS uses only sampled draws and ignores warmup, repeated progress and
   assert.equal(progress(42, 47728, 15780), undefined);
   assert.equal(progress(102, 117568, 18144).fps.toFixed(2), "24.11");
   assert.equal(progress(104, 119896, 18225), undefined);
+});
+
+test("compares a checkpoint presentation at the same absolute flip and rejects shifted input", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "rpcs3-checkpoint-presentation-"));
+  const coldPath = path.join(directory, "cold.json");
+  const restoredPath = path.join(directory, "restored.json");
+  const coldTrace = path.join(directory, "cold-trace.json");
+  const restoredTrace = path.join(directory, "restored-trace.json");
+  const compare = fileURLToPath(new URL("./compare-checkpoint-presentation.mjs", import.meta.url));
+  const presentationHash = { frame: 30, width: 1280, height: 720, sha256: "a".repeat(64) };
+  const replay = { runtimeOk: true, stoppedCleanly: true, replayInputVerified: true,
+    inputEntriesDue: 2, ppuInstructions: 0, spuInstructions: 0 };
+  const entries = [{ frame: 9, digital2: 0 }, { frame: 24, digital2: 64 }];
+  try {
+    await writeFile(coldTrace, JSON.stringify({ entries }));
+    await writeFile(coldPath, JSON.stringify({ ...replay, inputTrace: coldTrace, finalFlip: 30, presentationHash }));
+    await writeFile(restoredPath, JSON.stringify({
+      ...replay, inputTrace: restoredTrace, checkpointDiagnostic: true, checkpointFlip: 20, finalFlip: 10,
+      presentationHash: { ...presentationHash, frame: 10 },
+    }));
+    const run = () => spawnSync(process.execPath, [compare, coldPath, restoredPath], { encoding: "utf8" });
+    await writeFile(restoredTrace, JSON.stringify({ entries: checkpointInputs(entries, 20) }));
+    const matched = run();
+    assert.equal(matched.status, 0, matched.stderr);
+    assert.equal(JSON.parse(matched.stdout).presentationMatches, true);
+
+    await writeFile(restoredTrace, JSON.stringify({ entries: [{ frame: 0 }, { frame: 5, digital2: 64 }] }));
+    const shifted = run();
+    assert.equal(shifted.status, 1, shifted.stderr);
+    assert.equal(JSON.parse(shifted.stdout).inputScheduleMatches, false);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
