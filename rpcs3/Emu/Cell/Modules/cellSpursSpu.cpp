@@ -366,10 +366,10 @@ bool spursKernel1SelectWorkload(spu_thread& spu)
 						// 7. The workload id (lesser the number, more the weight)
 						u16 weight = (wklFlag || wklSignal || (readyCount > contention[i])) ? 0x8000 : 0;
 						weight |= (ctxt->priority[i] & 0x7F) << 8; // TODO: was shifted << 16
-						weight |= i == ctxt->wklCurrentId ? 0x80 : 0x00;
+						weight |= spurs_policy::kernel1_workload_affinity(i, ctxt->wklCurrentId,
+							ctxt->wklUniqueId[i], ctxt->wklCurrentUniqueId);
 						weight |= (contention[i] > 0 && spurs->wklMinContention[i] > contention[i]) ? 0x40 : 0x00;
 						weight |= ((CELL_SPURS_MAX_SPU - contention[i]) & 0x0F) << 2;
-						weight |= ctxt->wklUniqueId[i] == ctxt->wklCurrentId ? 0x02 : 0x00;
 						weight |= 0x01;
 
 						// In case of a tie the lower numbered workload is chosen

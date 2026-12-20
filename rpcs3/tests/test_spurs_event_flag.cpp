@@ -125,6 +125,15 @@ TEST(SpursTaskset, DecodesGuidFromTaskElfInstructions)
 	EXPECT_TRUE(std::equal(std::begin(guid), std::end(guid), task.guid));
 }
 
+TEST(SpursPolicy, SeparatesCurrentWorkloadFromResidentProgramAffinity)
+{
+	EXPECT_EQ(spurs_policy::kernel1_workload_affinity(1, 1, 2, 2), 0x82);
+	EXPECT_EQ(spurs_policy::kernel1_workload_affinity(1, 1, 1, 2), 0x80);
+	EXPECT_EQ(spurs_policy::kernel1_workload_affinity(2, 1, 2, 2), 0x02);
+	EXPECT_EQ(spurs_policy::kernel1_workload_affinity(2, 1, 1, 2), 0);
+	EXPECT_EQ(spurs_policy::kernel1_workload_affinity(2, 1, 2, 0x10002), 0x02);
+}
+
 TEST(SpursPolicy, PacksSparseStackAtEndOfContext)
 {
 	const spurs_policy::task_context layout{0x10002, {0x02000000, 0, 0, 1}};

@@ -6,6 +6,14 @@
 
 namespace spurs_policy
 {
+	constexpr std::uint16_t kernel1_workload_affinity(std::uint32_t workload, std::uint32_t current_workload,
+		std::uint8_t program, std::uint32_t current_program)
+	{
+		const std::uint16_t current = workload == current_workload ? 0x80 : 0;
+		const std::uint16_t resident = program == static_cast<std::uint8_t>(current_program) ? 0x02 : 0;
+		return current | resident;
+	}
+
 	// The low seven bits hold the capacity in 2 KiB blocks. LS block numbers
 	// select the source, but only selected blocks consume context storage.
 	struct task_context
