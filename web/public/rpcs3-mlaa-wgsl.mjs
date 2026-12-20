@@ -46,6 +46,28 @@ fn orderPairJobs(@builtin(local_invocation_index) lane: u32) {
 }
 `;
 
+const MLAA_MERGE_BOUNDARY_PAIRS_WGSL = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> boundaryPairs: array<vec4u>;
+@group(0) @binding(1) var<storage, read> boundaryStrips: array<vec4u>;
+@group(0) @binding(2) var<storage, read_write> pairs: array<vec4u>;
+@group(0) @binding(3) var<storage, read_write> strips: array<vec4u>;
+
+@compute @workgroup_size(64)
+fn mergeBoundaryPairs(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+  let source = group.x;
+  let destination = (source + 1u) * 4u;
+  if (destination >= arrayLength(&strips) || source >= arrayLength(&boundaryStrips)) { return; }
+  let sourceCapacity = arrayLength(&boundaryPairs) / arrayLength(&boundaryStrips);
+  let targetCapacity = arrayLength(&pairs) / arrayLength(&strips);
+  let boundary = boundaryStrips[source];
+  let count = min(boundary.y, min(sourceCapacity, targetCapacity));
+  if (lane == 0u) { strips[destination] = vec4u(boundary.x, count, boundary.zw); }
+  for (var pair = lane; pair < count; pair += 64u) {
+    pairs[destination * targetCapacity + pair] = boundaryPairs[source * sourceCapacity + pair];
+  }
+}
+`;
+
 const MLAA_SURFACE_TRANSFER_WGSL = /* wgsl */ `
 struct Surface {
   width: u32,
@@ -1315,7 +1337,7 @@ fn preparePairNeighbors(@builtin(global_invocation_id) id: vec3u) {
 
 export async function createMlaaFramebufferPass(device, { width, height, kernels, directions, bufferUsage = globalThis.GPUBufferUsage,
   edgeThreshold, edgeThresholdScale, outputAlpha, classifyBeforeBlend = false, sharedEdges = true, refreshStripColors = true,
-  partitionBlend = true, horizontalBoundaryPairs,
+  partitionBlend = true, horizontalBoundaryPairs, copyBoundaryPairBuffers = false,
   publishedSeamHalos = 0,
   hleRunScan = kernels.parallelPair?.preparedPairNeighbors === true && directions.every(direction => direction.arguments.pairBatch) }) {
   if (!directions.length || directions.some(({ width }) => !Number.isSafeInteger(width) || width < 4 || width % 4 !== 0)) {
@@ -1349,7 +1371,7 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
     compute: { module: pairShader, entryPoint: kernels.parallelPair.entryFnName, constants },
   });
   const canOrderPairs = pairShader && kernels.parallelPair.orderedJobs && directions.some(direction => direction.pairOrder);
-  const [parallelPair, seamPair, orderedPair, orderPairs] = await Promise.all([
+  const [parallelPair, seamPair, orderedPair, orderPairs, mergeBoundaryPairs] = await Promise.all([
     pairShader && pairPipeline(),
     Promise.all(directions.map(direction => direction.seamBuffers && kernels.parallelPair?.sparseJobs &&
       pairPipeline({ jobOffset: direction.tileColumns - 1, jobStride: direction.tileColumns,
@@ -1358,6 +1380,10 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
     canOrderPairs && device.createComputePipelineAsync({
       label: "orderPairJobs", layout: "auto",
       compute: { module: device.createShaderModule({ code: MLAA_PAIR_JOB_ORDER_WGSL }), entryPoint: "orderPairJobs" },
+    }),
+    boundaryDirection && !copyBoundaryPairBuffers && device.createComputePipelineAsync({
+      label: "mergeBoundaryPairs", layout: "auto",
+      compute: { module: device.createShaderModule({ code: MLAA_MERGE_BOUNDARY_PAIRS_WGSL }), entryPoint: "mergeBoundaryPairs" },
     }),
   ]);
   const pairNeighbors = (direction, secondOwner) =>
@@ -1458,10 +1484,14 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
           const jobs = context.strip.size / 16;
           const pairBytes = context.pairs.size / jobs;
           encodeMlaaPass(device, encoder, parallelPair, bindings, [Math.ceil(jobs / (kernels.parallelPair.workgroupSize ?? 1))]);
-          for (let job = 0; job < jobs; job++) {
-            const slot = (job + 1) * 4;
-            encoder.copyBufferToBuffer(context.pairs, job * pairBytes, pairs, slot * pairBytes, pairBytes);
-            encoder.copyBufferToBuffer(context.strip, job * 16, strip, slot * 16, 16);
+          if (mergeBoundaryPairs) {
+            encodeMlaaPass(device, encoder, mergeBoundaryPairs, [context.pairs, context.strip, pairs, strip], [jobs]);
+          } else {
+            for (let job = 0; job < jobs; job++) {
+              const slot = (job + 1) * 4;
+              encoder.copyBufferToBuffer(context.pairs, job * pairBytes, pairs, slot * pairBytes, pairBytes);
+              encoder.copyBufferToBuffer(context.strip, job * 16, strip, slot * 16, 16);
+            }
           }
         }
         blends[index](encoder, { ...direction, pixels: transfer.pixels, seamHaloOrder }, prepareFirstOwner);

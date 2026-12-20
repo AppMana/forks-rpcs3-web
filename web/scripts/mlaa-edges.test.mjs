@@ -566,6 +566,7 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
     const passOptions = { ...size, kernels, directions, bufferUsage,
       refreshStripColors: process.env.RPCS3_TEST_MLAA_REFRESH_STRIP_COLORS !== "0",
       partitionBlend: process.env.RPCS3_TEST_MLAA_PARTITION_BLEND !== "0",
+      copyBoundaryPairBuffers: process.env.RPCS3_TEST_MLAA_COPY_BOUNDARY_PAIRS === "1",
       hleRunScan: process.env.RPCS3_TEST_MLAA_HLE_RUN_SCAN === undefined ? undefined : process.env.RPCS3_TEST_MLAA_HLE_RUN_SCAN === "1",
       classifyBeforeBlend: process.env.RPCS3_TEST_MLAA_CLASSIFY_BEFORE_BLEND === "1",
       sharedEdges,
@@ -614,19 +615,24 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
     const repeats = Number(process.env.RPCS3_TEST_MLAA_FRAME_REPEATS ?? 1);
     assert.ok(Number.isSafeInteger(repeats) && repeats > 0);
     const timings = [];
+    const encodeTimings = [];
     const timestamps = profile && createMlaaTimestampCapture(device);
     for (let i = 0; i < repeats; i++) {
       device.queue.writeTexture({ texture }, pixels, { bytesPerRow: size.width * 4 }, size);
+      const encodeStarted = performance.now();
       const encoder = device.createCommandEncoder();
       pass.encode(timestamps ? timestamps.wrap(encoder) : encoder, { texture }, { texture }, { seamHaloOrder });
       if (timestamps) timestamps.resolve(encoder);
+      const commandBuffer = encoder.finish();
+      encodeTimings.push((performance.now() - encodeStarted).toFixed(2));
       await device.queue.onSubmittedWorkDone();
       const started = performance.now();
-      device.queue.submit([encoder.finish()]);
+      device.queue.submit([commandBuffer]);
       await device.queue.onSubmittedWorkDone();
       timings.push((performance.now() - started).toFixed(2));
       if (timestamps) t.diagnostic(`Frame ${i + 1}: ${await timestamps.summary()}`);
     }
+    if (profile) t.diagnostic(`Command encoding took ${encodeTimings.join(", ")} ms`);
     t.diagnostic(`${directions.length} direction(s), ${size.width}×${size.height} ${live ? "captured LBP2" : pattern} framebuffer writeback took ${timings.join(", ")} ms`);
     for (const [index, pairDiagnostics] of pass.pairDiagnostics.entries()) {
       if (!pairDiagnostics) continue;
@@ -1026,35 +1032,37 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
       t.diagnostic(`Live and offline WebGPU matched all ${pixels.length} BGRA pixels`);
     }
     const pairingReferencePath = process.env.RPCS3_TEST_MLAA_REFERENCE_PAIR_BUNDLE;
-    if (pairingReferencePath || process.env.RPCS3_TEST_MLAA_COMPARE_SERIAL_PAIRING === "1") {
+    const compareBoundaryMerge = process.env.RPCS3_TEST_MLAA_COMPARE_BOUNDARY_MERGE === "1";
+    if (pairingReferencePath || compareBoundaryMerge || process.env.RPCS3_TEST_MLAA_COMPARE_SERIAL_PAIRING === "1") {
       assert.ok(kernels.parallelPair && directions.every(work => work.arguments.pairBatch));
       const referencePair = pairingReferencePath && parseMlaaFramebufferKernels(
         JSON.parse(await readFile(pairingReferencePath, "utf8"))).kernels.parallelPair;
       if (pairingReferencePath) assert.ok(referencePair);
-      const serial = await createMlaaFramebufferPass(device, {
-        ...passOptions, kernels: { ...kernels, parallelPair: referencePair || undefined },
+      const referencePass = await createMlaaFramebufferPass(device, {
+        ...passOptions,
+        ...(compareBoundaryMerge ? { copyBoundaryPairBuffers: true } : { kernels: { ...kernels, parallelPair: referencePair || undefined } }),
       });
-      const serialReadback = device.createBuffer({ size: surfaceBytes, usage: COPY_DST | MAP_READ });
+      const referenceReadback = device.createBuffer({ size: surfaceBytes, usage: COPY_DST | MAP_READ });
       try {
         device.queue.writeTexture({ texture }, pixels, { bytesPerRow: size.width * 4 }, size);
         const encoder = device.createCommandEncoder();
-        serial.encode(encoder, { texture }, { texture }, { seamHaloOrder });
-        encoder.copyTextureToBuffer({ texture }, { buffer: serialReadback, bytesPerRow }, size);
+        referencePass.encode(encoder, { texture }, { texture }, { seamHaloOrder });
+        encoder.copyTextureToBuffer({ texture }, { buffer: referenceReadback, bytesPerRow }, size);
         device.queue.submit([encoder.finish()]);
-        await serialReadback.mapAsync(globals.GPUMapMode.READ);
-        const serialPixels = new Uint32Array(serialReadback.getMappedRange());
+        await referenceReadback.mapAsync(globals.GPUMapMode.READ);
+        const referencePixels = new Uint32Array(referenceReadback.getMappedRange());
         let differences = 0;
         for (let row = 0; row < size.height; row++) {
           const start = row * bytesPerRow / 4;
           for (let column = 0; column < size.width; column++) {
-            differences += Number(output[start + column] !== serialPixels[start + column]);
+            differences += Number(output[start + column] !== referencePixels[start + column]);
           }
         }
         assert.equal(differences, 0, "candidate and reference pipelines produce identical framebuffer pixels");
         t.diagnostic(`Candidate and reference pipelines matched all ${pixels.length} BGRA pixels`);
       } finally {
-        serialReadback.destroy();
-        serial.destroy();
+        referenceReadback.destroy();
+        referencePass.destroy();
       }
     }
     if (live && (directionFilter === undefined || !rowReference)) {
