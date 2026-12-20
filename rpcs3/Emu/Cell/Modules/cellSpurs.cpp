@@ -747,27 +747,63 @@ bool _spurs::handler_wait_ready(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 
 void _spurs::handler_entry(ppu_thread& ppu, vm::ptr<CellSpurs> spurs)
 {
+	bool resume_join = false;
 #ifdef RPCS3_WEB
 	g_spurs_web_handler_entries++;
+	if (ppu.loaded_from_savestate)
+	{
+		// A sleeping context at this entry was in the direct LV2 group join.
+		// The host call frame was not serialized, and r3 may have been reused.
+		// The group's SPU arguments and the SPURS handler ID preserve ownership.
+		constexpr u32 owner_extent = offsetof(CellSpurs, spuTG) + sizeof(CellSpurs::spuTG);
+		if (!spurs || !spurs.aligned() || !vm::check_addr(spurs.addr(), vm::page_readable, owner_extent) || spurs->ppu0 != ppu.id)
+		{
+			vm::ptr<CellSpurs> restored;
+			idm::select<lv2_spu_group>([&](u32 id, lv2_spu_group& group)
+			{
+				const u64 address = group.args[0][1];
+				if (!address || !vm::check_addr(address, vm::page_readable, owner_extent))
+					return;
+
+				const auto candidate = vm::ptr<CellSpurs>::make(vm::cast(address));
+				if (candidate.aligned() && candidate->spuTG == id && candidate->ppu0 == ppu.id)
+				{
+					ensure(!restored);
+					restored = candidate;
+				}
+			});
+			if (!restored)
+				fmt::throw_exception("Could not recover SPURS owner for restored handler 0x%x (argument=0x%x)", ppu.id, spurs.addr());
+			spurs = restored;
+		}
+		resume_join = true;
+		ppu.loaded_from_savestate = false;
+	}
 #endif
 	if (spurs->flags & SAF_UNKNOWN_FLAG_30)
 	{
 		return sys_ppu_thread_exit(ppu, 0);
 	}
 
-	while (!ppu.test_stopped())
+	// During restore the join must register its sleep before the scheduler
+	// can release the saved suspension. The normal state check waits for it.
+	while (resume_join ? !is_stopped(ppu.state) : !ppu.test_stopped())
 	{
-		if ((spurs->flags1 & SF1_EXIT_IF_NO_WORK) && !_spurs::handler_wait_ready(ppu, spurs))
+		if (!resume_join)
 		{
-			return;
+			if ((spurs->flags1 & SF1_EXIT_IF_NO_WORK) && !_spurs::handler_wait_ready(ppu, spurs))
+			{
+				return;
+			}
+
+			const s32 start = sys_spu_thread_group_start(ppu, spurs->spuTG);
+			if (ppu.test_stopped())
+				return;
+			ensure(start == 0);
 		}
 
-		const s32 start = sys_spu_thread_group_start(ppu, spurs->spuTG);
-		if (ppu.test_stopped())
-			return;
-		ensure(start == 0);
-
 		const s32 rc = sys_spu_thread_group_join(ppu, spurs->spuTG, vm::null, vm::null);
+		resume_join = false;
 		if (ppu.test_stopped())
 			return;
 

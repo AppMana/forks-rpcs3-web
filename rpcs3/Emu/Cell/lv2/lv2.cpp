@@ -2086,7 +2086,18 @@ void lv2_obj::append_web_scheduler_snapshot(std::string& snapshot)
 			fmt::append(snapshot, "%s0x%08x/0x%x", i ? "," : ":", sleeper->id, static_cast<u32>(+sleeper->state));
 			if (const auto* ppu = sleeper->try_get<ppu_thread>())
 			{
-				fmt::append(snapshot, "/pc=0x%08x/intr=%d", atomic_storage<u32>::load(ppu->cia), ppu->is_interrupt_thread);
+				const auto pc = atomic_storage<u32>::load(ppu->cia);
+				fmt::append(snapshot, "/pc=0x%08x/entry=0x%08x/intr=%d", pc, +ppu->entry_func.addr, ppu->is_interrupt_thread);
+				const auto* functions = g_fxo->try_get<ppu_function_manager>();
+				if (functions && functions->is_func(pc))
+				{
+					extern std::vector<std::string> g_ppu_function_names;
+					const auto index = (pc - functions->addr) / 8;
+					if (index < g_ppu_function_names.size() && !g_ppu_function_names[index].empty())
+					{
+						fmt::append(snapshot, "/%s", g_ppu_function_names[index]);
+					}
+				}
 				if (const auto name = ppu->ppu_tname.load())
 				{
 					fmt::append(snapshot, "/%s", *name);

@@ -247,6 +247,7 @@ lv2_spu_group::lv2_spu_group(utils::serial& ar) noexcept
 	}())
 	, run_state(ar.pop<spu_group_status>())
 	, exit_status(ar.pop<s32>())
+	, join_state(0)
 {
 	for (auto& thread : threads)
 	{
