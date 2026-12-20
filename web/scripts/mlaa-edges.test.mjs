@@ -636,7 +636,7 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
         if (blocks) jobs.push({ index: i / 4, status, blocks, candidates, pairs });
       }
       jobs.sort((a, b) => b.blocks - a.blocks);
-      assert.ok(jobs.length > 0, "pair job diagnostics did not capture execution");
+      assert.ok(outcomes.untouched < words.length / 4, "pair job diagnostics did not capture execution");
       t.diagnostic(`Pair jobs in direction ${index}: ${JSON.stringify({ outcomes, longest: jobs.slice(0, 5) })}`);
       result.destroy();
     }
