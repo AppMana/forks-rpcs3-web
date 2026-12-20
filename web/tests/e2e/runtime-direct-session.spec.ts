@@ -15,14 +15,16 @@ const designs = [
 ];
 const captured: { design: string; frameHash: number; colored: number }[] = [];
 
-test("direct JSPI replay captures a stuck worker snapshot at the frame deadline", async ({ page }) => {
+test("direct JSPI replay forwards SPURS controls and preserves a stalled worker snapshot", async ({ page }) => {
   await page.goto("/runtime.html");
   await page.waitForFunction(() => Boolean((window as any).__rpcs3Runtime));
   const failure = await page.evaluate(async () => {
     const OriginalWorker = window.Worker;
     class StalledWorker extends EventTarget {
-      postMessage({ type }: { type: string }) {
-        const data = type === "boot" ? { type: "runtime-result", ok: true, emuFlipId: 1 }
+      postMessage({ type, spursFirmwareAot, spursHandlerHle }: {
+        type: string; spursFirmwareAot?: boolean; spursHandlerHle?: boolean;
+      }) {
+        const data = type === "boot" ? { type: "runtime-result", ok: true, emuFlipId: 1, spursFirmwareAot, spursHandlerHle }
           : type === "snapshot" ? { type: "runtime-progress", threads: "RSX running=1" } : undefined;
         if (data) queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data })));
       }
@@ -32,6 +34,7 @@ test("direct JSPI replay captures a stuck worker snapshot at the frame deadline"
     try {
       await (window as any).__rpcs3Runtime.run("fixtures/gs_gcm_tetris.elf", {
         frames: 2, directRenderer: true, suspending: true, packetTimeoutMs: 100, timeoutMs: 5_000,
+        spursFirmwareAot: true, spursHandlerHle: false,
       });
     } catch (error) {
       return (error as Error & { partial?: Record<string, unknown> }).partial;
@@ -42,7 +45,7 @@ test("direct JSPI replay captures a stuck worker snapshot at the frame deadline"
   expect(failure).toMatchObject({
     ok: false,
     detail: "real RPCS3 direct renderer stalled after flip 1",
-    frames: [{ emuFlipId: 1 }],
+    frames: [{ emuFlipId: 1, spursFirmwareAot: true, spursHandlerHle: false }],
     events: expect.arrayContaining([expect.objectContaining({ type: "runtime-progress", threads: "RSX running=1" })]),
   });
 });
