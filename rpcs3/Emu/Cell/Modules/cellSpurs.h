@@ -1297,9 +1297,12 @@ struct alignas(128) spurs_wkl_state_op
 	be_t<u32> wklMskB;                  // 0x34
 	u8 uns[0x5];                        // 0x38
 	u8 sysSrvMsgUpdateWorkload;         // 0x3D
-	u8 uns2[0x0a];                      // 0x3E
+	u8 uns2;                            // 0x3E
+	u8 sysSrvMsgTerminate;              // 0x3F
+	u8 sysSrvPreemptWklId[8];            // 0x40
 	u8 sysSrvOnSpu;                      // 0x48
-	u8 uns3[7];                          // 0x49
+	u8 uns3[3];                         // 0x49
+	CellSpurs::SrvTraceSyncVar trace;    // 0x4C
 	SpursWorkloadState wklState2[0x10]; // 0x50
 	u8 wklStatus2[0x10];                // 0x60
 	u8 wklEvent2[0x10];                 // 0x70
@@ -1313,6 +1316,52 @@ struct alignas(128) spurs_wkl_state_op
 			return false;
 		sysSrvOnSpu |= bit;
 		return true;
+	}
+
+	struct service_requests
+	{
+		bool update_workload = false;
+		bool update_trace = false;
+		bool terminate = false;
+	};
+
+	service_requests take_service_requests(u32 spu)
+	{
+		if (spu >= CELL_SPURS_MAX_SPU)
+			return {};
+		const u8 bit = static_cast<u8>(1u << spu);
+		const service_requests requests{
+			(sysSrvMsgUpdateWorkload & bit) != 0,
+			(trace.sysSrvMsgUpdateTrace & bit) != 0,
+			(sysSrvMsgTerminate & bit) != 0,
+		};
+		sysSrvMsgUpdateWorkload &= ~bit;
+		if (requests.terminate)
+			sysSrvOnSpu &= ~bit;
+		return requests;
+	}
+
+	struct trace_acknowledgement
+	{
+		bool pending = false;
+		bool notify = false;
+	};
+
+	trace_acknowledgement acknowledge_service_trace(u32 spu, bool initialized, bool force_notify)
+	{
+		if (spu >= CELL_SPURS_MAX_SPU)
+			return {};
+		const u8 bit = static_cast<u8>(1u << spu);
+		const bool pending = (trace.sysSrvMsgUpdateTrace & bit) != 0;
+		trace.sysSrvMsgUpdateTrace &= ~bit;
+		trace.sysSrvTraceInitialised &= ~bit;
+		if (initialized)
+			trace.sysSrvTraceInitialised |= bit;
+		const bool notify = trace.sysSrvNotifyUpdateTraceComplete &&
+			(force_notify || (pending && !trace.sysSrvMsgUpdateTrace));
+		if (notify)
+			trace.sysSrvNotifyUpdateTraceComplete = 0;
+		return {pending, notify};
 	}
 
 	// The PPU shutdown waiter uses this same reservation line. Publish

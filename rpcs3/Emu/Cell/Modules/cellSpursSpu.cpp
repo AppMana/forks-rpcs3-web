@@ -973,51 +973,35 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 // Process any requests
 void spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt)
 {
-	bool updateTrace = false;
-	bool updateWorkload = false;
-	bool terminate = false;
-
-	//vm::reservation_op(vm::cast(ctxt->spurs.addr() + OFFSET_32(CellSpurs, wklState1)), 128, [&]()
+	static_assert(offsetof(spurs_wkl_state_op, sysSrvMsgTerminate) ==
+		offsetof(CellSpurs, sysSrvMsgTerminate) - offsetof(CellSpurs, wklState1));
+	static_assert(offsetof(spurs_wkl_state_op, trace) ==
+		offsetof(CellSpurs, sysSrvTrace) - offsetof(CellSpurs, wklState1));
+	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt->spurs.addr()));
+	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	spurs_wkl_state_op::service_requests requests;
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
 	{
-		auto spurs = ctxt->spurs.get_ptr();
-
-		// Terminate request
-		if (spurs->sysSrvMsgTerminate & (1 << ctxt->spuNum))
-		{
-			spurs->sysSrvOnSpu &= ~(1 << ctxt->spuNum);
-			terminate = true;
-		}
-
-		// Update workload message
-		if (spurs->sysSrvMsgUpdateWorkload & (1 << ctxt->spuNum))
-		{
-			spurs->sysSrvMsgUpdateWorkload &= ~(1 << ctxt->spuNum);
-			updateWorkload = true;
-		}
-
-		// Update trace message
-		if (spurs->sysSrvTrace.load().sysSrvMsgUpdateTrace & (1 << ctxt->spuNum))
-		{
-			updateTrace = true;
-		}
-
-		std::memcpy(spu._ptr<void>(0x2D80), spurs->wklState1, 128);
-	}//);
+		const auto previous_workers = state.sysSrvOnSpu;
+		requests = state.take_service_requests(ctxt->spuNum);
+		std::memcpy(spu._ptr<void>(0x2D80), &state, sizeof(state));
+		return requests.update_workload || state.sysSrvOnSpu != previous_workers;
+	});
 
 	// Process update workload message
-	if (updateWorkload)
+	if (requests.update_workload)
 	{
 		spursSysServiceActivateWorkload(spu, ctxt);
 	}
 
 	// Process update trace message
-	if (updateTrace)
+	if (requests.update_trace)
 	{
 		spursSysServiceTraceUpdate(spu, ctxt, 1, 0, 0);
 	}
 
 	// Process terminate request
-	if (terminate)
+	if (requests.terminate)
 	{
 		// TODO: Rest of the terminate processing
 	}
@@ -1091,37 +1075,19 @@ void spursSysServiceTraceSaveCount(spu_thread& /*spu*/, SpursKernelContext* ctxt
 // Update trace control
 void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt, u32 arg2, u32 arg3, u32 forceNotify)
 {
-	bool notify;
-
-	u8 sysSrvMsgUpdateTrace;
-	//vm::reservation_op(ctxt->spurs.ptr(&CellSpurs::wklState1).addr(), 128, [&]()
+	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt->spurs.addr()));
+	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	spurs_wkl_state_op::trace_acknowledgement ack;
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
 	{
-		auto spurs = ctxt->spurs.get_ptr();
-		auto& trace = spurs->sysSrvTrace.raw();
-
-		sysSrvMsgUpdateTrace = trace.sysSrvMsgUpdateTrace;
-		trace.sysSrvMsgUpdateTrace &= ~(1 << ctxt->spuNum);
-		trace.sysSrvTraceInitialised &= ~(1 << ctxt->spuNum);
-		trace.sysSrvTraceInitialised |= arg2 << ctxt->spuNum;
-
-		notify = false;
-		if (((sysSrvMsgUpdateTrace & (1 << ctxt->spuNum)) != 0) && (spurs->sysSrvTrace.load().sysSrvMsgUpdateTrace == 0) && (spurs->sysSrvTrace.load().sysSrvNotifyUpdateTraceComplete != 0))
-		{
-			trace.sysSrvNotifyUpdateTraceComplete = 0;
-			notify = true;
-		}
-
-		if (forceNotify && spurs->sysSrvTrace.load().sysSrvNotifyUpdateTraceComplete != 0)
-		{
-			trace.sysSrvNotifyUpdateTraceComplete = 0;
-			notify = true;
-		}
-
-		std::memcpy(spu._ptr<void>(0x2D80), spurs->wklState1, 128);
-	}//);
+		const auto initial_mask = state.trace.sysSrvTraceInitialised;
+		ack = state.acknowledge_service_trace(ctxt->spuNum, arg2 != 0, forceNotify != 0);
+		std::memcpy(spu._ptr<void>(0x2D80), &state, sizeof(state));
+		return ack.pending || ack.notify || state.trace.sysSrvTraceInitialised != initial_mask;
+	});
 
 	// Get trace parameters from CellSpurs and store them in the LS
-	if (((sysSrvMsgUpdateTrace & (1 << ctxt->spuNum)) != 0) || (arg3 != 0))
+	if (ack.pending || arg3)
 	{
 		//vm::reservation_acquire(ctxt->spurs.ptr(&CellSpurs::traceBuffer).addr());
 		auto spurs = spu._ptr<CellSpurs>(0x80 - offset32(&CellSpurs::traceBuffer));
@@ -1145,7 +1111,7 @@ void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt, u32 a
 		}
 	}
 
-	if (notify)
+	if (ack.notify)
 	{
 		auto spurs = spu._ptr<CellSpurs>(0x2D80 - offset32(&CellSpurs::wklState1));
 		sys_spu_thread_send_event(spu, spurs->spuPort, 2, 0);

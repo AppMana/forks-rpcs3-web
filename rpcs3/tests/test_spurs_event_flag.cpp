@@ -252,3 +252,41 @@ TEST(SpursPolicy, OnlyLastSpuPublishesShutdown)
 	EXPECT_EQ(line.wklEvent2[15], 0x03);
 	EXPECT_EQ(line.activate(0, true).notify, 0u);
 }
+
+TEST(SpursPolicy, ServiceRequestsKeepOtherWorkersPending)
+{
+	spurs_wkl_state_op line{};
+	line.sysSrvOnSpu = line.sysSrvMsgUpdateWorkload = 0x22;
+	line.sysSrvMsgTerminate = 0x20;
+	line.trace.sysSrvMsgUpdateTrace = 0x02;
+	const auto fifth = line.take_service_requests(5);
+	EXPECT_TRUE(fifth.update_workload);
+	EXPECT_FALSE(fifth.update_trace);
+	EXPECT_TRUE(fifth.terminate);
+	EXPECT_EQ(line.sysSrvOnSpu, 0x02);
+	EXPECT_EQ(line.sysSrvMsgUpdateWorkload, 0x02);
+	const auto first = line.take_service_requests(1);
+	EXPECT_TRUE(first.update_workload);
+	EXPECT_TRUE(first.update_trace);
+	EXPECT_FALSE(first.terminate);
+	EXPECT_EQ(line.trace.sysSrvMsgUpdateTrace, 0x02);
+	EXPECT_EQ(line.sysSrvMsgTerminate, 0x20);
+	EXPECT_EQ(line.sysSrvMsgUpdateWorkload, 0);
+}
+
+TEST(SpursPolicy, LastServiceTraceAcknowledgementNotifiesOnce)
+{
+	spurs_wkl_state_op line{};
+	line.trace.sysSrvMsgUpdateTrace = 0x22;
+	line.trace.sysSrvNotifyUpdateTraceComplete = 1;
+	const auto first = line.acknowledge_service_trace(1, true, false);
+	EXPECT_TRUE(first.pending);
+	EXPECT_FALSE(first.notify);
+	const auto last = line.acknowledge_service_trace(5, true, false);
+	EXPECT_TRUE(last.pending);
+	EXPECT_TRUE(last.notify);
+	EXPECT_FALSE(line.acknowledge_service_trace(5, true, false).notify);
+	EXPECT_EQ(line.trace.sysSrvTraceInitialised, 0x22);
+	EXPECT_EQ(line.trace.sysSrvMsgUpdateTrace, 0);
+	EXPECT_EQ(line.trace.sysSrvNotifyUpdateTraceComplete, 0);
+}
