@@ -2077,6 +2077,23 @@ void lv2_obj::append_web_scheduler_snapshot(std::string& snapshot)
 
 	fmt::append(snapshot, "LV2 ready=%u pending-suspend=%u timed-waits=%u",
 		static_cast<u32>(g_scheduler_ready.load()), g_pending, static_cast<u32>(g_waiting.size()));
+	if (!g_to_sleep.empty())
+	{
+		fmt::append(snapshot, " restore-sleeps=%u", static_cast<u32>(g_to_sleep.size()));
+		for (usz i = 0; i < std::min<usz>(g_to_sleep.size(), 4); ++i)
+		{
+			const auto* sleeper = g_to_sleep[i];
+			fmt::append(snapshot, "%s0x%08x/0x%x", i ? "," : ":", sleeper->id, static_cast<u32>(+sleeper->state));
+			if (const auto* ppu = sleeper->try_get<ppu_thread>())
+			{
+				fmt::append(snapshot, "/pc=0x%08x/intr=%d", atomic_storage<u32>::load(ppu->cia), ppu->is_interrupt_thread);
+				if (const auto name = ppu->ppu_tname.load())
+				{
+					fmt::append(snapshot, "/%s", *name);
+				}
+			}
+		}
+	}
 	if (!g_waiting.empty())
 	{
 		const auto& [deadline, waiter] = g_waiting.front();
