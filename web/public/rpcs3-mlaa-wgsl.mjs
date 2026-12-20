@@ -1280,7 +1280,8 @@ fn seedConstants(@builtin(global_invocation_id) id: vec3u) {
 // The local-store regions mirror the SDK ABI and are reused by each strip.
 export async function createMlaaFramebufferDirection(device, {
   bundle, width, firstPixels, pixelRows, pixelRowStride, pixelColumnStride,
-  candidateLists, availableRows, edgeMask, orientation, jobRows = 0, tileColumns = 0, bufferUsage = globalThis.GPUBufferUsage,
+  candidateLists, availableRows, edgeMask, orientation, jobRows = 0, tileColumns = 0, readSeamSpans = false,
+  bufferUsage = globalThis.GPUBufferUsage,
 }) {
   const stripCount = firstPixels.length;
   const listsPerState = candidateLists ? 1 : 4;
@@ -1316,7 +1317,8 @@ export async function createMlaaFramebufferDirection(device, {
   const preparePairNeighbors = bundle.kernels.parallelPair?.preparedPairNeighbors === true;
   const seamStride = preparePairNeighbors ? tileColumns || (jobRows % 4 === 0 ? jobRows : 0) : 0;
   const seams = seamStride ? Math.floor((slots - 1) / seamStride) : 0;
-  const seamBuffers = seams ? { spans: storage(seams * capacity * 96), params: storage(seams * 16) } : undefined;
+  const seamUsage = readSeamSpans ? COPY_SRC : 0;
+  const seamBuffers = seams ? { spans: storage(seams * capacity * 96, seamUsage), params: storage(seams * 16, seamUsage) } : undefined;
   const pairOrder = bundle.kernels.parallelPair?.orderedJobs ? storage(slots * (MLAA_PAIR_JOB_BUCKETS + 1) * 4) : undefined;
   const pairInput = (strip, slot) => {
     const list = candidateLists?.[strip] ?? slot;
@@ -1352,7 +1354,7 @@ export async function createMlaaFramebufferDirection(device, {
 }
 
 export async function createMlaaFramebufferDirections(device, { bundle, width, height, bufferUsage, sharedEdges = true,
-  horizontalJobRows = width === 1280 && height === 720 ? 144 : 0 }) {
+  horizontalJobRows = width === 1280 && height === 720 ? 144 : 0, readSeamSpans = false }) {
   return Promise.all([
     { scanWidth: height, rowCount: width, pixelRowStride: 1, pixelColumnStride: width, edgeMask: 0x80000000, orientation: 1 },
     { scanWidth: width, rowCount: height, pixelRowStride: width, pixelColumnStride: 1,
@@ -1360,7 +1362,7 @@ export async function createMlaaFramebufferDirections(device, { bundle, width, h
   ].map(({ scanWidth, rowCount, pixelRowStride, pixelColumnStride, edgeMask, orientation, jobRows }) => {
     const starts = Array.from({ length: Math.ceil(rowCount / 4) }, (_, index) => index * 4);
     return createMlaaFramebufferDirection(device, {
-      bundle, width: scanWidth, pixelRowStride, pixelColumnStride, edgeMask, orientation, jobRows, bufferUsage,
+      bundle, width: scanWidth, pixelRowStride, pixelColumnStride, edgeMask, orientation, jobRows, bufferUsage, readSeamSpans,
       tileColumns: sharedEdges && pixelRowStride === 1 && width === 1280 && height === 720 ? 512 : 0,
       firstPixels: starts.map(row => row * pixelRowStride),
       pixelRows: starts.map(row => Array.from({ length: 5 }, (_, offset) => Math.min(row + offset, rowCount - 1))),

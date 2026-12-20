@@ -503,8 +503,9 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
     const sharedEdges = process.env.RPCS3_TEST_MLAA_SHARED_EDGES !== "0";
     const jobRowsOverride = process.env.RPCS3_TEST_MLAA_HORIZONTAL_JOB_ROWS;
     const horizontalJobRows = jobRowsOverride === undefined ? undefined : Number(jobRowsOverride);
+    const tracePixel = process.env.RPCS3_TEST_MLAA_TRACE_PIXEL;
     const allDirections = bothDirections && await createMlaaFramebufferDirections(device, {
-      ...size, bundle, bufferUsage, sharedEdges, horizontalJobRows,
+      ...size, bundle, bufferUsage, sharedEdges, horizontalJobRows, readSeamSpans: Boolean(tracePixel),
     });
     const contextTrace = process.env.RPCS3_TEST_MLAA_PAIR_CONTEXT;
     let contextAxis;
@@ -886,7 +887,6 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
       }
       read.destroy();
     }
-    const tracePixel = process.env.RPCS3_TEST_MLAA_TRACE_PIXEL;
     if (tracePixel) {
       assert.ok(allDirections, "pixel tracing requires framebuffer directions");
       const coordinates = /^(\d+),(\d+)$/.exec(tracePixel);
@@ -898,15 +898,24 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
         const axis = allDirections.indexOf(work);
         const [row, column] = axis === 0 ? [x, y] : [y, x];
         const firstSlot = Math.max(0, row - 1);
-        const slots = row - firstSlot + 1;
-        for (const list of ["primary", "secondary"]) {
-          const params = work[`${list}Params`];
-          const slotBytes = work[list].size / (params.size / 8);
+        const entries = ["primary", "secondary"].map(list => ({ list, spans: work[list], params: work[`${list}Params`],
+          start: firstSlot, strip: firstSlot, slots: row - firstSlot + 1 }));
+        for (let strip = firstSlot; strip <= row; strip++) {
+          if (!work.seamBuffers || (strip + 1) % work.seamStride !== 0 || strip + 1 >= work.primaryParams.size / 8) continue;
+          const seam = Math.floor(strip / work.seamStride);
+          for (const [index, list] of ["primary", "secondary"].entries()) {
+            entries.push({ list: `following owner ${list}`, spans: work.seamBuffers.spans, params: work.seamBuffers.params,
+              start: 2 * seam + index, strip, slots: 1 });
+          }
+        }
+        for (const { list, spans, params, start, strip, slots } of entries) {
+          assert.ok((spans.usage & COPY_SRC) && (params.usage & COPY_SRC), `pixel trace can read ${list} buffers`);
+          const slotBytes = spans.size / (params.size / 8);
           const spanOffset = slots * 8;
           const read = device.createBuffer({ size: spanOffset + slots * slotBytes, usage: COPY_DST | MAP_READ });
           const encoder = device.createCommandEncoder();
-          encoder.copyBufferToBuffer(params, firstSlot * 8, read, 0, spanOffset);
-          encoder.copyBufferToBuffer(work[list], firstSlot * slotBytes, read, spanOffset, slots * slotBytes);
+          encoder.copyBufferToBuffer(params, start * 8, read, 0, spanOffset);
+          encoder.copyBufferToBuffer(spans, start * slotBytes, read, spanOffset, slots * slotBytes);
           device.queue.submit([encoder.finish()]);
           await read.mapAsync(globals.GPUMapMode.READ);
           const words = new Uint32Array(read.getMappedRange());
@@ -930,17 +939,19 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
                 const oddMidpoint = column === midpoint && midpoint % 2 === 1;
                 const firstHalf = firstWeight !== 0 && column <= midpoint;
                 const lastHalf = lastWeight !== 0 && (column > midpoint || oddMidpoint);
-                const weighted = list === "secondary"
+                const secondary = list.endsWith("secondary");
+                const weighted = secondary
                   ? rowA === row && (column <= midpoint ? firstHalf : lastHalf)
                   : (rowA === row && firstHalf) || (rowB === row && lastHalf);
-                const strip = firstSlot + slot;
-                const suppressed = list === "primary" && row === strip && strip + 1 < params.size / 8 &&
-                  work.jobRows > 0 && (strip + 1) % work.jobRows === 0;
-                t.diagnostic(`Pixel ${x},${y} axis ${axis} ${list} slot ${strip} index ${index} span ${JSON.stringify(span)} weighted=${weighted} suppressed=${suppressed}`);
+                const slotStrip = strip + slot;
+                const seam = work.seamBuffers && (slotStrip + 1) % work.seamStride === 0;
+                const suppressed = !secondary && !seam && row === slotStrip && slotStrip + 1 < work.primaryParams.size / 8 &&
+                  work.jobRows > 0 && (slotStrip + 1) % work.jobRows === 0;
+                t.diagnostic(`Pixel ${x},${y} axis ${axis} ${list} slot ${slotStrip} index ${index} span ${JSON.stringify(span)} weighted=${weighted} suppressed=${suppressed}`);
               }
             }
             if (nearestDistance > 0) {
-              t.diagnostic(`Pixel ${x},${y} axis ${axis} ${list} slot ${firstSlot + slot} has ${count} spans, nearest on row ${row}: ${JSON.stringify(nearest ?? null)}`);
+              t.diagnostic(`Pixel ${x},${y} axis ${axis} ${list} slot ${strip + slot} has ${count} spans, nearest on row ${row}: ${JSON.stringify(nearest ?? null)}`);
             }
           }
           read.destroy();
