@@ -5,6 +5,8 @@
 
 #include "PPUModule.h"
 #include "PPUInterpreter.h"
+#include "Emu/Cell/Modules/sysPrxForUser.h"
+#include "Emu/savestate_utils.hpp"
 
 #include <array>
 #include <atomic>
@@ -1960,11 +1962,15 @@ ppu_intrp_func_t gen_ghc_cpp_trampoline(ppu_intrp_func_t fn_target)
 ppu_function_manager::ppu_function_manager(utils::serial& ar)
 	: addr(ar)
 {
+	if (GET_SERIALIZATION_VERSION(ppu) >= 4)
+		serialize_ppu_tls(ar);
 }
 
 void ppu_function_manager::save(utils::serial& ar)
 {
+	USING_SERIALIZATION_VERSION(ppu);
 	ar(addr);
+	serialize_ppu_tls(ar);
 }
 
 std::vector<ppu_intrp_func_t>& ppu_function_manager::access(bool ghc)

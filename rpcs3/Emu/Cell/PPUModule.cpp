@@ -17,6 +17,7 @@
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/PPUAnalyser.h"
 #include "Emu/Cell/PPUFirmwareScope.h"
+#include "Emu/Cell/Modules/sysPrxForUser.h"
 #include "Emu/Cell/timers.hpp"
 
 #include "Emu/Cell/lv2/sys_process.h"
@@ -3039,6 +3040,8 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 
 		void init_fxo_for_exec(utils::serial* ar, bool full);
 		init_fxo_for_exec(ar, false);
+		if (ar && !virtual_load)
+			restore_legacy_ppu_tls(tls_vaddr, tls_fsize, tls_vsize);
 
 		liblv2_begin = 0;
 		liblv2_end = 0;
