@@ -1007,7 +1007,7 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 			pkt.data.stop = SPURS_GUID_SYS_WKL;
 			spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2ba0);
 
-			//spursDmaWaitForCompletion(spu, 1 << ctxt->dmaTagId);
+			spursDmaWaitForCompletion(spu, 1u << ctxt->dmaTagId);
 			break;
 		}
 
@@ -1157,6 +1157,9 @@ static bool spursSysServiceTraceSaveCount(spu_thread& spu, const SpursKernelCont
 	if (!ctxt.traceBuffer)
 		return true;
 
+	// The count publishes trace packets written on the service's DMA tag.
+	spursDmaWaitForCompletion(spu, 1u << ctxt.dmaTagId);
+
 	const u32 index = ctxt.spuNum;
 	const u64 buffer = spu._ref<be_t<u64>>(spurs_trace_local);
 	auto count = ctxt.traceMsgCount;
@@ -1305,7 +1308,7 @@ void spursSysServiceCleanupAfterSystemWorkload(spu_thread& spu, SpursKernelConte
 	CellSpursTracePacket pkt{};
 	pkt.header.tag = CELL_SPURS_TRACE_TAG_STOP;
 	pkt.data.stop = SPURS_GUID_SYS_WKL;
-	cellSpursModulePutTrace(&pkt, ctxt->dmaTagId);
+	spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2bf0);
 
 	ctxt->wklCurrentId = wklIdSaved;
 }
