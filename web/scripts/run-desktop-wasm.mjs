@@ -149,6 +149,7 @@ function parseArgs(argv) {
     else if (a === "--mlaa-sync-spu-capture") opts.mlaaSyncSpuCapture = true;
     else if (a === "--no-spurs-job-chain-hle") opts.spursJobChainHle = false;
     else if (a === "--spurs-handler-hle") opts.spursHandlerHle = true;
+    else if (a === "--spurs-firmware-aot") opts.spursFirmwareAot = true;
     else if (a === "--no-fiber-context-hle") opts.fiberContextHle = false;
     else if (a === "--spu-single-block") opts.spuSingleBlock = true;
     else if (a === "--spu-wgsl-min-prefix" && argv[i + 1] !== undefined) opts.spuWgslMinPrefix = Number(argv[++i]);
@@ -528,6 +529,7 @@ async function main() {
       mlaaSyncSpuCapture: opts.mlaaSyncSpuCapture,
       spursJobChainHle: opts.spursJobChainHle,
       spursHandlerHle: opts.spursHandlerHle,
+      spursFirmwareAot: opts.spursFirmwareAot,
       fiberContextHle: opts.fiberContextHle,
       spuSingleBlock: opts.spuSingleBlock,
       spuWgslMinPrefix: opts.spuWgslMinPrefix,

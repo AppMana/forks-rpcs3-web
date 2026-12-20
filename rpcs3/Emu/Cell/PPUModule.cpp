@@ -46,7 +46,13 @@ extern atomic_t<bool> g_web_strict_aot;
 #endif
 
 static atomic_t<bool> g_web_spurs_job_chain_hle{true};
+static atomic_t<bool> g_web_spurs_firmware_aot{false};
 #ifdef RPCS3_WEB_JSPI
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spurs_firmware_aot(u32 enabled)
+{
+	g_web_spurs_firmware_aot.release(enabled != 0);
+}
+
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spurs_job_chain_hle(u32 enabled)
 {
 	g_web_spurs_job_chain_hle.release(enabled != 0);
@@ -181,6 +187,8 @@ extern std::optional<u32> ppu_web_find_forced_import_hle(u32 faddr, u32 fnid, u3
 		if (descriptor == g_ppu_web_import_descriptors.end()) return {};
 		const auto stub = g_ppu_web_import_stubs.find(descriptor->second);
 		if (stub == g_ppu_web_import_stubs.end() || stub->second.fnid != fnid) return {};
+		if (g_web_spurs_firmware_aot.load() && stub->second.module == "cellSpurs")
+			return {};
 		const auto* module = ppu_module_manager::get_module(stub->second.module);
 		if (!module) return {};
 		const auto function = module->functions.find(fnid);
@@ -1165,13 +1173,15 @@ static auto ppu_load_exports(const ppu_module<lv2_obj>& _module, ppu_linkage_inf
 				// strict offline linker replaces it only for an audited HLE entry.
 				// HLE-only modules bind through the loader's default HLE descriptor.
 				const bool web_hle_first = _sf != nullptr && !g_web_strict_aot && !(_sf->flags & MFF_WEB_HLE_TRANSFER);
+				const bool firmware_aot = g_web_spurs_firmware_aot.load() && module_name == "cellSpurs";
 				constexpr u32 export_hle_flags = ppu_web_aot_hle_flags;
 #else
 				constexpr bool web_hle_first = false;
+				constexpr bool firmware_aot = false;
 				constexpr u32 export_hle_flags = MFF_FORCED_HLE | MFF_PERFECT;
 #endif
 
-				if (_sf && (web_hle_first || (_sf->flags & export_hle_flags)))
+				if (_sf && !firmware_aot && (web_hle_first || (_sf->flags & export_hle_flags)))
 				{
 					// Inject a branch to the HLE implementation
 					const u32 target = g_fxo->get<ppu_function_manager>().func_addr(_sf->index, true);

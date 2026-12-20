@@ -1,5 +1,6 @@
 // Usage: run-native-performance.mjs <ISO-or-ELF> <output-directory> <config.yml>
 // Close the native window normally to finish early and flush the flip report.
+// RPCS3_CAPTURE_WINDOW=0 skips the X11 screenshot. RSX capture stays available.
 import { spawn, execFileSync } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { mkdir, readFile, writeFile, open } from "node:fs/promises";
@@ -23,6 +24,7 @@ await mkdir(output, { recursive: true });
 const executable = path.resolve(process.env.RPCS3_NATIVE || fileURLToPath(new URL("../../build-rpcs3-native-stock/bin/rpcs3", import.meta.url)));
 const frameFile = path.join(output, "native-flips.json");
 const durationMs = Number(process.env.RPCS3_DURATION_MS || 240_000);
+const captureWindow = process.env.RPCS3_CAPTURE_WINDOW !== "0";
 const args = ["--benchmark-duration", String(durationMs), "--no-gui", "--allow-any-location", "--config", path.resolve(config), "--benchmark-report", frameFile];
 const perfFromFrame = Number(process.env.RPCS3_PERF_FROM_FRAME || 0);
 const perfToFrame = Number(process.env.RPCS3_PERF_TO_FRAME || 0);
@@ -122,7 +124,7 @@ try {
         perfStopped = true;
       }
     }
-    if (!captured && Date.now() >= deadline - 40_000) {
+    if (captureWindow && !captured && Date.now() >= deadline - 40_000) {
       captured = true;
       try {
         const windows = execFileSync("xdotool", ["search", "--all", "--pid", String(child.pid), "."], { encoding: "utf8" }).trim().split(/\s+/);

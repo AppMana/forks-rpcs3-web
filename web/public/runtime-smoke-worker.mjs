@@ -1221,6 +1221,10 @@ scope.addEventListener("message", async (event) => {
       throw new Error("This core does not support the SPURS job-chain AOT control");
     }
     module._rpcs3_web_set_spurs_job_chain_hle?.(event.data.spursJobChainHle === false ? 0 : 1);
+    if (event.data.spursFirmwareAot && !module._rpcs3_web_set_spurs_firmware_aot) {
+      throw new Error("This core does not support the SPURS firmware AOT control");
+    }
+    module._rpcs3_web_set_spurs_firmware_aot?.(event.data.spursFirmwareAot ? 1 : 0);
     if (event.data.spursHandlerHle && !module._rpcs3_web_set_spurs_handler_hle) {
       throw new Error("This core does not support the SPURS scheduler handler HLE");
     }
