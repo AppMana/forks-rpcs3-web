@@ -20,6 +20,7 @@ function compactFrame(frame, keepDetail) {
 }
 
 let active;
+let abortActiveRun;
 let activeWorker;
 let persistentWorker;
 // Keep the device/context alive after run() resolves. A WebGPU canvas is a
@@ -129,6 +130,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
         events: recentEvents };
       reject(error);
     };
+    abortActiveRun = failTimeout;
     const timeout = setTimeout(() => failTimeout("real RPCS3 runtime timed out"), timeoutMs);
     const directFrameTimeoutMs = direct && Number.isFinite(options.packetTimeoutMs) && options.packetTimeoutMs > 0
       ? options.packetTimeoutMs : 0;
@@ -524,7 +526,10 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       // renderer: "null" selects NullGSRender (dispatch-only fixtures).
       renderer: options.renderer ?? "webgpu",
     }, directCanvas ? [directCanvas] : []);
-  }).finally(() => { active = undefined; });
+  }).finally(() => {
+    active = undefined;
+    abortActiveRun = undefined;
+  });
   return active;
 }
 
@@ -586,4 +591,5 @@ function stop() {
   return shutdown;
 }
 
-window.__rpcs3Runtime = { run, stop, setPad, snapshot, exportInputTrace };
+window.__rpcs3Runtime = { run, stop, setPad, snapshot, exportInputTrace,
+  abort: (message) => abortActiveRun?.(message) };

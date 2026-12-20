@@ -632,6 +632,7 @@ try {
   // The browser's packet deadline can be extended by compilation. Keep this
   // timer in Node so a blocked page or worker cannot also block its watchdog.
   let watchdog;
+  let stall;
   const stalled = new Promise((resolve) => {
     if (!stallMs) return;
     let lastFlip = 0;
@@ -641,7 +642,11 @@ try {
       watchdog = setTimeout(() => {
         const detail = `No guest flip progress for ${ms} ms after flip ${lastFlip}`;
         process.stderr.write(`${detail}\n`);
-        resolve({ ok: false, detail, stall: { lastFlip, lastProgress, timeoutMs: ms }, frames: [] });
+        stall = { lastFlip, lastProgress, timeoutMs: ms, detail };
+        onProgress = undefined;
+        // A responsive page can serialize its frames even when the worker is stalled.
+        watchdog = setTimeout(() => resolve({ ok: false, detail, frames: [] }), 3_000);
+        page.evaluate((message) => { window.__rpcs3Runtime?.abort(message); }, detail).catch(() => {});
       }, ms);
     };
     arm(startupMs);
@@ -657,6 +662,11 @@ try {
     clearTimeout(watchdog);
     onProgress = undefined;
   });
+  if (stall) {
+    result.ok = false;
+    result.detail ??= stall.detail;
+    result.stall = stall;
+  }
   const elapsedMs = Date.now() - startedAt;
   const hostCpuPressure = pressureBeforeGameplay && pressureDuringGameplay && {
     startFlip: pressureBeforeGameplay.flip,
