@@ -507,7 +507,7 @@ ${MLAA_BLEND_KERNEL_WGSL}
 @group(0) @binding(6) var<storage, read> seamParams: array<vec2u>;
 @group(0) @binding(7) var<storage, read> seamHaloOrder: array<u32>;
 override jobRows: u32 = 0u;
-override seamColumns: u32 = 0u;
+override seamStride: u32 = 0u;
 override separateSeamOwners: bool = false;
 override blendWorkgroupSize: u32 = 64u;
 var<workgroup> stripParams: vec3u;
@@ -561,9 +561,9 @@ fn blendSpanBatch(@builtin(local_invocation_index) localLane: u32, @builtin(work
   let secondaryCapacity = arrayLength(&secondary) / stripCount;
   let seamCapacity = arrayLength(&seamSpans) / arrayLength(&seamParams);
   for (var strip = 0u; strip < stripCount; strip++) {
-    let seam = seamColumns != 0u && strip + 1u < stripCount && (strip + 1u) % max(seamColumns, 1u) == 0u;
+    let seam = seamStride != 0u && strip + 1u < stripCount && (strip + 1u) % max(seamStride, 1u) == 0u;
     let bothOwners = seam && separateSeamOwners;
-    let seamIndex = strip / max(seamColumns, 1u);
+    let seamIndex = strip / max(seamStride, 1u);
     if (localLane == 0u) {
       stripParams = vec3u(primaryParams[strip], secondaryParams[strip].y);
       seamCounts = vec2u(0u);
@@ -576,27 +576,28 @@ fn blendSpanBatch(@builtin(local_invocation_index) localLane: u32, @builtin(work
     if (params.y == 0u && params.z == 0u && all(secondCounts == vec2u(0u))) { continue; }
     // Suppress the primary cross-row write to the preceding job's halo.
     let nextJob = strip + 1u < stripCount && jobRows != 0u && (strip + 1u) % max(jobRows, 1u) == 0u;
-    let skipRow = select(0xffffffffu, strip, nextJob);
+    let skipRow = select(0xffffffffu, strip, nextJob && !bothOwners);
     var halo: array<vec2u, 32>;
     let replaySeam = seam && (params.y != 0u || secondCounts.x != 0u ||
       (bothOwners && (params.z != 0u || secondCounts.y != 0u)));
-    let readsPublishedHalo = separateSeamOwners && seamIndex < 32u &&
-      (seamHaloOrder[0] & (1u << (seamIndex & 31u))) != 0u;
+    let readsPublishedHalo = bothOwners && (nextJob || (seamIndex < 32u &&
+      (seamHaloOrder[0] & (1u << (seamIndex & 31u))) != 0u));
     var seamColors: array<vec3u, 32>;
+    let rowStride = select(pixelRowStride, params.x, pixelRowStride == 0u);
     if (replaySeam) {
       for (var x = lane; x < params.x; x += 64u) {
-        let pixel = strip + x * pixelColumnStride;
-        seamColors[x / 64u] = vec3u(pixels[pixel], pixels[pixel + 1u], 0u);
+        let pixel = strip * rowStride + x * pixelColumnStride;
+        seamColors[x / 64u] = vec3u(pixels[pixel], pixels[pixel + rowStride], 0u);
       }
     }
     for (var phase = 0u; phase < select(1u, 2u, replaySeam); phase++) {
       if (phase == 1u) {
         // The second tile reads an earlier publication only when that halo was transferred before blending.
         for (var x = lane; x < params.x; x += 64u) {
-          let pixel = strip + x * pixelColumnStride;
-          seamColors[x / 64u].z = pixels[pixel + 1u];
+          let pixel = strip * rowStride + x * pixelColumnStride;
+          seamColors[x / 64u].z = pixels[pixel + rowStride];
           pixels[pixel] = seamColors[x / 64u].x;
-          if (separateSeamOwners && !readsPublishedHalo) { pixels[pixel + 1u] = seamColors[x / 64u].y; }
+          if (separateSeamOwners && !readsPublishedHalo) { pixels[pixel + rowStride] = seamColors[x / 64u].y; }
         }
       }
       let secondOwner = phase == 1u && separateSeamOwners;
@@ -620,7 +621,7 @@ fn blendSpanBatch(@builtin(local_invocation_index) localLane: u32, @builtin(work
     }
     if (replaySeam) {
       for (var x = lane; x < params.x; x += 64u) {
-        pixels[strip + 1u + x * pixelColumnStride] = seamColors[x / 64u].z;
+        pixels[(strip + 1u) * rowStride + x * pixelColumnStride] = seamColors[x / 64u].z;
       }
     }
     if (!bothOwners) {
@@ -1111,7 +1112,7 @@ export async function createMlaaSpuPairExportPass(device, { listsPerState = 1, l
 }
 
 export async function createMlaaSpanBlendBatch(device, { pixelRowStride = 0, pixelColumnStride = 1, jobRows = 0, tileColumns = 0,
-  seamBuffers, partitionBlend = false } = {}) {
+  seamBuffers, seamStride = pixelRowStride === 1 ? tileColumns : 0, partitionBlend = false } = {}) {
   if (![pixelRowStride, pixelColumnStride].every(Number.isSafeInteger) || pixelRowStride < 0 || pixelColumnStride < 1) {
     throw new RangeError("MLAA blend strides must be valid word counts");
   }
@@ -1120,13 +1121,13 @@ export async function createMlaaSpanBlendBatch(device, { pixelRowStride = 0, pix
   }
   const [compact, compactSeams, blend] = await Promise.all([
     createMlaaSpanCompactionPass(device),
-    seamBuffers && createMlaaSpanCompactionPass(device, { stripStride: tileColumns }),
+    seamBuffers && createMlaaSpanCompactionPass(device, { stripStride: seamStride }),
     device.createComputePipelineAsync({
       label: "blendSpanBatch", layout: "auto",
       compute: {
         module: device.createShaderModule({ code: MLAA_BLEND_SPAN_BATCH_WGSL }),
         entryPoint: "blendSpanBatch",
-        constants: { pixelRowStride, pixelColumnStride, jobRows, seamColumns: pixelRowStride === 1 ? tileColumns : 0,
+        constants: { pixelRowStride, pixelColumnStride, jobRows, seamStride,
           separateSeamOwners: Number(Boolean(seamBuffers)), blendWorkgroupSize: partitionBlend ? 16 : 64 },
       },
     }),
@@ -1137,7 +1138,7 @@ export async function createMlaaSpanBlendBatch(device, { pixelRowStride = 0, pix
     if (seamBuffers) {
       compactSeams(encoder, buffers);
       const spanBytes = primary.size / (primaryParams.size / 8);
-      for (let slot = tileColumns - 1, seam = 0; slot + 1 < primaryParams.size / 8; slot += tileColumns, seam++) {
+      for (let slot = seamStride - 1, seam = 0; slot + 1 < primaryParams.size / 8; slot += seamStride, seam++) {
         const firstList = 2 * seam;
         encoder.copyBufferToBuffer(primary, slot * spanBytes, seamBuffers.spans, firstList * spanBytes, spanBytes);
         encoder.copyBufferToBuffer(secondary, slot * spanBytes, seamBuffers.spans, (firstList + 1) * spanBytes, spanBytes);
@@ -1311,15 +1312,16 @@ export async function createMlaaFramebufferDirection(device, {
   const capacity = 640;
   const slots = stripCount * listsPerState;
   const preparePairNeighbors = bundle.kernels.parallelPair?.preparedPairNeighbors === true;
-  const seams = preparePairNeighbors && tileColumns ? Math.floor((slots - 1) / tileColumns) : 0;
+  const seamStride = preparePairNeighbors ? tileColumns || (jobRows % 4 === 0 ? jobRows : 0) : 0;
+  const seams = seamStride ? Math.floor((slots - 1) / seamStride) : 0;
   const seamBuffers = seams ? { spans: storage(seams * capacity * 96), params: storage(seams * 16) } : undefined;
   const pairOrder = bundle.kernels.parallelPair?.orderedJobs ? storage(slots * (MLAA_PAIR_JOB_BUCKETS + 1) * 4) : undefined;
   const pairInput = (strip, slot) => {
     const list = candidateLists?.[strip] ?? slot;
     const wrapRight = bundle.kernels.parallelPair?.wrapRightPairing && pixelRowStride === 1 && stripCount > 1 && strip + 1 === stripCount && slot === 3;
-    const tileEdge = preparePairNeighbors && tileColumns && slot === 3 && ((strip + 1) * 4) % tileColumns === 0;
+    const seamEdge = seamStride && slot === 3 && ((strip + 1) * 4) % seamStride === 0;
     const distanceRows = bundle.kernels.parallelPair?.crossStripPairing && slot === 3 && (strip + 1 < stripCount || wrapRight)
-      ? [tileEdge ? 0x16080 : rows[2], rows[3], 0x13880, 0x14c80] : rows.slice(0, 4);
+      ? [seamEdge ? 0x16080 : rows[2], rows[3], 0x13880, 0x14c80] : rows.slice(0, 4);
     return [...distanceRows, lists[list], pairsAddress, counts[list], 0x4f00,
       orientation, width, pixelRows[strip][slot], wrapRight ? 0xffffffff : pixelRows[strip][slot + 1]];
   };
@@ -1328,7 +1330,7 @@ export async function createMlaaFramebufferDirection(device, {
     export: records(4, i => [pairsAddress, ...pairInput(i, slot).slice(9)]),
   }));
   return {
-    width, state, pixelRowStride, pixelColumnStride, pairJobs, jobRows, tileColumns, preparePairNeighbors, seamBuffers, pairOrder,
+    width, state, pixelRowStride, pixelColumnStride, pairJobs, jobRows, tileColumns, seamStride, preparePairNeighbors, seamBuffers, pairOrder,
     pairs: storage(slots * capacity * 16, COPY_SRC),
     strip: storage(slots * 16, COPY_SRC),
     primary: storage(slots * capacity * 48, COPY_SRC),
@@ -1403,6 +1405,7 @@ ${MLAA_BYTE_SWAP_WGSL}
 override width: u32;
 override wrapRight: bool;
 override tileColumns: u32;
+override jobRows: u32;
 override secondOwner: bool = false;
 
 @compute @workgroup_size(64)
@@ -1410,8 +1413,22 @@ fn preparePairNeighbors(@builtin(global_invocation_id) id: vec3u) {
   let quad = id.x;
   let strip = id.y;
   if (quad >= width / 4u) { return; }
+  let horizontalSeam = jobRows != 0u && ((strip + 1u) * 4u) % max(jobRows, 1u) == 0u && strip + 1u < arrayLength(&states);
+  if (horizontalSeam) {
+    let color = states[strip].ls[0x20080u / 16u + quad];
+    let distance = states[strip].ls[0xe880u / 16u + quad];
+    let next = states[strip + 1u].ls[0xc080u / 16u + quad];
+    let following = states[strip + 1u].ls[0xd480u / 16u + quad];
+    // The following job uses the preceding row's saved colors. The preceding
+    // job reads the next rows before their edge flags and runs are ready.
+    states[strip].ls[0x16080u / 16u + quad] = select(color, distance, secondOwner);
+    states[strip].ls[0x13880u / 16u + quad] = select(next, (next & vec4u(0x00ff0000u)) | vec4u(0xffffu), secondOwner);
+    states[strip].ls[0x14c80u / 16u + quad] = select(following, (following & vec4u(0x00ff0000u)) | vec4u(0xffffu), secondOwner);
+    return;
+  }
   if (secondOwner) {
-    if ((strip + 1u) % max(tileColumns / 4u, 1u) != 0u || strip + 1u >= arrayLength(&states)) { return; }
+    if (tileColumns == 0u || (strip + 1u) % max(tileColumns / 4u, 1u) != 0u ||
+        strip + 1u >= arrayLength(&states)) { return; }
     let source = (quad * 4u) * 1280u + (strip + 1u) * 4u;
     let right = vec4u(classified[source], classified[source + 1280u], classified[source + 2560u], classified[source + 3840u]);
     let left = states[strip].ls[0xfc80u / 16u + quad];
@@ -1487,7 +1504,7 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
   const [parallelPair, seamPair, orderedPair, orderPairs, boundaryMerges, boundaryReuse] = await Promise.all([
     pairShader && pairPipeline(),
     Promise.all(directions.map(direction => direction.seamBuffers && kernels.parallelPair?.sparseJobs &&
-      pairPipeline({ jobOffset: direction.tileColumns - 1, jobStride: direction.tileColumns,
+      pairPipeline({ jobOffset: direction.seamStride - 1, jobStride: direction.seamStride,
         jobCount: direction.seamBuffers.params.size / 16 }))),
     canOrderPairs && pairPipeline({ orderedDispatch: 1 }),
     canOrderPairs && device.createComputePipelineAsync({
@@ -1515,6 +1532,7 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
       label: "preparePairNeighbors", layout: "auto", compute: {
         module: device.createShaderModule({ code: MLAA_PREPARE_PAIR_NEIGHBORS_WGSL }), entryPoint: "preparePairNeighbors",
         constants: { width: direction.width, wrapRight: Number(direction.pixelRowStride === 1), tileColumns: direction.tileColumns ?? 0,
+          jobRows: direction.tileColumns ? 0 : direction.seamStride,
           secondOwner: Number(secondOwner) },
       },
     });

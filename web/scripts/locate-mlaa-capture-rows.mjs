@@ -4,6 +4,60 @@ const [framePath, storePath, phaseOption = "blend", rowOption, columnOption] = p
 const width = 1280;
 const height = 720;
 const localStoreBytes = 0x40000;
+if (framePath === "--pair-inputs") {
+  if (!storePath || phaseOption === "blend") {
+    throw new Error("usage: locate-mlaa-capture-rows.mjs --pair-inputs FIRST.ls SECOND.ls [COLUMNS]");
+  }
+  const columns = rowOption === undefined ? [] : rowOption.split(",").map(Number);
+  if (columns.length > 16 || columns.some(column => !Number.isInteger(column) || column < 0 || column >= width)) {
+    throw new RangeError("expected up to 16 columns inside the SDK strip");
+  }
+  const captures = await Promise.all([storePath, phaseOption].map(async path => {
+    const [store, registers] = await Promise.all([readFile(path), readFile(path + ".gpr")]);
+    if (store.length !== localStoreBytes * 2 || registers.length !== 4096) {
+      throw new Error("expected a paired SDK local-store and register capture");
+    }
+    const reg = index => registers.readUInt32LE(index * 16 + 12);
+    const rowWidth = reg(11) / 4;
+    const rows = [3, 4, 5, 6].map(reg);
+    const selector = reg(10) >>> 24;
+    const count = reg(10) & 0xffffff;
+    const candidates = reg(7);
+    if (!Number.isInteger(rowWidth) || rowWidth < 4 || rowWidth > width || selector > 3 ||
+      rows.some(address => address + rowWidth * 4 > localStoreBytes) ||
+      candidates + count * 16 > localStoreBytes || columns.some(column => column >= rowWidth)) {
+      throw new Error("invalid SDK pairing input layout");
+    }
+    return { store, rowWidth, rows, orientation: reg(9), selector, count, candidates };
+  }));
+  const [first, second] = captures;
+  if (first.rowWidth !== second.rowWidth) throw new Error("pair captures must have the same strip width");
+  const hex = word => word.toString(16).padStart(8, "0");
+  const rows = first.rows.map((address, row) => {
+    const terms = { changed: 0, edgeFlags: 0, distance: 0, positions: [] };
+    for (let column = 0; column < first.rowWidth; column++) {
+      const a = first.store.readUInt32BE(address + column * 4);
+      const b = second.store.readUInt32BE(second.rows[row] + column * 4);
+      terms.changed += Number(a !== b);
+      terms.edgeFlags += Number(((a ^ b) & 0xc0000000) !== 0);
+      terms.distance += Number(((a ^ b) & 0xffff) !== 0);
+      if (columns.includes(column)) terms.positions.push([column, hex(a), hex(b)]);
+    }
+    return terms;
+  });
+  let matchingCandidates = 0;
+  for (let index = 0; index < Math.min(first.count, second.count); index++) {
+    const [a, b] = captures.map(({ store, candidates, selector }) => store.readUInt32BE(candidates + index * 16 + selector * 4));
+    if (a === b) matchingCandidates++;
+  }
+  console.log(JSON.stringify({
+    width: first.rowWidth,
+    owners: captures.map(({ rows, orientation, selector, count }) => ({ rows: rows.map(hex), orientation, selector, count })),
+    matchingCandidates,
+    rows,
+  }));
+  process.exit(0);
+}
 if (framePath === "--dma-watch") {
   const address = Number(phaseOption);
   if (!storePath || !Number.isInteger(address) || address <= 0 || address > 0xfffffffc || address % 4) {

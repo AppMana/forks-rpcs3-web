@@ -2069,6 +2069,18 @@ test("batched compaction and blending preserve strip order on a shared row", asy
     assert.notDeepEqual(firstOwnerOutput, columns);
     assert.deepEqual(await render(oneSeam, separateOwners, emptyPair, columns, firstOwnerPair), firstOwnerOutput,
       "the second owner leaves the first owner's secondary output visible on its own side");
+    const horizontalOwners = await createMlaaSpanBlendBatch(device, {
+      pixelRowStride: width, jobRows: 1, seamStride: 1, partitionBlend: true,
+      seamBuffers: {
+        spans: device.createBuffer({ size: 96, usage: STORAGE | COPY_DST }),
+        params: device.createBuffer({ size: 16, usage: STORAGE | COPY_DST }),
+      },
+    });
+    const published = await render(oneSeam, encode, firstOwnerPair);
+    const composed = await render(oneSeam, encode, secondaryOwnerPair, published);
+    assert.notDeepEqual(composed.subarray(0, width), (await render(oneSeam, encode, secondaryOwnerPair)).subarray(0, width));
+    assert.deepEqual(await render(oneSeam, horizontalOwners, secondaryOwnerPair, input, firstOwnerPair), composed,
+      "the preceding horizontal job reads the following job's published halo");
   } finally {
     device.destroy();
   }
