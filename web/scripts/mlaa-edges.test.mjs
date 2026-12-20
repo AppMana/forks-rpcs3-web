@@ -920,27 +920,31 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
       assert.ok(counts.every((value, index) => (index & 1) || value === direction.width), "each candidate list reached compaction");
     }
     const pixelAt = index => output[Math.floor(index / size.width) * bytesPerRow / 4 + index % size.width];
-    const putReference = process.env.RPCS3_TEST_MLAA_PUT_REFERENCE;
-    if (putReference) {
-      const [capturePath, ...coordinates] = putReference.split(",");
+    const rowReference = process.env.RPCS3_TEST_MLAA_ROW_REFERENCE ?? process.env.RPCS3_TEST_MLAA_PUT_REFERENCE;
+    if (rowReference) {
+      const [capturePath, ...fields] = rowReference.split(",");
+      const coordinates = fields.slice(0, 4);
+      const phase = fields[4];
       const [x, y, lsa, count] = coordinates.map(Number);
-      assert.ok(capturePath && coordinates.length === 4 && [x, y, lsa, count].every(Number.isSafeInteger),
-        "RPCS3_TEST_MLAA_PUT_REFERENCE must be LOCAL_STORE,X,Y,LSA,WORDS");
+      assert.ok(capturePath && coordinates.length === 4 && fields.length <= 5 &&
+        [x, y, lsa, count].every(Number.isSafeInteger) && [undefined, "entry", "return"].includes(phase),
+        "MLAA row reference must be LOCAL_STORE,X,Y,LSA,WORDS[,entry|return]");
       const capture = await readFile(capturePath);
-      assert.equal(capture.length, 0x40000);
+      assert.equal(capture.length, phase ? 0x80000 : 0x40000);
+      const snapshotOffset = phase === "return" ? 0x40000 : 0;
       assert.ok(x >= 0 && y >= 0 && y < size.height && lsa >= 0 && lsa % 4 === 0 &&
-        count > 0 && x + count <= size.width && lsa + count * 4 <= capture.length);
+        count > 0 && x + count <= size.width && lsa + count * 4 <= 0x40000);
       let mismatches = 0;
       const examples = [];
       for (let offset = 0; offset < count; offset++) {
-        const guest = capture.readUInt32BE(lsa + offset * 4) & 0xffffff;
+        const guest = capture.readUInt32BE(snapshotOffset + lsa + offset * 4) & 0xffffff;
         const gpu = pixelAt(y * size.width + x + offset) & 0xffffff;
         if (guest === gpu) continue;
         mismatches++;
         if (examples.length < 8) examples.push([x + offset, guest.toString(16), gpu.toString(16)]);
       }
-      t.diagnostic(`Guest DMA PUT row ${y}, columns ${x}–${x + count - 1}: ${mismatches}/${count} RGB differences (column, guest, GPU) ${JSON.stringify(examples)}`);
-      assert.equal(mismatches, 0, "GPU framebuffer matches the captured guest DMA PUT");
+      t.diagnostic(`Guest ${phase ?? "DMA PUT"} row ${y}, columns ${x}–${x + count - 1}: ${mismatches}/${count} RGB differences (column, guest, GPU) ${JSON.stringify(examples)}`);
+      assert.equal(mismatches, 0, "GPU framebuffer matches the captured guest row");
     }
     if (profile) {
       const hash = createHash("sha256");
@@ -1034,7 +1038,7 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
         serial.destroy();
       }
     }
-    if (live && (directionFilter === undefined || !putReference)) {
+    if (live && (directionFilter === undefined || !rowReference)) {
       let mismatches = 0;
       let rgbMismatches = 0;
       let guestChanges = 0;

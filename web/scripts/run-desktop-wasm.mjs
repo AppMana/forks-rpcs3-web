@@ -17,7 +17,7 @@ import { runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { percentile } from "./performance-metrics.mjs";
 import { replayTitleBundles } from "./replay-checkpoint.mjs";
-import { parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter } from "./spu-capture-options.mjs";
+import { parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter, parseSpuCallRegisterFilters } from "./spu-capture-options.mjs";
 
 if (typeof WebAssembly.Suspending !== "function") {
   const node26 = path.join(os.homedir(), ".nvm", "versions", "node", "v26.12.1", "bin", "node");
@@ -198,6 +198,7 @@ function parseArgs(argv) {
     else if (a === "--capture-spu-entry") opts.captureSpuEntry = true;
     else if (a === "--capture-spu-event-wait") opts.captureSpuEventWait = true;
     else if (a === "--capture-spu-call") opts.captureSpuCall = true;
+    else if (a === "--capture-spu-call-gpr" && argv[i + 1]) opts.captureSpuCallRegisters = parseSpuCallRegisterFilters(argv[++i]);
     else if (a === "--capture-spu-call-ls" && argv[i + 1]) opts.captureSpuCallLs = parseSpuCallLsFilter(argv[++i]);
     else if (a === "--capture-spu-call-skip" && argv[i + 1]) {
       opts.captureSpuCallSkip = Number(argv[++i]);
@@ -238,6 +239,9 @@ function parseArgs(argv) {
   }
   if (opts.captureSpuCallLs && !opts.captureSpuCall) {
     throw new Error("--capture-spu-call-ls requires --capture-spu-call");
+  }
+  if (opts.captureSpuCallRegisters && !opts.captureSpuCall) {
+    throw new Error("--capture-spu-call-gpr requires --capture-spu-call");
   }
   if (opts.gameplayWindow && opts.completion !== "frame") throw new Error("--gameplay-window requires frame completion");
   const watchedFaultAddresses = opts.watchSpuFaultEas;
@@ -616,6 +620,8 @@ async function main() {
       captureSpuEntry: opts.captureSpuEntry,
       captureSpuEventWait: opts.captureSpuEventWait,
       captureSpuCall: opts.captureSpuCall,
+      captureSpuCallRegister: opts.captureSpuCallRegisters?.[0],
+      captureSpuCallRegister2: opts.captureSpuCallRegisters?.[1],
       captureSpuCallLs: opts.captureSpuCallLs,
       captureSpuCallSkip: opts.captureSpuCallSkip,
       captureSpuFault: opts.captureSpuFault,

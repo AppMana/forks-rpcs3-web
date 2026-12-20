@@ -1,3 +1,13 @@
+export function parseSpuCallRegisterFilters(value) {
+  const filters = value.split(",").map(filter => filter.split(":").map(Number));
+  if (filters.length > 2 || filters.some(filter => ![2, 3].includes(filter.length) ||
+    !filter.every(word => Number.isInteger(word) && word >= 0 && word <= 0xffffffff) ||
+    filter[0] > 127 || filter[2] === 0)) {
+    throw new Error("SPU call capture accepts up to two REGISTER:VALUE[:MASK] filters separated by a comma");
+  }
+  return filters;
+}
+
 export function parseSpuCallLsFilter(value) {
   const filter = value.split(":").map(field => field.trim() ? Number(field) : NaN);
   const [register, offset, word, mask = 0xffffffff, indirectOffset = 0] = filter;

@@ -81,7 +81,7 @@ import { hardwareChromeArgs, useChromeShm } from "./chrome-gpu.mjs";
 import { checkpointPreview } from "./replay-checkpoint.mjs";
 import { chromium } from "playwright";
 import { PNG } from "pngjs";
-import { parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter } from "./spu-capture-options.mjs";
+import { parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter, parseSpuCallRegisterFilters } from "./spu-capture-options.mjs";
 
 // Local AOT fixtures are fetched from the web server, even when supplied as
 // origin-relative URLs. Other absolute paths refer to the emulator filesystem.
@@ -154,7 +154,8 @@ if (mlaaSyncSpuCapture && (!mlaaFramebufferCapturePath || (!captureSpuCall && en
   throw new Error("RPCS3_MLAA_SYNC_SPU_CAPTURE requires framebuffer capture and an SPU call or watched PUT selector");
 }
 const captureSpuCallSkip = Number(env.RPCS3_CAPTURE_SPU_CALL_SKIP ?? 0);
-const captureSpuCallRegisters = env.RPCS3_CAPTURE_SPU_CALL_GPR?.split(",").map(filter => filter.split(":").map(Number));
+const captureSpuCallRegisters = env.RPCS3_CAPTURE_SPU_CALL_GPR === undefined
+  ? undefined : parseSpuCallRegisterFilters(env.RPCS3_CAPTURE_SPU_CALL_GPR);
 const captureSpuCallLs = env.RPCS3_CAPTURE_SPU_CALL_LS === undefined
   ? undefined : parseSpuCallLsFilter(env.RPCS3_CAPTURE_SPU_CALL_LS);
 const captureSpuCallReturns = env.RPCS3_CAPTURE_SPU_CALL_RETURN?.split(",").map(filter => filter.split(":").map(Number));
@@ -168,11 +169,8 @@ for (const filter of captureSpuCallReturns ?? []) {
 if (captureSpuCallLs && !captureSpuCall) {
   throw new Error("RPCS3_CAPTURE_SPU_CALL_LS requires RPCS3_CAPTURE_SPU_CALL=1");
 }
-if (captureSpuCallRegisters && (!captureSpuCall || captureSpuCallRegisters.length > 2 ||
-  captureSpuCallRegisters.some(filter => ![2, 3].includes(filter.length) ||
-    !filter.every(word => Number.isInteger(word) && word >= 0 && word <= 0xffffffff) ||
-    filter[0] > 127 || filter[2] === 0))) {
-  throw new Error("SPU call capture accepts up to two REGISTER:VALUE[:MASK] filters separated by a comma");
+if (captureSpuCallRegisters && !captureSpuCall) {
+  throw new Error("RPCS3_CAPTURE_SPU_CALL_GPR requires RPCS3_CAPTURE_SPU_CALL=1");
 }
 if (!Number.isInteger(captureSpuCallSkip) || captureSpuCallSkip < 0 || captureSpuCallSkip > 0xffffff) {
   throw new Error("RPCS3_CAPTURE_SPU_CALL_SKIP must be an integer from 0 through 16777215");
