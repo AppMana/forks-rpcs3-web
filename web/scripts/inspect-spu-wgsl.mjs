@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { compileSpuBlockToWgsl, compileSpuLeafToWgsl, compileSpuRegionToWgsl, spuWgslDirectTargets, spuWgslEntryPrefixLength } from "../public/rpcs3-spu-wgsl.mjs";
 
@@ -43,18 +44,22 @@ const skipCompleted = options.includes("--skip-completed");
 const stores = options.includes("--stores");
 const cfg = options.includes("--cfg");
 const loopLiveness = options.includes("--loop-liveness");
+const recurrenceOption = options.find(option => option === "--loop-recurrences" ||
+  option.startsWith("--loop-recurrences=") || option.startsWith("--loop-slice="));
+const recurrenceRegisters = recurrenceOption?.split("=")[1]?.split(",").map(Number) ?? [];
 const instructions = options.includes("--instructions");
 const regionCatalogPath = options.find(option => option.startsWith("--region-catalog="))?.slice("--region-catalog=".length);
 const range = options.find(option => option.startsWith("--end="));
 const output = options.find(option => option.startsWith("--output="))?.slice("--output=".length);
 const entries = options.filter(option => !["--leaf", "--batch", "--skip-completed", "--validate-webgpu", "--stores", "--cfg", "--loop-liveness", "--instructions"].includes(option)
-  && !option.startsWith("--output=") && !option.startsWith("--region-catalog=") && option !== range);
+  && !option.startsWith("--output=") && !option.startsWith("--region-catalog=") && option !== range && option !== recurrenceOption);
 const localStoreBytes = 256 * 1024;
 const addresses = entries.map(Number);
 if (!imagePath || !addresses.length || ((batched || skipCompleted || validate) && !leaf) || (output && (!leaf || addresses.length !== 1)) ||
-  (regionCatalogPath && (instructions || leaf || cfg || stores || loopLiveness || range)) ||
+  (regionCatalogPath && (instructions || leaf || cfg || stores || loopLiveness || recurrenceOption || range)) ||
+  recurrenceRegisters.some(register => !Number.isInteger(register) || register < 0 || register > 127) ||
   addresses.some(pc => !Number.isInteger(pc) || pc < 0 || pc >= localStoreBytes || pc % 4)) {
-  throw new Error("usage: inspect-spu-wgsl.mjs LOCAL_STORE [--region-catalog=PATH | --leaf [--batch] [--skip-completed] [--validate-webgpu] [--output=SHADER.wgsl] | --stores | --cfg | --loop-liveness | --instructions [--end=PC]] PC [PC ...], or PAIRED_CALL [--entry-image=PATH | --pair-effects]");
+  throw new Error("usage: inspect-spu-wgsl.mjs LOCAL_STORE [--region-catalog=PATH | --leaf [--batch] [--skip-completed] [--validate-webgpu] [--output=SHADER.wgsl] | --stores | --cfg | --loop-liveness | --loop-recurrences[=REG,...] | --loop-slice=REG,... | --instructions [--end=PC]] PC [PC ...], or PAIRED_CALL [--entry-image=PATH | --pair-effects]");
 }
 
 function registerEffects(body, returns) {
@@ -79,20 +84,41 @@ function registerEffects(body, returns) {
   return { body, reads, writes, definitions, live: new Set(reads), loads, stores };
 }
 
-function selfLoopStoreInputs(body) {
+function selfLoopDependencies(body) {
   // Follow register dataflow through the straight-line body. A load depends on
   // its address registers here; possible local-store aliases need a separate audit.
   const assigned = new Map();
-  const inputsOf = expression => new Set([...expression.matchAll(/ctx\.gpr\[(\d+)u\]/g)]
-    .flatMap(([, reg]) => [...(assigned.get(+reg) ?? [+reg])]));
+  const lastWrites = new Map();
+  const inputsOf = expression => {
+    const registers = new Set();
+    const operations = new Set();
+    for (const [, reg] of expression.matchAll(/ctx\.gpr\[(\d+)u\]/g)) {
+      const definition = assigned.get(+reg);
+      if (!definition) registers.add(+reg);
+      else {
+        for (const input of definition.registers) registers.add(input);
+        for (const operation of definition.operations) operations.add(operation);
+      }
+    }
+    return { registers, operations };
+  };
   const stores = [];
-  for (const line of body.split("\n")) {
+  const lines = body.split("\n");
+  for (const [index, line] of lines.entries()) {
     const setRegister = /^  ctx\.gpr\[(\d+)u\] = (.*);$/.exec(line);
-    if (setRegister) assigned.set(+setRegister[1], inputsOf(setRegister[2]));
+    if (setRegister) {
+      const inputs = inputsOf(setRegister[2]);
+      inputs.operations.add(index);
+      const expression = setRegister[2].replace(/ctx\.gpr\[(\d+)u\]/g, (_, register) =>
+        assigned.get(+register)?.hash ?? `r${register}`);
+      inputs.hash = createHash("sha256").update(expression).digest("hex");
+      assigned.set(+setRegister[1], inputs);
+      lastWrites.set(+setRegister[1], setRegister[2].replace(/ctx\.gpr\[(\d+)u\]/g, "r$1"));
+    }
     const store = /^  spu_stqd\((.*),\s*(ctx\.gpr\[\d+u\])\);$/.exec(line);
-    if (store) stores.push({ address: inputsOf(store[1]), value: inputsOf(store[2]) });
+    if (store) stores.push({ address: inputsOf(store[1]).registers, value: inputsOf(store[2]).registers });
   }
-  return stores;
+  return { stores, assigned, lastWrites, lines };
 }
 
 function printLoopLiveness(graph) {
@@ -134,7 +160,36 @@ function printLoopLiveness(graph) {
       [...predecessors.get(pc)].some(source => !component.includes(source)));
     const liveIn = new Set(loopEntries.flatMap(pc => [...graph.get(pc).live]));
     const carried = [...liveIn].filter(register => writes.has(register));
-    const storeInputs = component.length === 1 ? selfLoopStoreInputs(graph.get(start).body) : [];
+    const dependencies = component.length === 1 ? selfLoopDependencies(graph.get(start).body) : undefined;
+    if (recurrenceOption) {
+      if (!dependencies) continue;
+      const carriedInputs = register => carried.filter(input => dependencies.assigned.get(register)?.registers.has(input));
+      const selected = recurrenceRegisters.length ? recurrenceRegisters : carried;
+      const recurrence = Object.fromEntries([...selected].sort((a, b) => a - b)
+        .map(register => [`r${register}`, registers(carriedInputs(register))]));
+      const lastWrites = Object.fromEntries(recurrenceRegisters.map(register =>
+        [`r${register}`, dependencies.lastWrites.get(register) ?? null]));
+      const operations = [...new Set(recurrenceRegisters.flatMap(register =>
+        [...(dependencies.assigned.get(register)?.operations ?? [])]))].sort((a, b) => a - b);
+      const source = operations.map(index => dependencies.lines[index].trim().replace(/ctx\.gpr\[(\d+)u\]/g, "r$1"));
+      if (recurrenceOption.startsWith("--loop-slice=")) {
+        console.log(`${hex(start)}\n${source.join("\n")}`);
+        continue;
+      }
+      const loads = source.flatMap(line => {
+        const match = /spu_lqd\((.*)\);$/.exec(line);
+        return match ? [match[1]] : [];
+      });
+      // Comparing hashes ignores instruction scheduling and temporary register names.
+      // The comparison assumes identical live inputs and values returned by loads.
+      const hash = createHash("sha256");
+      for (const register of [...recurrenceRegisters].sort((a, b) => a - b)) {
+        hash.update(`${register}:${dependencies.assigned.get(register)?.hash ?? "unchanged"}\n`);
+      }
+      const slice = { assignments: operations.length, loads, sha256: hash.digest("hex") };
+      console.log(JSON.stringify({ loop: hex(start), recurrence, ...(recurrenceRegisters.length && { lastWrites, slice }) }));
+      continue;
+    }
     console.log(JSON.stringify({
       loopEntries: loopEntries.map(hex),
       blocks: component.map(hex),
@@ -142,7 +197,7 @@ function printLoopLiveness(graph) {
       invariant: registers([...liveIn].filter(register => !writes.has(register))),
       localStoreLoads: component.reduce((count, pc) => count + graph.get(pc).loads, 0),
       localStoreStores: component.reduce((count, pc) => count + graph.get(pc).stores, 0),
-      storeInputs: storeInputs.map(({ address, value }) => ({
+      storeInputs: (dependencies?.stores ?? []).map(({ address, value }) => ({
         addressCarried: registers(carried.filter(register => address.has(register))),
         valueCarried: registers(carried.filter(register => value.has(register))),
       })),
@@ -188,7 +243,7 @@ for (const pc of addresses) {
     }
     continue;
   }
-  if (stores || cfg || loopLiveness) {
+  if (stores || cfg || loopLiveness || recurrenceOption) {
     const pending = new Set([pc]);
     const graph = new Map();
     for (const start of pending) {
@@ -205,7 +260,7 @@ for (const pc of addresses) {
       if (!terminal && ![0x060, 0x064].includes(last >>> 23)) {
         successors.add((start + block.inputWords.length * 4) & 0x3fffc);
       }
-      if (loopLiveness) {
+      if (loopLiveness || recurrenceOption) {
         // Branch-and-link to the next instruction materializes a PC-relative address.
         if ([0x062, 0x066].includes(last >>> 23) && successors.size !== 1) {
           throw new Error(`loop liveness requires a leaf without calls, found a call in ${hex(start)}`);
@@ -219,7 +274,7 @@ for (const pc of addresses) {
       if (cfg) console.log(`${hex(start)} ${block.inputWords.length} words → ${[...successors].map(hex).join(", ")}`);
       for (const target of successors) pending.add(target);
     }
-    if (loopLiveness) printLoopLiveness(graph);
+    if (loopLiveness || recurrenceOption) printLoopLiveness(graph);
     continue;
   }
   if (leaf) {
