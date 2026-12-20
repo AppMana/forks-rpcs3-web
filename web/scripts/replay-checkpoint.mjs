@@ -65,6 +65,18 @@ export function checkpointInputs(entries, advance) {
   return remaining;
 }
 
+export function matchedCheckpointWindow(cold, checkpointFlip) {
+  const endFlip = cold.lastGameplayFlip - checkpointFlip;
+  const firstFlip = endFlip - cold.gameplayFlips + 1;
+  if (!cold.runtimeOk || cold.checkpointDiagnostic ||
+    !Number.isSafeInteger(checkpointFlip) || checkpointFlip < 1 ||
+    !Number.isSafeInteger(cold.lastGameplayFlip) || !Number.isSafeInteger(cold.gameplayFlips) ||
+    cold.gameplayFlips < 1 || firstFlip < 2) {
+    throw new Error("Expected a successful cold gameplay window after the checkpoint");
+  }
+  return { firstFlip, endFlip, flips: cold.gameplayFlips };
+}
+
 // Console delivery timestamps provide early feedback while Chrome is running.
 // Never use these estimates for the final worker-timestamp FPS or pass/fail.
 export function checkpointPreview(startFlip, endFlip, minimumDraws) {

@@ -3,6 +3,7 @@
 // Capture with RPCS3_SAVE_STATE=1, then run with --resume <gameplay-summary.json>.
 // Resume uses 50 warmup flips followed by 600 measured flips unless overridden.
 // --quick <gameplay-summary.json> samples 30 flips after 12 warmup flips without PNG capture.
+// Add --match-cold-window <gameplay-summary.json> to replay the same absolute gameplay window.
 // The summary may come from either a new save or a previous checkpoint replay.
 // Set RPCS3_QUICK_WARMUP and RPCS3_QUICK_FLIPS to change the sample.
 // --probe <gameplay-summary.json> checks three 3D intervals after the initial
@@ -17,7 +18,7 @@ import path from "node:path";
 import { percentile } from "./performance-metrics.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { fileURLToPath } from "node:url";
-import { replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
+import { matchedCheckpointWindow, replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
@@ -34,6 +35,9 @@ const replayKeys = [
 ].map((key) => `RPCS3_${key}`);
 const probe = process.argv.includes("--probe");
 const quick = process.argv.includes("--quick");
+const matchIndex = process.argv.indexOf("--match-cold-window");
+if (matchIndex >= 0 && (!quick || probe || !process.argv[matchIndex + 1]))
+  throw new Error("--match-cold-window requires a cold gameplay summary and --quick");
 const resumeIndex = process.argv.indexOf(probe ? "--probe" : quick ? "--quick" : "--resume");
 let checkpointFlip;
 let checkpointInput;
@@ -58,6 +62,19 @@ if (resumeIndex >= 0) {
     });
     process.env.RPCS3_CAPTURE_RGBA ??= "0";
   } else if (quick) {
+    if (matchIndex >= 0) {
+      const cold = JSON.parse(await readFile(process.argv[matchIndex + 1], "utf8"));
+      const { firstFlip, endFlip, flips } = matchedCheckpointWindow(cold, checkpointFlip);
+      Object.assign(process.env, {
+        RPCS3_FRAMES: String(endFlip), RPCS3_GAMEPLAY_START_FLIP: String(firstFlip),
+        RPCS3_GAMEPLAY_END_FLIP: String(endFlip), RPCS3_GAMEPLAY_MIN_FLIPS: String(flips),
+      });
+      if (cold.presentationHash?.frame === cold.lastGameplayFlip) {
+        process.env.RPCS3_PRESENTATION_HASH_FRAME = String(endFlip);
+        if (process.env.RPCS3_CAPTURE_RGBA === "1")
+          process.env.RPCS3_CAPTURE_EVERY ??= String(endFlip);
+      }
+    }
     const warmup = Number(process.env.RPCS3_QUICK_WARMUP ?? 12);
     const sample = Number(process.env.RPCS3_QUICK_FLIPS ?? 30);
     if (!Number.isSafeInteger(warmup) || warmup < 1 || !Number.isSafeInteger(sample) || sample < 1) {

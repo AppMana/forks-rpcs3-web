@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { checkpointInputs, checkpointPreview, replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
+import { checkpointInputs, checkpointPreview, matchedCheckpointWindow, replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
 
 test("selects all replay bundles from one build inventory", async () => {
   const publicDir = await mkdtemp(path.join(tmpdir(), "rpcs3-title-inventory-"));
@@ -92,6 +92,13 @@ test("live FPS uses only sampled draws and ignores warmup, repeated progress and
   assert.equal(progress(42, 47728, 15780), undefined);
   assert.equal(progress(102, 117568, 18144).fps.toFixed(2), "24.11");
   assert.equal(progress(104, 119896, 18225), undefined);
+});
+
+test("matches the measured window using the actual checkpoint clock", () => {
+  const cold = { runtimeOk: true, lastGameplayFlip: 5412, gameplayFlips: 600 };
+  assert.deepEqual(matchedCheckpointWindow(cold, 4803), { firstFlip: 10, endFlip: 609, flips: 600 });
+  assert.throws(() => matchedCheckpointWindow(cold, 4812), /after the checkpoint/);
+  assert.throws(() => matchedCheckpointWindow({ ...cold, checkpointDiagnostic: true }, 4803), /cold gameplay window/);
 });
 
 test("compares a checkpoint presentation at the same absolute flip and rejects shifted input", async () => {
