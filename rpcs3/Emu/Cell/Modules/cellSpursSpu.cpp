@@ -52,9 +52,11 @@ static bool spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt
 static void spursSysServiceMain(spu_thread& spu, u32 pollStatus);
 static bool spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt);
 static void spursSysServiceActivateWorkload(spu_thread& spu, SpursKernelContext* ctxt);
+static bool spursSysServiceRetireWorkloads(spu_thread& spu, const SpursKernelContext& ctxt);
 // TODO: Deactivate workload
 
 static void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt);
+static bool spursSysServiceTraceRetire(spu_thread& spu, const SpursKernelContext& ctxt, bool group_exit);
 // TODO: Deactivate trace
 // TODO: System workload entry
 static void spursSysServiceCleanupAfterSystemWorkload(spu_thread& spu, SpursKernelContext* ctxt);
@@ -791,6 +793,9 @@ static void spursSysServiceExitIdleGroup(spu_thread& spu, SpursKernelContext& ct
 	const u32 address = vm::cast(ctxt.spurs.addr());
 	const auto owner = vm::ptr<CellSpurs>::make(address);
 	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	if (!spursSysServiceRetireWorkloads(spu, ctxt) || !spursSysServiceTraceRetire(spu, ctxt, false))
+		return;
+
 	bool last = false;
 	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
 	{
@@ -809,6 +814,9 @@ static void spursSysServiceExitIdleGroup(spu_thread& spu, SpursKernelContext& ct
 			thread_ctrl::wait_on(spu.state, state);
 		}
 	}
+
+	if (!spursSysServiceTraceRetire(spu, ctxt, true))
+		return;
 
 	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
 	{
@@ -1060,11 +1068,41 @@ bool spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt)
 	// Process terminate request
 	if (requests.terminate)
 	{
-		sys_spu_thread_exit(spu, 0);
+		if (spursSysServiceRetireWorkloads(spu, *ctxt) && spursSysServiceTraceRetire(spu, *ctxt, false))
+			sys_spu_thread_exit(spu, 0);
 		return false;
 	}
 
 	return true;
+}
+
+static bool spursSysServiceNotifyWorkloadShutdown(spu_thread& spu, vm::ptr<CellSpurs> owner, u32 mask)
+{
+	if (!mask)
+		return true;
+	// The event handler consumes data0 == 0 and a 32-bit workload mask.
+	// Mailbox operations can block and must follow the reservation commit.
+	if (const s32 rc = sys_spu_thread_send_event(spu, owner->spuPort, 0, mask))
+	{
+		spu_log.error("SPURS shutdown notification failed (0x%x)", rc);
+		spursHalt(spu);
+		return false;
+	}
+	return true;
+}
+
+bool spursSysServiceRetireWorkloads(spu_thread& spu, const SpursKernelContext& ctxt)
+{
+	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt.spurs.addr()));
+	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	const bool extended = (owner->flags1 & SF1_32_WORKLOADS) != 0;
+	u32 notify = 0;
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
+	{
+		notify = state.update_workload_ownership<false>(ctxt.spuNum, extended).notify;
+		std::memcpy(spu._ptr<void>(0x2D80), &state, sizeof(state));
+	});
+	return spursSysServiceNotifyWorkloadShutdown(spu, owner, notify);
 }
 
 // Activate a workload
@@ -1104,43 +1142,78 @@ void spursSysServiceActivateWorkload(spu_thread& spu, SpursKernelContext* ctxt)
 
 	ctxt->wklRunnable1 = static_cast<u16>(result.runnable >> 16);
 	ctxt->wklRunnable2 = static_cast<u16>(result.runnable);
-	if (result.notify)
+	spursSysServiceNotifyWorkloadShutdown(spu, owner, result.notify);
+}
+
+static constexpr u32 spurs_trace_local = 0x80;
+
+static u32 spursTraceCounterAddress(u64 encoded_buffer, u32 spu_index)
+{
+	return vm::cast((encoded_buffer & ~u64{3}) + offsetof(CellSpursTraceInfo, count) + spu_index * sizeof(be_t<u32>));
+}
+
+static bool spursSysServiceTraceSaveCount(spu_thread& spu, const SpursKernelContext& ctxt)
+{
+	if (!ctxt.traceBuffer)
+		return true;
+
+	const u32 index = ctxt.spuNum;
+	const u64 buffer = spu._ref<be_t<u64>>(spurs_trace_local);
+	auto count = ctxt.traceMsgCount;
+	if (vm::try_access(spursTraceCounterAddress(buffer, index), &count, sizeof(count), true))
+		return true;
+
+	spu_log.error("SPURS trace count write failed for SPU %u", index);
+	spursHalt(spu);
+	return false;
+}
+
+static bool spursSysServiceTraceNotify(spu_thread& spu, vm::ptr<CellSpurs> owner)
+{
+	if (const s32 rc = sys_spu_thread_send_event(spu, owner->spuPort, 2, 0))
 	{
-		// The event handler consumes data0 == 0 and a 32-bit workload
-		// mask. A mailbox operation can block, so release the line first.
-		if (const s32 rc = sys_spu_thread_send_event(spu, owner->spuPort, 0, result.notify))
-		{
-			spu_log.error("SPURS shutdown notification failed (0x%x)", rc);
-			spursHalt(spu);
-		}
+		spu_log.error("SPURS trace update notification failed (0x%x)", rc);
+		spursHalt(spu);
+		return false;
 	}
+	return true;
+}
+
+bool spursSysServiceTraceRetire(spu_thread& spu, const SpursKernelContext& ctxt, bool group_exit)
+{
+	if (!spursSysServiceTraceSaveCount(spu, ctxt))
+		return false;
+
+	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt.spurs.addr()));
+	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	bool notify = false;
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
+	{
+		const auto previous = state.trace;
+		notify = state.retire_service_trace(ctxt.spuNum, group_exit);
+		std::memcpy(spu._ptr<void>(0x2d80), &state, sizeof(state));
+		return state.trace.sysSrvTraceInitialised != previous.sysSrvTraceInitialised ||
+			state.trace.sysSrvMsgUpdateTrace != previous.sysSrvMsgUpdateTrace || notify;
+	});
+	return !notify || spursSysServiceTraceNotify(spu, owner);
 }
 
 // Update trace control
 void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt)
 {
-	constexpr u32 trace_local = 0x80;
 	constexpr u32 trace_offset = offsetof(CellSpurs, traceBuffer);
-	constexpr u32 index_offset = trace_local + offsetof(CellSpurs, traceStartIndex) - trace_offset;
+	constexpr u32 index_offset = spurs_trace_local + offsetof(CellSpurs, traceStartIndex) - trace_offset;
 	static_assert(trace_offset % 128 == 0);
 	const u32 spu_index = ctxt->spuNum;
 	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt->spurs.addr()));
 	const bool pending = (owner->sysSrvTrace.load().sysSrvMsgUpdateTrace & (1u << spu_index)) != 0;
-	const u64 previous_buffer = ctxt->traceBuffer ? +spu._ref<be_t<u64>>(trace_local) : 0;
-	spursDma(spu, MFC_GETLLAR_CMD, owner.addr() + trace_offset, trace_local, 128, 0);
-	const u64 buffer = spu._ref<be_t<u64>>(trace_local);
-	const auto counter_address = [spu_index](u64 encoded_buffer)
-	{
-		return vm::cast((encoded_buffer & ~u64{3}) + offsetof(CellSpursTraceInfo, count) + spu_index * sizeof(be_t<u32>));
-	};
+	const u64 previous_buffer = ctxt->traceBuffer ? +spu._ref<be_t<u64>>(spurs_trace_local) : 0;
 
 	// Flush the old header before the PPU receives completion and can free it.
-	if (previous_buffer && !vm::try_access(counter_address(previous_buffer), &ctxt->traceMsgCount, sizeof(ctxt->traceMsgCount), true))
-	{
-		spu_log.error("SPURS trace count write failed for SPU %u", spu_index);
-		spursHalt(spu);
+	if (!spursSysServiceTraceSaveCount(spu, *ctxt))
 		return;
-	}
+	spursDma(spu, MFC_GETLLAR_CMD, owner.addr() + trace_offset, spurs_trace_local, 128, 0);
+	const u64 buffer = spu._ref<be_t<u64>>(spurs_trace_local);
 
 	if (buffer)
 	{
@@ -1150,7 +1223,7 @@ void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt)
 			spursHalt(spu);
 			return;
 		}
-		if (buffer != previous_buffer && !vm::try_access(counter_address(buffer), &ctxt->traceMsgCount, sizeof(ctxt->traceMsgCount), false))
+		if (buffer != previous_buffer && !vm::try_access(spursTraceCounterAddress(buffer, spu_index), &ctxt->traceMsgCount, sizeof(ctxt->traceMsgCount), false))
 		{
 			spu_log.error("SPURS trace count read failed for SPU %u", spu_index);
 			spursHalt(spu);
@@ -1178,13 +1251,7 @@ void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt)
 	});
 
 	if (ack.notify)
-	{
-		if (const s32 rc = sys_spu_thread_send_event(spu, owner->spuPort, 2, 0))
-		{
-			spu_log.error("SPURS trace update notification failed (0x%x)", rc);
-			spursHalt(spu);
-		}
-	}
+		spursSysServiceTraceNotify(spu, owner);
 }
 
 // Restore state after executing the system workload

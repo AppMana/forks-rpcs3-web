@@ -1395,6 +1395,21 @@ struct alignas(128) spurs_wkl_state_op
 		return {completed, notify};
 	}
 
+	bool retire_service_trace(u32 spu, bool group_exit)
+	{
+		if (spu >= CELL_SPURS_MAX_SPU)
+			return false;
+		const u8 bit = static_cast<u8>(1u << spu);
+		const bool pending = (trace.sysSrvMsgUpdateTrace & bit) != 0;
+		trace.sysSrvTraceInitialised &= ~bit;
+		trace.sysSrvMsgUpdateTrace &= ~bit;
+		const bool notify = trace.sysSrvNotifyUpdateTraceComplete &&
+			(group_exit || (pending && !trace.sysSrvMsgUpdateTrace));
+		if (notify)
+			trace.sysSrvNotifyUpdateTraceComplete = 0;
+		return notify;
+	}
+
 	// The PPU shutdown waiter uses this same reservation line. Publish
 	// completion and retire the last active SPU in one transaction.
 	struct activation
@@ -1403,7 +1418,8 @@ struct alignas(128) spurs_wkl_state_op
 		u32 notify = 0;
 	};
 
-	activation activate(u32 spu, bool extended)
+	template <bool Running>
+	activation update_workload_ownership(u32 spu, bool extended)
 	{
 		activation result;
 		const u8 bit = static_cast<u8>(1u << spu);
@@ -1413,7 +1429,7 @@ struct alignas(128) spurs_wkl_state_op
 			auto& status = wid < 16 ? wklStatus1[wid] : wklStatus2[wid - 16];
 			auto& event = wid < 16 ? wklEvent1[wid] : wklEvent2[wid - 16];
 			const u32 mask = 0x80000000u >> wid;
-			if (state == SPURS_WKL_STATE_RUNNABLE)
+			if (Running && state == SPURS_WKL_STATE_RUNNABLE)
 			{
 				status |= bit;
 				result.runnable |= mask;
@@ -1431,6 +1447,11 @@ struct alignas(128) spurs_wkl_state_op
 			}
 		}
 		return result;
+	}
+
+	activation activate(u32 spu, bool extended)
+	{
+		return update_workload_ownership<true>(spu, extended);
 	}
 };
 

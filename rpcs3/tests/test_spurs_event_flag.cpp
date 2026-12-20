@@ -320,6 +320,33 @@ TEST(SpursPolicy, TracePacketUsesAlignedSlotsAndWrapsOnlyWhenEnabled)
 	EXPECT_EQ(spurs_policy::reserve_trace_packet(0x1001, 0, 0).address, 0);
 }
 
+TEST(SpursPolicy, TraceRetirementCompletesTheLastPendingWorker)
+{
+	spurs_wkl_state_op line{};
+	line.trace.sysSrvTraceInitialised = 0x03;
+	line.trace.sysSrvMsgUpdateTrace = 0x03;
+	line.trace.sysSrvNotifyUpdateTraceComplete = 1;
+	EXPECT_FALSE(line.retire_service_trace(0, false));
+	EXPECT_EQ(line.trace.sysSrvTraceInitialised, 0x02);
+	EXPECT_EQ(line.trace.sysSrvMsgUpdateTrace, 0x02);
+	EXPECT_TRUE(line.retire_service_trace(1, false));
+	EXPECT_EQ(line.trace.sysSrvTraceInitialised, 0);
+	EXPECT_EQ(line.trace.sysSrvMsgUpdateTrace, 0);
+	EXPECT_FALSE(line.retire_service_trace(1, true));
+}
+
+TEST(SpursPolicy, GroupExitReleasesATraceWaitThatArrivedDuringRetirement)
+{
+	spurs_wkl_state_op line{};
+	line.trace.sysSrvTraceInitialised = 0x02;
+	line.trace.sysSrvMsgUpdateTrace = 0x03;
+	line.trace.sysSrvNotifyUpdateTraceComplete = 1;
+	EXPECT_TRUE(line.retire_service_trace(1, true));
+	EXPECT_EQ(line.trace.sysSrvTraceInitialised, 0);
+	EXPECT_EQ(line.trace.sysSrvMsgUpdateTrace, 0x01);
+	EXPECT_FALSE(line.retire_service_trace(1, true));
+}
+
 TEST(SpursPolicy, IdleGroupExitWaitsForEveryDistinctWorker)
 {
 	spurs_wkl_state_op line{};
@@ -333,6 +360,32 @@ TEST(SpursPolicy, IdleGroupExitWaitsForEveryDistinctWorker)
 	EXPECT_FALSE(line.arrive_at_service_exit(1, 3));
 	EXPECT_EQ(line.sysSrvOnSpu, 0);
 	EXPECT_EQ(line.sysSrvExitBarrier, 0x07);
+}
+
+TEST(SpursPolicy, RetiringAnSPUReleasesBothWorkloadBanks)
+{
+	spurs_wkl_state_op line{};
+	line.wklState1[0] = SPURS_WKL_STATE_RUNNABLE;
+	line.wklState2[0] = SPURS_WKL_STATE_SHUTTING_DOWN;
+	line.wklStatus1[0] = 0x03;
+	line.wklStatus2[0] = 0x03;
+	line.wklEvent2[0] = 0x10;
+
+	const auto first = line.update_workload_ownership<false>(1, true);
+	EXPECT_EQ(first.runnable, 0u);
+	EXPECT_EQ(first.notify, 0u);
+	EXPECT_EQ(line.wklStatus1[0], 0x01);
+	EXPECT_EQ(line.wklStatus2[0], 0x01);
+	EXPECT_EQ(line.wklState2[0], SPURS_WKL_STATE_SHUTTING_DOWN);
+
+	const auto last = line.update_workload_ownership<false>(0, true);
+	EXPECT_EQ(last.runnable, 0u);
+	EXPECT_EQ(last.notify, 0x00008000u);
+	EXPECT_EQ(line.wklStatus1[0], 0);
+	EXPECT_EQ(line.wklState1[0], SPURS_WKL_STATE_RUNNABLE);
+	EXPECT_EQ(line.wklStatus2[0], 0);
+	EXPECT_EQ(line.wklState2[0], SPURS_WKL_STATE_REMOVABLE);
+	EXPECT_EQ(line.update_workload_ownership<false>(0, true).notify, 0u);
 }
 
 TEST(SpursPolicy, PreemptedWorkloadReleasesItsContentionBank)
