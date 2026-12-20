@@ -291,6 +291,7 @@ function summarizeReportJson(data, opts) {
       return {
         host: data.host, openingFlip: start - 1, closingFlip: end, flips, drawCount, fps, elapsedMs,
         drawsPerFlip: drawCount / flips, spuWgslDispatches,
+        msPerFrame: data.gameplayWindow.msPerFrame, drawActivity: data.gameplayWindow.drawActivity,
         ppuInstructions: data.ppuInstructionsTotal, spuInstructions: data.spuInstructionsTotal,
         droppedPackets: data.droppedPackets ?? data.webgpu?.stats?.droppedPackets ?? data.shutdown?.workingSet?.droppedPackets,
         stoppedCleanly: data.shutdown?.stoppedCleanly,

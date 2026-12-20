@@ -14,6 +14,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
+import { percentile } from "./performance-metrics.mjs";
 import { parseSpuCallLsFilter } from "./spu-capture-options.mjs";
 
 if (typeof WebAssembly.Suspending !== "function") {
@@ -675,9 +676,31 @@ async function main() {
       const elapsedMs = closing.hostTimeMs - opening.hostTimeMs;
       if (!(elapsedMs > 0)) throw new Error("Desktop gameplay window has no elapsed time");
       const flips = end - start + 1;
+      const intervals = [];
+      let drawActiveIntervals = 0;
+      let draws = 0;
+      for (let i = openingIndex + 1; i <= closingIndex; i++) {
+        const previous = gameplaySamples[i - 1];
+        const frame = gameplaySamples[i];
+        draws += frame.draws;
+        const duration = frame.hostTimeMs - previous.hostTimeMs;
+        if (frame.emuFlipId === previous.emuFlipId + 1 && duration > 0) {
+          intervals.push(duration);
+          if (frame.draws >= 300) drawActiveIntervals++;
+        }
+      }
       gameplayWindow = {
         start, end, flips, elapsedMs, fps: flips * 1000 / elapsedMs,
-        draws: gameplaySamples.slice(openingIndex + 1, closingIndex + 1).reduce((total, frame) => total + frame.draws, 0),
+        draws,
+        msPerFrame: {
+          samples: intervals.length, unobserved: flips - intervals.length,
+          p50: percentile(intervals, 0.5), p95: percentile(intervals, 0.95), p99: percentile(intervals, 0.99),
+          mean: elapsedMs / flips,
+        },
+        drawActivity: {
+          thresholdPerFlip: 300, observedIntervals: intervals.length,
+          intervalsAtOrAboveThreshold: drawActiveIntervals, coverage: drawActiveIntervals / flips,
+        },
         spuWgslDispatches: Number.isFinite(opening.wgslDispatches) && Number.isFinite(closing.wgslDispatches)
           ? closing.wgslDispatches - opening.wgslDispatches : undefined,
       };
