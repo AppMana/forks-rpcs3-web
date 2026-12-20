@@ -6105,11 +6105,16 @@ s32 cellSpursSemaphoreGetTasksetAddress()
 	return CELL_OK;
 }
 
+#ifdef RPCS3_WEB
+void ppu_web_register_spurs_handler()
+{
+	static const u32 index = REG_HIDDEN_FUNC(_spurs::handler_entry);
+	static_cast<void>(index);
+}
+#endif
+
 DECLARE(ppu_module_manager::cellSpurs)("cellSpurs", [](ppu_static_module* _this)
 {
-#ifdef RPCS3_WEB
-	REG_HIDDEN_FUNC(_spurs::handler_entry);
-#endif
 	// Core
 	REG_FUNC(cellSpurs, cellSpursInitialize);
 	REG_FUNC(cellSpurs, cellSpursInitializeWithAttribute);
