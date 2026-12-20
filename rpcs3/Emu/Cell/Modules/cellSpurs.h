@@ -775,8 +775,8 @@ struct alignas(128) CellSpurs
 		if (wid >= max_workloads())
 			return;
 
-		auto& signals = wid < CELL_SPURS_MAX_WORKLOAD ? wklSignal1 : wklSignal2;
-		signals &= static_cast<u16>(~(0x8000u >> (wid & 0xf)));
+		auto& signal_bank = wid < CELL_SPURS_MAX_WORKLOAD ? wklSignal1 : wklSignal2;
+		signal_bank &= static_cast<u16>(~(0x8000u >> (wid & 0xf)));
 		if (wid == wklFlagReceiver)
 			wklFlag.flag = -1;
 	}
