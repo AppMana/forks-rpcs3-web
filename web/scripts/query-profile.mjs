@@ -166,6 +166,7 @@ function categorizeFunction(fn = "", url = "") {
 function pairDescriptorReads(events, opts, format, inWindow = () => true) {
   const filter = opts.search ? new RegExp(opts.search, "i") : null;
   const priorWrites = new Map();
+  const priorPuts = new Map();
   const priorPublications = new Map();
   const publicationCounts = new Map();
   const reads = [];
@@ -176,18 +177,21 @@ function pairDescriptorReads(events, opts, format, inWindow = () => true) {
       priorPublications.set(ea, event);
       publicationCounts.set(ea, (publicationCounts.get(ea) ?? 0) + 1);
     }
+    if (kind === "put") priorPuts.set(ea, event);
     if (kind === "publish" || kind === "put") priorWrites.set(ea, event);
     if (kind !== "get" || pc !== opts.descriptorGetPc || !inWindow(event)) continue;
     const observed = format(event);
     if (filter && !filter.test(JSON.stringify(observed))) continue;
     const write = priorWrites.get(ea);
+    const put = priorPuts.get(ea);
     const publication = priorPublications.get(ea);
     if (!publication) observations.noPublication++;
     else if (event.word === publication.word) observations.publishedWord++;
     else if (write?.kind === "put" && event.word === write.word) observations.overwrittenWord++;
     else observations.otherWord++;
     reads.push({ ...observed, publicationsObserved: publicationCounts.get(ea) ?? 0, priorWrite: write ? format(write) : null,
-      priorPublication: publication ? format(publication) : null });
+      priorPublication: publication ? format(publication) : null, priorPut: put ? format(put) : null,
+      putRelativeToPublication: put && publication ? (put === write ? "after" : "before") : null });
   }
   return { records: events.length, matches: reads.length, observations, reads: reads.slice(-Math.max(1, opts.top)) };
 }

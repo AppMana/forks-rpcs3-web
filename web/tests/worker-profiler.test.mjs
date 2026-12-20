@@ -144,6 +144,8 @@ describe("benchmark accounting", () => {
         transferEa: "0x135d0980", lsa: "0x0003de90", size: 0xf0, offset: 0x98,
         priorWrite: { seq: 12, kind: "put", word: "0x3f800000" },
         priorPublication: { seq: 11, kind: "publish", word: "0x14248b90" },
+        priorPut: { seq: 12, kind: "put" },
+        putRelativeToPublication: "after",
       }] });
     } finally {
       rmSync(directory, { recursive: true, force: true });
@@ -162,16 +164,17 @@ describe("benchmark accounting", () => {
       const addr = "ea=0x335d0a18";
       writeFileSync(log, [
         `RPCS3 native PPU publish probe: pc=0x613d1c ${addr} monotonicUs=80 word=0x34248b90`,
-        `RPCS3 native SPU DMA probe: direction=PUT thread=0x2000002 pc=0x7f48 ${addr} ls=0x13f80 size=0xd80 offset=0xa18 monotonicUs=110 word=0x3f800000`,
-        `RPCS3 native SPU DMA probe: direction=GET thread=0x2000000 pc=0x8bd8 ${addr} ls=0x3de90 size=0xf0 offset=0x98 monotonicUs=120 word=0x3f800000 code=21a00a5121a00ad333000082`,
+        `RPCS3 native SPU DMA probe: direction=PUT thread=0x2000002 pc=0x7f48 ${addr} ls=0x13f80 size=0xd80 offset=0xa18 monotonicUs=75 word=0x3f800000`,
+        `RPCS3 native SPU DMA probe: direction=GET thread=0x2000000 pc=0x8bd8 ${addr} ls=0x3de90 size=0xf0 offset=0x98 monotonicUs=120 word=0x34248b90 code=21a00a5121a00ad333000082`,
       ].join("\n"));
       const summary = execFileSync(process.execPath, [indexer, log, "--native-dma-timeline",
         "--state-reference", reference, "--gameplay-start-flip", "2", "--gameplay-end-flip", "2",
         "--descriptor-get-pc", "0x8bd8"], { encoding: "utf8" });
       expect(JSON.parse(summary)).toMatchObject({ records: 3, matches: 1,
-        observations: { publishedWord: 0, overwrittenWord: 1, noPublication: 0 },
+        observations: { publishedWord: 1, overwrittenWord: 0, noPublication: 0 },
         reads: [{ endingFlip: 2, code: "21a00a5121a00ad333000082", publicationsObserved: 1, priorPublication: { endingFlip: 1 },
-          priorWrite: { direction: "PUT", endingFlip: 2 } }],
+          priorWrite: { direction: "PUBLISH", endingFlip: 1 },
+          priorPut: { direction: "PUT", endingFlip: 1, word: "0x3f800000" }, putRelativeToPublication: "before" }],
       });
     } finally {
       rmSync(directory, { recursive: true, force: true });
