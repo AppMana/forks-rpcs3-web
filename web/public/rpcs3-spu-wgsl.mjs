@@ -224,9 +224,17 @@ fn spu_cflts(ra: vec4<u32>, scale_exp: u32) -> vec4<u32> {
   return vec4<u32>(vec4<i32>(bitcast<vec4<f32>>(ra) * scale));
 }
 
-fn spu_cuflts(ra: vec4<u32>, scale_exp: u32) -> vec4<u32> {
-  let scale = exp2(f32(i32(173u - (scale_exp & 0xffu))));
-  return vec4<u32>(max(bitcast<vec4<f32>>(ra) * scale, vec4<f32>(0.0)));
+fn spu_cfltu(ra: vec4<u32>, scale_exp: u32) -> vec4<u32> {
+  let exponent = vec4<i32>((ra >> vec4<u32>(23u)) & vec4<u32>(255u));
+  let significand = (ra & vec4<u32>(0x7fffffu)) | vec4<u32>(0x800000u);
+  // Decode the SPU format directly. The adjusted shift includes the exponent
+  // bias, the binary point of the significand, and the instruction scale.
+  let shift = exponent + vec4<i32>(23 - i32(scale_exp));
+  let left = vec4<u32>(clamp(shift, vec4<i32>(0), vec4<i32>(8)));
+  let right = vec4<u32>(clamp(-shift, vec4<i32>(0), vec4<i32>(31)));
+  let integer = (significand >> right) << left;
+  let saturated = select(integer, vec4<u32>(0xffffffffu), shift > vec4<i32>(8));
+  return select(saturated, vec4<u32>(0u), (bitcast<vec4<i32>>(ra) < vec4<i32>(0)) | (exponent == vec4<i32>(0)));
 }
 
 fn spu_csflt(ra: vec4<u32>, scale_exp: u32) -> vec4<u32> {
@@ -428,6 +436,9 @@ function supportsGpuInstruction(word) {
   const op9 = word >>> 23;
   const op11 = word >>> 21;
   const op4 = word >>> 28;
+  // Scaled xfloat encodings still need differential coverage against the
+  // approximate Wasm multiply. Admit only the unscaled conversion here.
+  if ((word >>> 22) === 0x1d9) return ((word >>> 14) & 0xff) === 173;
   return op4 === 0x8 || op4 === 0xb || op4 === 0xc || (word >>> 25) === 0x21 || isBranchHint(word)
     || immediateRegisterOps.has(word >>> 24) || registerOps.has(op11)
     || (op9 >= 0x081 && op9 <= 0x083) || op9 === 0x0c1
@@ -805,7 +816,7 @@ export function compileSpuBlockToWgsl(entryPc, lsWords, maxInstructions = 128, {
       continue;
     }
 
-    // RI8-format: cflts, cuflts, csflt, cuflt
+    // RI8-format: cflts, cfltu, csflt, cuflt
     if (op10 === 0x1d8) {
       const scale = (op >>> 14) & 0xff;
       lines.push(`  ctx.gpr[${rt}u] = spu_cflts(ctx.gpr[${ra}u], ${u32Hex(scale)});`);
@@ -814,7 +825,7 @@ export function compileSpuBlockToWgsl(entryPc, lsWords, maxInstructions = 128, {
     }
     if (op10 === 0x1d9) {
       const scale = (op >>> 14) & 0xff;
-      lines.push(`  ctx.gpr[${rt}u] = spu_cuflts(ctx.gpr[${ra}u], ${u32Hex(scale)});`);
+      lines.push(`  ctx.gpr[${rt}u] = spu_cfltu(ctx.gpr[${ra}u], ${u32Hex(scale)});`);
       instructionsLowered++;
       continue;
     }

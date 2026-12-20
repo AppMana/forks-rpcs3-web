@@ -642,8 +642,11 @@ it.runIf(process.env.RPCS3_TEST_WEBGPU === "1")("executes SPU register, local-st
     words[26] = (0x082 << 23) | (0x0011 << 7) | 27; // ilhu r27,0x0011
     words[27] = (0x0c1 << 23) | (0xc0e0 << 7) | 27; // iohl r27,0xc0e0
     words[28] = (0xb << 28) | (28 << 21) | (17 << 14) | (16 << 7) | 27; // shufb r28,r16,r17,r27
-    words[29] = (0x1a9 << 21) | (6 << 7) | 6; // bisl r6,r6
-    expect(compileSpuBlockToWgsl(40, words).supportsGpuDispatch).toBe(true);
+    words[29] = (0x1d9 << 22) | (173 << 14) | (29 << 7) | 31; // cfltu r31,r29,173
+    words[30] = (0x1d9 << 22) | (157 << 14) | (29 << 7) | 32; // cfltu r32,r29,157
+    words[31] = (0x1d9 << 22) | (173 << 14) | (30 << 7) | 33; // cfltu r33,r30,173
+    words[32] = (0x1d9 << 22) | (45 << 14) | (30 << 7) | 34; // cfltu r34,r30,45
+    words[33] = (0x1a9 << 21) | (6 << 7) | 6; // bisl r6,r6
     const compiled = compileSpuBlockToWgsl(0, words);
     expect(compiled.requiresHost).toBe(false);
     const shader = device.createShaderModule({ code: compiled.wgsl });
@@ -656,8 +659,10 @@ it.runIf(process.env.RPCS3_TEST_WEBGPU === "1")("executes SPU register, local-st
     const { STORAGE, COPY_SRC, COPY_DST, MAP_READ } = globals.GPUBufferUsage;
     const counters = 128 * 16 + 256 * 1024;
     const size = counters + 16;
-    const state = device.createBuffer({ size, usage: STORAGE | COPY_SRC });
+    const state = device.createBuffer({ size, usage: STORAGE | COPY_SRC | COPY_DST });
     const output = device.createBuffer({ size, usage: MAP_READ | COPY_DST });
+    device.queue.writeBuffer(state, 29 * 16, Uint32Array.of(0x3fc00000, 0xc7800000, 0x4f7fffff, 0x4f800000));
+    device.queue.writeBuffer(state, 30 * 16, Uint32Array.of(0x7f800001, 0xff800001, 0x00800000, 0x007fffff));
     const bindings = device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [{ binding: 0, resource: { buffer: state } }],
@@ -674,7 +679,7 @@ it.runIf(process.env.RPCS3_TEST_WEBGPU === "1")("executes SPU register, local-st
     const result = new Uint32Array(output.getMappedRange());
     const register = (index) => Array.from(result.subarray(index * 4, index * 4 + 4));
     expect(register(5)).toEqual([35, 35, 35, 35]);
-    expect(register(6)).toEqual([120, 0, 0, 0]);
+    expect(register(6)).toEqual([136, 0, 0, 0]);
     expect(register(8)).toEqual([35, 35, 35, 35]);
     expect(register(9)).toEqual([0, 0, 0, 0]);
     expect(register(10)).toEqual([0, 0, 0, 0]);
@@ -692,7 +697,16 @@ it.runIf(process.env.RPCS3_TEST_WEBGPU === "1")("executes SPU register, local-st
     expect(register(25)).toEqual([0x08ffc01f, 0xc8ffc01f, 0xc8ffc01f, 0xc8ffc01f]);
     expect(register(26)).toEqual([0x3ff007f2, 0x3ff007f2, 0x3ff007f2, 0x3ff007f0]);
     expect(register(28)).toEqual(Array(4).fill(0x2380ff80));
-    expect(Array.from(result.subarray(counters / 4, counters / 4 + 4))).toEqual([0x20, 0, 0, 30]);
+    expect(register(31)).toEqual([1, 0, 0xffffff00, 0xffffffff]);
+    expect(register(32)).toEqual([98304, 0, 0xffffffff, 0xffffffff]);
+    expect(register(33)).toEqual([0xffffffff, 0, 0, 0]);
+    expect(register(34)).toEqual([0xffffffff, 0, 4, 0]);
+    expect(compileSpuBlockToWgsl(40, words).gpuUnsupportedInstructions).toEqual([
+      { pc: 120, word: words[30] },
+      { pc: 128, word: words[32] },
+    ]);
+    expect(compileSpuBlockToWgsl(0, Uint32Array.of(words[29], words[33])).supportsGpuDispatch).toBe(true);
+    expect(Array.from(result.subarray(counters / 4, counters / 4 + 4))).toEqual([0x20, 0, 0, 34]);
     output.unmap();
   } finally {
     device.destroy();
