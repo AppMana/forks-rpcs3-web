@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { matchesSpuCallCapture, parsePpuDescriptorPublish, parseSpuCallReturnFilters } from "./spu-capture-options.mjs";
+import { matchesSpuCallCapture, parsePpuDescriptorPublish, parseSpuCallReturnFilters, parseSpuPutTransition } from "./spu-capture-options.mjs";
+
+test("a PUT transition can select a particular writer instruction", () => {
+  assert.deepEqual(parseSpuPutTransition("0xd3b930:0x3f800000"), [0xd3b930, 0x3f800000]);
+  assert.deepEqual(parseSpuPutTransition("0xd3b930:0x3f800000:0x7f48"), [0xd3b930, 0x3f800000, 0x7f48]);
+  for (const invalid of ["1:1:0x7f48", "1:2:", "1:2:0x7f49", "1:2:0x40000"]) {
+    assert.throws(() => parseSpuPutTransition(invalid), /PUT transition/);
+  }
+});
 
 test("requires a paired call capture and rejects a fault snapshot", () => {
   const entryPc = 0xa4e8;

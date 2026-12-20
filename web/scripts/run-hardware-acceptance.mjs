@@ -43,7 +43,7 @@ import { writeReplayReport } from "./replay-report.mjs";
 //   RPCS3_WATCH_SPU_DMA_LSA=0x3bf20   Resolve transfers covering a local-store word
 //   RPCS3_CAPTURE_SPU_FAULT=1 RPCS3_CAPTURE_SPU_DMA=fault.ls   Dump local store on DMA mapping or AOT continuation failure
 //   RPCS3_WATCH_SPU_FAULT_EA=0x135d0a18,0x135d0b98   Report completed SPU DMA accesses to selected words on a fault
-//   RPCS3_CAPTURE_SPU_PUT_TRANSITION=BEFORE:AFTER   Capture the writer when a watched word changes across a PUT
+//   RPCS3_CAPTURE_SPU_PUT_TRANSITION=BEFORE:AFTER[:PC]   Capture a watched word change, optionally at a specific PUT instruction
 //   RPCS3_CAPTURE_SPU_PUT_PC=PC   Capture a watched DMA PUT only at the supplied SPU instruction
 //   RPCS3_CAPTURE_SPU_PUT_WORD=WORD   Also require the value written at the watched address
 //   RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH=PC:GPR:OFFSET[:SOURCE_STACK_OFFSET]   Sample the destination and optional copy source
@@ -84,7 +84,7 @@ import { checkpointPreview } from "./replay-checkpoint.mjs";
 import { chromium } from "playwright";
 import { PNG } from "pngjs";
 import { matchesSpuCallCapture, parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter, parseSpuCallRegisterFilters,
-  parseSpuCallReturnFilters } from "./spu-capture-options.mjs";
+  parseSpuCallReturnFilters, parseSpuPutTransition } from "./spu-capture-options.mjs";
 
 // Local AOT fixtures are fetched from the web server, even when supplied as
 // origin-relative URLs. Other absolute paths refer to the emulator filesystem.
@@ -216,11 +216,9 @@ const captureDescriptorHistory = env.RPCS3_CAPTURE_DESCRIPTOR_HISTORY === "1";
 const descriptorTrace = captureSpuFault || captureDescriptorHistory;
 const watchPpuDescriptorPublish = parsePpuDescriptorPublish(env.RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH, descriptorTrace, watchSpuFaultEas);
 const descriptorWatchStartFlip = parseDescriptorWatchStartFlip(env.RPCS3_DESCRIPTOR_WATCH_START_FLIP, watchSpuFaultEas);
-const captureSpuPutTransition = env.RPCS3_CAPTURE_SPU_PUT_TRANSITION?.split(":").map(Number);
-if (captureSpuPutTransition && (!spuDmaCapturePath || !watchSpuFaultEas.length ||
-  captureSpuPutTransition.length !== 2 || captureSpuPutTransition[0] === captureSpuPutTransition[1] ||
-  !captureSpuPutTransition.every(word => Number.isInteger(word) && word >= 0 && word <= 0xffffffff))) {
-  throw new Error("RPCS3_CAPTURE_SPU_PUT_TRANSITION requires a capture path, watched addresses and two distinct 32-bit words");
+const captureSpuPutTransition = parseSpuPutTransition(env.RPCS3_CAPTURE_SPU_PUT_TRANSITION);
+if (captureSpuPutTransition && (!spuDmaCapturePath || !watchSpuFaultEas.length || captureSpuPutPc !== undefined)) {
+  throw new Error("RPCS3_CAPTURE_SPU_PUT_TRANSITION requires a capture path and watched addresses. Specify its PC as BEFORE:AFTER:PC");
 }
 if (watchSpuFaultEas.length && ((!descriptorTrace && !captureSpuPutTransition) || watchSpuFaultEas.length > 8 ||
   watchSpuFaultEas.some(ea => !Number.isInteger(ea) || ea <= 0 || ea > 0xfffffffc || ea % 4) ||

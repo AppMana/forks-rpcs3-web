@@ -1644,6 +1644,7 @@ struct spu_web_fault_ea_slot
 
 static std::array<std::atomic<u32>, 8> g_spu_web_fault_watch_eas{};
 static std::atomic<u64> g_spu_web_put_transition{0};
+static atomic_t<u32> g_spu_web_put_transition_pc{umax};
 static std::atomic<u64> g_spu_web_fault_ea_sequence{0};
 static std::array<spu_web_fault_ea_slot, 128> g_spu_web_fault_ea_history{};
 
@@ -1789,6 +1790,11 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_put_transition(u32 before
 {
 	g_spu_web_put_transition.store(before == after ? 0 : (u64{before} << 32) | after, std::memory_order_relaxed);
 }
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_put_transition_pc(u32 pc)
+{
+	g_spu_web_put_transition_pc = pc < SPU_LS_SIZE && !(pc & 3) ? pc : umax;
+}
 #ifdef RPCS3_WEB_JSPI
 struct spu_web_completed_wgsl
 {
@@ -1885,11 +1891,12 @@ static void spu_web_dump_dma_history(const spu_thread& spu, const char* reason)
 
 // A watched word in a multi-line DMA is visible when its reservation line is
 // released. The next line may still be copying when the CPU uses that word.
-static void spu_web_record_descriptor_dma(const spu_thread& spu, u32 ea, u32 lsa, u32 size, const u8* local_store,
-	bool is_get, u32 recorded_ea, u32 recorded_size)
+static u64 spu_web_record_descriptor_dma(const spu_thread& spu, u32 ea, u32 lsa, u32 size, const u8* local_store,
+	bool is_get, u32 recorded_ea, u32 recorded_size, u32 capture_ea = 0)
 {
 	if (recorded_size < sizeof(u32))
-		return;
+		return 0;
+	u64 captured_sequence = 0;
 	for (const auto& watch : g_spu_web_fault_watch_eas)
 	{
 		const u32 watched_ea = watch.load(std::memory_order_relaxed);
@@ -1907,7 +1914,10 @@ static void spu_web_record_descriptor_dma(const spu_thread& spu, u32 ea, u32 lsa
 		for (u32 i = 0; i < transfer.code.size(); ++i)
 			transfer.code[i] = +spu._ref<be_t<u32>>((spu.pc - 4 + i * 4) & 0x3fffc);
 		spu_web_record_fault_ea_event(sequence, transfer);
+		if (watched_ea == capture_ea)
+			captured_sequence = sequence;
 	}
+	return captured_sequence;
 }
 
 [[gnu::noinline]] static void spu_web_trace_dma_watch_slow(const spu_thread* spu, u32 ea, u32 lsa, u32 size, const u8* local_store, bool is_get, bool record_history,
@@ -2046,8 +2056,9 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 		if constexpr (CaptureTransition)
 			transition = spu_web_find_put_transition(ea, destination, source, chunk, rule);
 		std::memcpy(destination, source, chunk);
+		u64 transition_sequence = 0;
 		if (watch_descriptor) [[unlikely]]
-			spu_web_record_descriptor_dma(*spu, transfer_ea, lsa, transfer_size, local_store, IsGet, ea, chunk);
+			transition_sequence = spu_web_record_descriptor_dma(*spu, transfer_ea, lsa, transfer_size, local_store, IsGet, ea, chunk, transition);
 		reservation.release(stamp + (IsGet ? 0 : 128));
 		if constexpr (CaptureTransition)
 		{
@@ -2055,9 +2066,9 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 			{
 				const uptr source_offset = reinterpret_cast<uptr>(transfer_source) - reinterpret_cast<uptr>(spu->_ptr<u8>(0));
 				const u32 transfer_lsa = source_offset < SPU_LS_SIZE ? static_cast<u32>(source_offset) : umax;
-				std::fprintf(stderr, "RPCS3 Web SPU PUT transition: thread=0x%x pc=0x%05x lr=0x%05x ea=0x%08x before=0x%08x after=0x%08x transfer_ea=0x%08x lsa=0x%05x size=0x%x\n",
+				std::fprintf(stderr, "RPCS3 Web SPU PUT transition: thread=0x%x pc=0x%05x lr=0x%05x ea=0x%08x before=0x%08x after=0x%08x transfer_ea=0x%08x lsa=0x%05x size=0x%x seq=%llu\n",
 					spu->id, spu->pc, spu->gpr[0]._u32[3], transition, static_cast<u32>(rule >> 32), static_cast<u32>(rule),
-					transfer_ea, transfer_lsa, transfer_size);
+					transfer_ea, transfer_lsa, transfer_size, static_cast<unsigned long long>(transition_sequence));
 				const u32 end = s_spu_web_dma_history_cursor;
 				const u32 source_word = transfer_lsa + (transition - transfer_ea);
 				for (u32 i = 0; transfer_lsa != umax && i < std::min(end, spu_web_dma_history_size); ++i)
@@ -2120,8 +2131,12 @@ static void spu_web_copy_dma(const spu_thread* spu, u32 ea, u32 lsa, u8* destina
 	{
 		if (const u64 rule = g_spu_web_put_transition.load(std::memory_order_relaxed); rule && watch_descriptor) [[unlikely]]
 		{
-			spu_web_copy_dma_lines<false, false, true>(spu, ea, lsa, destination, source, size, true, rule);
-			return;
+			const u32 capture_pc = g_spu_web_put_transition_pc.load();
+			if (capture_pc == umax || capture_pc == spu->pc)
+			{
+				spu_web_copy_dma_lines<false, false, true>(spu, ea, lsa, destination, source, size, true, rule);
+				return;
+			}
 		}
 	}
 	if (size && g_spu_web_dispatch_profile.load()) [[unlikely]]

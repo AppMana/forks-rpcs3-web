@@ -1232,6 +1232,10 @@ scope.addEventListener("message", async (event) => {
     if (putTransition && !module._rpcs3_web_set_spu_put_transition) {
       throw new Error("This core does not support SPU DMA PUT transition capture");
     }
+    if (putTransition?.[2] !== undefined && !module._rpcs3_web_set_spu_put_transition_pc) {
+      throw new Error("This core does not support selecting a PUT transition writer by PC");
+    }
+    module._rpcs3_web_set_spu_put_transition_pc?.(putTransition?.[2] ?? 0xffffffff);
     module._rpcs3_web_set_spu_put_transition?.(putTransition?.[0] ?? 0, putTransition?.[1] ?? 0);
     module._rpcs3_web_set_spu_capture_call_register?.(event.data.captureSpuCallRegister?.[0] ?? 0xffffffff,
       event.data.captureSpuCallRegister?.[1] ?? 0, event.data.captureSpuCallRegister?.[2] ?? 0xffffffff);

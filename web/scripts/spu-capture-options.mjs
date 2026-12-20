@@ -3,6 +3,18 @@ export function matchesSpuCallCapture(capture, entryPc) {
     capture.bytes?.length === 0x80000 && capture.gprs?.length === 0x1000;
 }
 
+export function parseSpuPutTransition(value) {
+  if (value === undefined) return undefined;
+  const parts = value.split(":");
+  const [before, after, pc] = parts.map(part => part.trim() ? Number(part) : NaN);
+  if (![2, 3].includes(parts.length) || before === after ||
+      ![before, after].every(word => Number.isInteger(word) && word >= 0 && word <= 0xffffffff) ||
+      (pc !== undefined && (!Number.isInteger(pc) || pc < 0 || pc >= 0x40000 || pc % 4))) {
+    throw new Error("SPU PUT transition requires distinct BEFORE:AFTER words and an optional aligned local-store PC");
+  }
+  return pc === undefined ? [before, after] : [before, after, pc];
+}
+
 export function parseSpuCallRegisterFilters(value) {
   const filters = value.split(",").map(filter => filter.split(":").map(Number));
   if (filters.length > 2 || filters.some(filter => ![2, 3].includes(filter.length) ||
