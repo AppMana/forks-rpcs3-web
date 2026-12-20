@@ -204,6 +204,7 @@ private:
 	void flip(const rsx::display_flip_info_t& info) override;
 #ifdef RPCS3_WEB_JSPI
 	bool scaled_image_from_memory(const rsx::blit_src_info& src, const rsx::blit_dst_info& dst, bool interpolate) override;
+	bool load_color_surface(gpu_surface& surface, rsx::surface_raster_type raster_type);
 	void release_surface_readback();
 #endif
 
@@ -398,6 +399,7 @@ public:
 		u64 texture_hits = 0;
 		u64 surface_hits = 0;
 		u64 surface_ops = 0;
+		u64 surface_uploads = 0;
 		u64 translation_failures = 0;
 		u32 unnormalized_texture_slots = 0;
 		u64 unsupported = 0;

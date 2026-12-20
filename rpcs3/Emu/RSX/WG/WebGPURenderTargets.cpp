@@ -126,9 +126,9 @@ namespace rsx::webgpu
 
 	void render_target::load_memory(surface_command_list& cmd)
 	{
-		// Guest memory is loaded into the image by the browser (rsx::subresource_layout of the
-		// whole surface, as vk::render_target::load_memory uploads it).
-		cmd.ops.push_back(make_op(surface_op_kind::load_memory, id));
+		auto op = make_op(surface_op_kind::load_memory, id);
+		op.raster_type = static_cast<u32>(raster_type);
+		cmd.ops.push_back(op);
 		state_flags &= ~(rsx::surface_state_flags::erase_bkgnd | rsx::surface_state_flags::force_data_load);
 	}
 

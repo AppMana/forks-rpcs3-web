@@ -21,13 +21,14 @@ const webRoot = resolve(scriptRoot, "..");
 const repoRoot = resolve(webRoot, "..");
 const fixtureRoot = join(webRoot, "fixtures/dispatch-conformance");
 const gcmInvalidate = process.argv[2] === "--gcm-invalidate";
+const gcmColorLoad = process.argv[2] === "--gcm-color-load";
 const spursEventFlag = process.argv[2] === "--spurs-event-flag";
 const fiberScheduler = process.argv[2] === "--fiber-scheduler";
 const spuDmaFault = process.argv[2]?.startsWith("--spu-dma-fault=");
 const spuOnlyOutput = spuDmaFault ? process.argv[2].slice("--spu-dma-fault=".length)
   : process.argv[2]?.startsWith("--spu-only=") ? process.argv[2].slice("--spu-only=".length) : undefined;
-if (process.argv.length > 2 && (process.argv.length !== 3 || (!spuOnlyOutput && !gcmInvalidate && !spursEventFlag && !fiberScheduler))) {
-  throw new Error("usage: build-dispatch-fixture.mjs [--gcm-invalidate | --spurs-event-flag | --fiber-scheduler | --spu-only=OUTPUT_DIRECTORY | --spu-dma-fault=OUTPUT_DIRECTORY]");
+if (process.argv.length > 2 && (process.argv.length !== 3 || (!spuOnlyOutput && !gcmInvalidate && !gcmColorLoad && !spursEventFlag && !fiberScheduler))) {
+  throw new Error("usage: build-dispatch-fixture.mjs [--gcm-invalidate | --gcm-color-load | --spurs-event-flag | --fiber-scheduler | --spu-only=OUTPUT_DIRECTORY | --spu-dma-fault=OUTPUT_DIRECTORY]");
 }
 const outputRoot = spuOnlyOutput ? resolve(spuOnlyOutput) : join(repoRoot, "bin/test");
 const cacheBase = resolve(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"));
@@ -83,8 +84,8 @@ function sourceFiles(directory) {
 
 await provisionToolchain();
 const buildEnvironment = { ...process.env, PS3DEV: ps3dev, PSL1GHT: ps3dev };
-if (gcmInvalidate || spursEventFlag || fiberScheduler) {
-  const name = gcmInvalidate ? "gcm-invalidate-tile" : spursEventFlag ? "spurs-event-flag" : "fiber-scheduler";
+if (gcmInvalidate || gcmColorLoad || spursEventFlag || fiberScheduler) {
+  const name = gcmInvalidate ? "gcm-invalidate-tile" : gcmColorLoad ? "gcm-color-load" : spursEventFlag ? "spurs-event-flag" : "fiber-scheduler";
   const fixtures = join(webRoot, "public/fixtures");
   const elf = join(fixtures, `${name}.elf`);
   const bundle = join(webRoot, "public/local-aot", name, fiberScheduler ? "ppu-inline" : "ppu");
@@ -93,11 +94,12 @@ if (gcmInvalidate || spursEventFlag || fiberScheduler) {
   execFileSync(join(ps3dev, "ppu/bin/powerpc64-ps3-elf-gcc"), [
     "-O2", "-mcpu=cell", "-m64", "-nostartfiles", "-Wl,-e,fixture_entry",
     "-I", join(ps3dev, "ppu/include"), "-L", join(ps3dev, "ppu/lib"),
-    join(webRoot, `tests/fixtures/${name}.c`), ...(gcmInvalidate ? ["-lgcm_sys"] : []), "-llv2", "-o", elf,
+    join(webRoot, `tests/fixtures/${name}.c`), ...(gcmColorLoad ? ["-lrsx"] : []),
+    ...(gcmInvalidate || gcmColorLoad ? ["-lgcm_sys"] : []), "-llv2", "-o", elf,
   ], { env: buildEnvironment, stdio: "inherit" });
   execFileSync(join(ps3dev, "bin/sprxlinker"), [elf], { stdio: "inherit" });
   execFileSync(compiler, [
-    "build", elf, "-o", bundle, "--return-dispatch", ...(fiberScheduler ? ["--inline-writes"] : []),
+    "build", elf, "-o", bundle, "--return-dispatch", ...(fiberScheduler || gcmColorLoad ? ["--inline-writes"] : []),
     "-j", process.env.RPCS3_FIXTURE_JOBS ?? "2",
   ], {
     stdio: "inherit",

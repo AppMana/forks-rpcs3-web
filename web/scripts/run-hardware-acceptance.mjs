@@ -15,6 +15,7 @@ import { calibrateCpuProfileClock, createWorkerProfiler, writeCpuProfiles } from
 //   RPCS3_CHROME_SHM=0   Keep Playwright defaults (1 forces Linux /dev/shm even on small mounts)
 //   RPCS3_FRAMES=1 (max 3600)   RPCS3_UNTIL_DRAW=1   RPCS3_RENDER_EVERY=1
 //   RPCS3_TIMEOUT_MS=120000   RPCS3_WIDTH=1280 RPCS3_HEIGHT=720   RPCS3_READBACK=0|1
+//   RPCS3_READ_COLOR_BUFFERS=1   Load direct WebGPU render targets from guest memory when requested
 //   RPCS3_CLOCK_SCALE=<percent>   RPCS3_ACCURATE_SPU_DMA=1   RPCS3_RENDERER=webgpu|null
 //   RPCS3_PACKET_CAPTURE_LEVEL=0..5   RPCS3_POOL_SIZE=12   RPCS3_CORE=release|profile|jspi
 //   RPCS3_PACKET_FIXTURE=/path/frame.wgpf.gz   RPCS3_CAPTURE_RGBA=1   RPCS3_CAPTURE_SHADERS=1
@@ -339,6 +340,7 @@ const runOptions = {
   descriptorWatchStartFlip,
   captureSpuPutTransition,
   debugAddresses: env.RPCS3_DEBUG_ADDRESSES ? env.RPCS3_DEBUG_ADDRESSES.split(",").map((value) => Number(value)) : [],
+  readColorBuffers: env.RPCS3_READ_COLOR_BUFFERS === "1",
   progressIntervalMs: 1_000,
 };
 // Same flags and rejection rule as playwright.gpu.config.ts / the GPU specs.

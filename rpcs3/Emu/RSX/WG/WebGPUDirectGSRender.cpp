@@ -578,6 +578,13 @@ EM_JS(void, rpcs3_web_direct_log_shader, (const char* label, const char* code), 
 	console.log("[rpcs3 direct] " + UTF8ToString(label) + "\n" + UTF8ToString(code));
 });
 
+static std::atomic<bool> g_web_direct_read_color_buffers{false};
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_direct_read_color_buffers(u32 enabled)
+{
+	g_web_direct_read_color_buffers.store(enabled != 0, std::memory_order_relaxed);
+}
+
 WebGPUDirectGSRender::WebGPUDirectGSRender(utils::serial* ar) noexcept
 	: GSRender(ar)
 {
@@ -670,6 +677,11 @@ bool WebGPUDirectGSRender::configure_surface()
 
 void WebGPUDirectGSRender::on_init_thread()
 {
+	if (g_web_direct_read_color_buffers.load(std::memory_order_relaxed))
+	{
+		g_cfg.video.read_color_buffers.set(true);
+		rsx_log.notice("WebGPU direct: guest color-buffer loading enabled");
+	}
 	GSRender::on_init_thread();
 
 	// The Vulkan backend consumes shared tags during initialization; the surface store's first
@@ -1017,6 +1029,46 @@ void WebGPUDirectGSRender::release_surface_readback()
 		rpcs3_web_direct_unmap_readback(m_surface_readback.buffer);
 		m_surface_readback = {};
 	}
+}
+
+bool WebGPUDirectGSRender::load_color_surface(gpu_surface& surface, rsx::surface_raster_type raster_type)
+{
+	if (!surface.texture || surface.depth || raster_type != rsx::surface_raster_type::linear ||
+		(surface.format != WGPUTextureFormat_BGRA8Unorm && surface.format != WGPUTextureFormat_RGBA8Unorm) ||
+		(surface.host_format != rsx::webgpu::host_format_bgra8 && surface.host_format != rsx::webgpu::host_format_rgba8) ||
+		surface.samples_x != 1 || surface.samples_y != 1 || surface.width != surface.surface_width ||
+		surface.height != surface.surface_height || !surface.width || !surface.height)
+		return false;
+
+	const u32 row_bytes = surface.width * 4u;
+	const u64 source_bytes = (surface.height - 1ull) * surface.pitch + row_bytes;
+	if (surface.pitch < row_bytes || source_bytes >= umax || surface.address + source_bytes > (1ull << 32) ||
+		!vm::check_addr(surface.address, vm::page_readable, static_cast<u32>(source_bytes)) ||
+		get_tiled_memory_region(utils::address_range32::start_length(surface.address, static_cast<u32>(source_bytes))))
+		return false;
+
+	const usz bytes = usz{row_bytes} * surface.height;
+	const auto* pixels = vm::get_super_ptr<const u8>(surface.address);
+	m_decode_staging.resize(bytes);
+	for (u32 row = 0; row < surface.height; ++row)
+	{
+		copy_swapped_pixels(m_decode_staging.data() + usz{row} * row_bytes,
+			pixels + usz{row} * surface.pitch, surface.width);
+	}
+
+	// Queue uploads precede pending command buffers unless the older commands
+	// are submitted first.
+	if (m_encoder)
+		submit_commands();
+	const WGPUTexelCopyTextureInfo texture{surface.texture, 0, {0, 0, 0}, WGPUTextureAspect_All};
+	const WGPUTexelCopyBufferLayout layout{0, row_bytes, surface.height};
+	const WGPUExtent3D extent{surface.width, surface.height, 1};
+	wgpuQueueWriteTexture(m_queue, &texture, m_decode_staging.data(), bytes, &layout, &extent);
+	surface.write_seq = ++m_surface_write_seq;
+	m_stats.texture_uploads++;
+	if (++m_stats.surface_uploads == 1)
+		rsx_log.notice("WebGPU direct: loaded guest color buffer (%ux%u)", surface.width, surface.height);
+	return true;
 }
 
 bool WebGPUDirectGSRender::scaled_image_from_memory(const rsx::blit_src_info& src, const rsx::blit_dst_info& dst, bool)
@@ -1542,6 +1594,11 @@ void WebGPUDirectGSRender::apply_surface_ops()
 			break;
 		}
 		case rsx::webgpu::surface_op_kind::load_memory:
+#ifdef RPCS3_WEB_JSPI
+			if (auto surface = surface_by_id(op.id);
+				surface && load_color_surface(*surface, static_cast<rsx::surface_raster_type>(op.raster_type)))
+				break;
+#endif
 			m_stats.unsupported++;
 			break;
 		default:

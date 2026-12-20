@@ -134,6 +134,7 @@ function parseArgs(argv) {
       }
     }
     else if (a === "--packet-webgpu") opts.directRenderer = false;
+    else if (a === "--read-color-buffers") opts.readColorBuffers = true;
     else if (a === "--png" && argv[i + 1]) opts.pngPath = path.resolve(argv[++i]);
     else if (a === "--json" && argv[i + 1]) opts.jsonPath = path.resolve(argv[++i]);
     else if (a === "--opfs" && argv[i + 1]) opts.opfsDir = path.resolve(argv[++i]);
@@ -212,6 +213,8 @@ function parseArgs(argv) {
     throw new Error("Specify one of --fixture <rel>, --elf <file>, or --path </opfs/...>");
   }
   opts.directRenderer ??= opts.jspi && opts.strictAot && opts.completion === "frame" && opts.renderer === "webgpu" && !opts.pngPath;
+  if (opts.readColorBuffers && !opts.directRenderer)
+    throw new Error("--read-color-buffers requires direct WebGPU");
   if (opts.presentationHashFrame !== undefined && (!opts.directRenderer || !Number.isInteger(opts.presentationHashFrame) ||
     opts.presentationHashFrame < 1 || opts.presentationHashFrame > opts.frames)) {
     throw new Error("--presentation-hash-frame requires a direct WebGPU frame within the replay window");
@@ -591,6 +594,7 @@ async function main() {
       frameTiming: opts.frameTiming === "detailed" ? true : opts.frameTiming,
       capture: opts.presentationHashFrame ? { hashFrame: opts.presentationHashFrame } : undefined,
       gpuCanvas: opts.directRenderer ? { width: opts.width, height: opts.height, headless: true } : undefined,
+      readColorBuffers: opts.readColorBuffers,
       autoRecomp: opts.autoRecomp,
       spuLlvmWorkers: opts.workers,
       pthreadPoolSize: opts.pthreadPoolSize,
@@ -775,6 +779,7 @@ async function main() {
         strictAot: bundleOptions.strictAot,
         clockScale: bundleOptions.clockScale ?? null,
         directRenderer: opts.directRenderer,
+        readColorBuffers: opts.readColorBuffers,
         directSubmitDraws: bundleOptions.directSubmitDraws ?? 0,
         accurateSpuDma: bundleOptions.accurateSpuDma ?? null,
         spuMlaaMode: lastFrameResult.spuAotTable?.mlaaMode ?? null,

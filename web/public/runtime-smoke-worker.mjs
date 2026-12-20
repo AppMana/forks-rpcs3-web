@@ -1083,9 +1083,16 @@ scope.addEventListener("message", async (event) => {
     }
     module.ccall("rpcs3_web_set_null_renderer", null, ["number"], [event.data.renderer === "null" ? 1 : 0]);
     bootStartedAt = performance.now();
+    if (event.data.readColorBuffers && !event.data.directRenderer) {
+      throw new Error("Guest color-buffer loading requires direct WebGPU");
+    }
     if (event.data.directRenderer) {
       // Direct WebGPU backend: the RSX thread's pool worker owns the device and the presentation canvas
       module.ccall("rpcs3_web_set_direct_renderer", null, ["number"], [1]);
+      if (event.data.readColorBuffers && !module._rpcs3_web_set_direct_read_color_buffers) {
+        throw new Error("This core does not support guest color-buffer loading");
+      }
+      module._rpcs3_web_set_direct_read_color_buffers?.(event.data.readColorBuffers ? 1 : 0);
       const flagAddress = module.ccall("rpcs3_web_rsx_spawn_flag_address", "number", [], []) >>> 0;
       module.rpcs3OnPresent = (data) => scope.postMessage({ type: "runtime-present", frame: data.frame, bitmap: data.rpcs3Present }, [data.rpcs3Present]);
       module.rpcs3OnCapture = (data) => scope.postMessage({ type: "runtime-capture", frame: data.frame, bitmap: data.rpcs3Capture }, [data.rpcs3Capture]);

@@ -262,7 +262,7 @@ namespace rsx::webgpu
 		std::uint32_t dst_y2 = 0;
 		std::uint32_t filter_linear = 0;
 		std::uint32_t rsx_format = 0;
-		std::uint32_t reserved = 0;
+		std::uint32_t raster_type = 0;  // guest raster layout for load_memory
 	};
 
 	static_assert(sizeof(surface_op) == 96);
