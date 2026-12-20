@@ -48,7 +48,7 @@ bool spursKernelEntry(spu_thread& spu);
 //
 static bool spursSysServiceEntry(spu_thread& spu);
 // TODO: Exit
-static void spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt);
+static bool spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt);
 static void spursSysServiceMain(spu_thread& spu, u32 pollStatus);
 static void spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt);
 static void spursSysServiceActivateWorkload(spu_thread& spu, SpursKernelContext* ctxt);
@@ -763,32 +763,19 @@ bool spursSysServiceEntry(spu_thread& spu)
 }
 
 // Wait for an external event or exit the SPURS thread group if no workloads can be scheduled
-void spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt)
+bool spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt)
 {
-	bool shouldExit;
+	constexpr u32 scratch = 0x100;
+	const auto spurs = spu._ptr<CellSpurs>(scratch);
+	const u32 spu_bit = 1u << ctxt->spuNum;
 
 	while (true)
 	{
-		const auto spurs = spu._ptr<CellSpurs>(0x100);
-		//vm::reservation_acquire(ctxt->spurs.addr());
-
-		// Find the number of SPUs that are idling in this SPURS instance
-		u32 nIdlingSpus = 0;
-		for (u32 i = 0; i < 8; i++)
-		{
-			if (spurs->spuIdling & (1 << i))
-			{
-				nIdlingSpus++;
-			}
-		}
-
-		const bool allSpusIdle = nIdlingSpus == spurs->nSpus;
-		const bool exitIfNoWork = spurs->flags1 & SF1_EXIT_IF_NO_WORK ? true : false;
-		shouldExit = allSpusIdle && exitIfNoWork;
+		spursDma(spu, MFC_GETLLAR_CMD, ctxt->spurs.addr(), scratch, 128, 0);
 
 		// Check if any workloads can be scheduled
 		bool foundReadyWorkload = false;
-		if (spurs->sysSrvMessage & (1 << ctxt->spuNum))
+		if (spurs->sysSrvMessage & spu_bit)
 		{
 			foundReadyWorkload = true;
 		}
@@ -840,33 +827,37 @@ void spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt)
 			}
 		}
 
-		const bool spuIdling = spurs->spuIdling & (1 << ctxt->spuNum) ? true : false;
-		if (foundReadyWorkload && shouldExit == false)
+		const u8 idling = spurs->spuIdling;
+		const u8 next_idling = foundReadyWorkload ? idling & ~spu_bit : idling | spu_bit;
+		if (next_idling != idling)
 		{
-			spurs->spuIdling &= ~(1 << ctxt->spuNum);
-		}
-		else
-		{
-			spurs->spuIdling |= 1 << ctxt->spuNum;
+			spurs->spuIdling = next_idling;
+			if (!spursDma(spu, MFC_PUTLLC_CMD, ctxt->spurs.addr(), scratch, 128, 0))
+				continue;
 		}
 
-		// If all SPUs are idling and the exit_if_no_work flag is set then the SPU thread group must exit. Otherwise wait for external events.
-		if (spuIdling && shouldExit == false && foundReadyWorkload == false)
-		{
-			// The system service blocks by making a reservation and waiting on the lock line reservation lost event.
-			thread_ctrl::wait_for(1000);
+		if (foundReadyWorkload)
+			return true;
+
+		// A successful PUTLLC consumes the reservation. Recheck readiness after
+		// reacquiring it so a notification during the idle transition cannot be lost.
+		if (next_idling != idling)
 			continue;
-		}
 
-		//if (vm::reservation_update(vm::cast(ctxt->spurs.addr()), spu._ptr<void>(0x100), 128) && (shouldExit || foundReadyWorkload))
+		if ((spurs->flags1 & SF1_EXIT_IF_NO_WORK) && std::popcount(idling) == spurs->nSpus)
 		{
-			break;
+			sys_spu_thread_group_exit(spu, 0);
+			return false;
 		}
-	}
 
-	if (shouldExit)
-	{
-		// TODO: exit spu thread group
+		const u32 previous_mask = static_cast<u32>(spu.get_ch_value(SPU_RdEventMask));
+		spu.set_ch_value(SPU_WrEventMask, SPU_EVENT_LR);
+		const s64 events = spu.get_ch_value(SPU_RdEventStat);
+		if (events >= 0)
+			spu.set_ch_value(SPU_WrEventAck, SPU_EVENT_LR);
+		spu.set_ch_value(SPU_WrEventMask, previous_mask);
+		if (events < 0)
+			return false;
 	}
 }
 
@@ -964,7 +955,8 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 		pkt.data.service.incident = CELL_SPURS_TRACE_SERVICE_WAIT;
 		cellSpursModulePutTrace(&pkt, ctxt->dmaTagId);
 
-		spursSysServiceIdleHandler(spu, ctxt);
+		if (!spursSysServiceIdleHandler(spu, ctxt))
+			return;
 
 		goto poll;
 	}
