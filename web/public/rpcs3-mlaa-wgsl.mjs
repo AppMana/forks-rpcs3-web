@@ -486,21 +486,24 @@ ${MLAA_BLEND_KERNEL_WGSL}
 override jobRows: u32 = 0u;
 override seamColumns: u32 = 0u;
 override separateSeamOwners: bool = false;
+override blendWorkgroupSize: u32 = 64u;
 var<workgroup> stripParams: vec3u;
 var<workgroup> sourceQuad: array<u32, 4>;
 var<workgroup> seamCount: u32;
 
-// A single workgroup orders cross-column reads. Each lane always owns the
-// same columns, so primary spans and private halo writes need no barriers.
-@compute @workgroup_size(64)
-fn blendSpanBatch(@builtin(local_invocation_index) lane: u32) {
+// Primary spans only read their own column. Secondary spans reuse the
+// matching lane of a source quad, so columns with different residues
+// modulo four can run in separate workgroups.
+@compute @workgroup_size(blendWorkgroupSize)
+fn blendSpanBatch(@builtin(local_invocation_index) localLane: u32, @builtin(workgroup_id) group: vec3u) {
+  let lane = localLane * (64u / blendWorkgroupSize) + group.x;
   let stripCount = arrayLength(&primaryParams);
   let primaryCapacity = arrayLength(&primary) / stripCount;
   let secondaryCapacity = arrayLength(&secondary) / stripCount;
   for (var strip = 0u; strip < stripCount; strip++) {
     let seam = seamColumns != 0u && strip + 1u < stripCount && (strip + 1u) % max(seamColumns, 1u) == 0u;
     let seamIndex = strip / max(seamColumns, 1u);
-    if (lane == 0u) {
+    if (localLane == 0u) {
       stripParams = vec3u(primaryParams[strip], secondaryParams[strip].y);
       seamCount = 0u;
       if (seam && separateSeamOwners) { seamCount = seamParams[seamIndex].y; }
@@ -1016,7 +1019,7 @@ export async function createMlaaSpuPairExportPass(device, { listsPerState = 1, l
 }
 
 export async function createMlaaSpanBlendBatch(device, { pixelRowStride = 0, pixelColumnStride = 1, jobRows = 0, tileColumns = 0,
-  seamBuffers } = {}) {
+  seamBuffers, partitionBlend = false } = {}) {
   if (![pixelRowStride, pixelColumnStride].every(Number.isSafeInteger) || pixelRowStride < 0 || pixelColumnStride < 1) {
     throw new RangeError("MLAA blend strides must be valid word counts");
   }
@@ -1032,7 +1035,7 @@ export async function createMlaaSpanBlendBatch(device, { pixelRowStride = 0, pix
         module: device.createShaderModule({ code: MLAA_BLEND_SPAN_BATCH_WGSL }),
         entryPoint: "blendSpanBatch",
         constants: { pixelRowStride, pixelColumnStride, jobRows, seamColumns: pixelRowStride === 1 ? tileColumns : 0,
-          separateSeamOwners: Number(Boolean(seamBuffers)) },
+          separateSeamOwners: Number(Boolean(seamBuffers)), blendWorkgroupSize: partitionBlend ? 16 : 64 },
       },
     }),
   ]);
@@ -1050,7 +1053,8 @@ export async function createMlaaSpanBlendBatch(device, { pixelRowStride = 0, pix
     }
     compact(encoder, buffers);
     encodeMlaaPass(device, encoder, blend, [pixels, primary, secondary, primaryParams, secondaryParams,
-      seamBuffers?.primary ?? primary, seamBuffers?.params ?? primaryParams, seamHaloOrder ?? primaryParams], [1]);
+      seamBuffers?.primary ?? primary, seamBuffers?.params ?? primaryParams, seamHaloOrder ?? primaryParams],
+      [partitionBlend ? 4 : 1]);
   };
 }
 
@@ -1311,6 +1315,7 @@ fn preparePairNeighbors(@builtin(global_invocation_id) id: vec3u) {
 
 export async function createMlaaFramebufferPass(device, { width, height, kernels, directions, bufferUsage = globalThis.GPUBufferUsage,
   edgeThreshold, edgeThresholdScale, outputAlpha, classifyBeforeBlend = false, sharedEdges = true, refreshStripColors = true,
+  partitionBlend = true,
   publishedSeamHalos = 0,
   hleRunScan = kernels.parallelPair?.preparedPairNeighbors === true && directions.every(direction => direction.arguments.pairBatch) }) {
   if (!directions.length || directions.some(({ width }) => !Number.isSafeInteger(width) || width < 4 || width % 4 !== 0)) {
@@ -1331,7 +1336,7 @@ export async function createMlaaFramebufferPass(device, { width, height, kernels
     needsSerialPairing && createMlaaSpuLeafPass(device, kernels.pair),
   ]);
   const classifier = sharedEdges && await createMlaaFrameClassifier(device, { width, height, edgeThreshold, edgeThresholdScale, bufferUsage });
-  const blends = await Promise.all(directions.map(direction => createMlaaSpanBlendBatch(device, direction)));
+  const blends = await Promise.all(directions.map(direction => createMlaaSpanBlendBatch(device, { ...direction, partitionBlend })));
   const pairShader = serialDirections.length < directions.length &&
     device.createShaderModule({ code: kernels.parallelPair.wgsl });
   const pairPipeline = constants => device.createComputePipelineAsync({

@@ -565,6 +565,7 @@ test("the offline MLAA framebuffer pass runs from texture import to writeback", 
     assert.ok(Number.isInteger(publishedSeamHalos) && publishedSeamHalos >= 0 && publishedSeamHalos <= 0xffffffff);
     const passOptions = { ...size, kernels, directions, bufferUsage,
       refreshStripColors: process.env.RPCS3_TEST_MLAA_REFRESH_STRIP_COLORS !== "0",
+      partitionBlend: process.env.RPCS3_TEST_MLAA_PARTITION_BLEND !== "0",
       hleRunScan: process.env.RPCS3_TEST_MLAA_HLE_RUN_SCAN === undefined ? undefined : process.env.RPCS3_TEST_MLAA_HLE_RUN_SCAN === "1",
       classifyBeforeBlend: process.env.RPCS3_TEST_MLAA_CLASSIFY_BEFORE_BLEND === "1",
       sharedEdges,
@@ -1938,6 +1939,8 @@ test("batched compaction and blending preserve strip order on a shared row", asy
     const reversed = await render([[second], [first]]);
     assert.notDeepEqual(sequential, reversed, "the shared row makes strip order observable");
     assert.deepEqual(await render([[first, second]]), sequential);
+    const partitioned = await createMlaaSpanBlendBatch(device, { partitionBlend: true });
+    assert.deepEqual(await render([[first, second]], partitioned), sequential);
     const split = await createMlaaSpanBlendBatch(device, { jobRows: 1 });
     const protectedHalo = await render([[first, second]], split);
     assert.notDeepEqual(sequential.subarray(0, width), input.subarray(0, width));
@@ -1955,9 +1958,11 @@ test("batched compaction and blending preserve strip order on a shared row", asy
     const changed = await render([[first]], encode, widePair, changedSource);
     assert.notEqual(wide[7], input[7]);
     assert.deepEqual(changed.subarray(0, width), wide.subarray(0, width), "the secondary span reuses the first source quad");
+    assert.deepEqual(await render([[first]], partitioned, widePair, changedSource), changed);
     const partialPair = [0x0008001c, 0xffffffff, 0x80008000, 0];
     const partial = await render([[first]], encode, partialPair);
     const changedPartial = await render([[first]], encode, partialPair, changedSource);
+    assert.deepEqual(await render([[first]], partitioned, partialPair, changedSource), changedPartial);
     assert.notEqual(changedPartial[5], partial[5], "a lane before the span start reads its current source pixel");
     assert.equal(changedPartial[7], partial[7], "an active first-quad lane reuses its source pixel");
     const reversedPair = [0xffff001c, 0x0010ffff, 0x00004000, 0x40000000];
@@ -1979,6 +1984,10 @@ test("batched compaction and blending preserve strip order on a shared row", asy
     const expected = owner.map((pixel, index) => index % 3 === 0 ? replayed[index] : pixel);
     assert.notDeepEqual(expected, owner, "the neighboring tile's published color changes the seam");
     assert.deepEqual(await render(tile, seam, seamPair, columns), expected);
+    const partitionedSeam = await createMlaaSpanBlendBatch(device, {
+      pixelRowStride: 1, pixelColumnStride: 3, tileColumns: 1, partitionBlend: true,
+    });
+    assert.deepEqual(await render(tile, partitionedSeam, seamPair, columns), expected);
   } finally {
     device.destroy();
   }
