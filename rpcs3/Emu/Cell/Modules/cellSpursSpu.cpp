@@ -271,10 +271,13 @@ bool spursKernel1SelectWorkload(spu_thread& spu)
 	u32 wklSelectedId;
 	u32 pollStatus;
 
-	//vm::reservation_op(vm::cast(ctxt->spurs.addr()), 128, [&]()
+	static_assert(offsetof(CellSpurs, wklState1) == sizeof(spurs_wkl_contention_op));
+	const u32 addr = vm::cast(ctxt->spurs.addr());
+	const auto line = vm::ptr<spurs_wkl_contention_op>::make(addr);
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_contention_op& state)
 	{
-		// lock the first 0x80 bytes of spurs
-		auto spurs = ctxt->spurs.get_ptr();
+		// The selection transaction only accesses the scheduling line.
+		const auto spurs = vm::get_super_ptr<CellSpurs>(addr);
 
 		// Calculate the contention (number of SPUs used) for each workload
 		u8 contention[CELL_SPURS_MAX_WORKLOAD];
@@ -433,8 +436,8 @@ bool spursKernel1SelectWorkload(spu_thread& spu)
 			}
 		}
 
-		std::memcpy(ctxt, spurs, 128);
-	}//);
+		std::memcpy(ctxt->tempArea, &state, sizeof(state));
+	});
 
 	u64 result = u64{wklSelectedId} << 32;
 	result |= pollStatus;
@@ -455,10 +458,11 @@ bool spursKernel2SelectWorkload(spu_thread& spu)
 	u32 wklSelectedId;
 	u32 pollStatus;
 
-	//vm::reservation_op(vm::cast(ctxt->spurs.addr()), 128, [&]()
+	const u32 addr = vm::cast(ctxt->spurs.addr());
+	const auto line = vm::ptr<spurs_wkl_contention_op>::make(addr);
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_contention_op& state)
 	{
-		// lock the first 0x80 bytes of spurs
-		auto spurs = ctxt->spurs.get_ptr();
+		const auto spurs = vm::get_super_ptr<CellSpurs>(addr);
 
 		// Calculate the contention (number of SPUs used) for each workload
 		u8 contention[CELL_SPURS_MAX_WORKLOAD2];
@@ -606,8 +610,8 @@ bool spursKernel2SelectWorkload(spu_thread& spu)
 			}
 		}
 
-		std::memcpy(ctxt, spurs, 128);
-	}//);
+		std::memcpy(ctxt->tempArea, &state, sizeof(state));
+	});
 
 	u64 result = u64{wklSelectedId} << 32;
 	result |= pollStatus;
