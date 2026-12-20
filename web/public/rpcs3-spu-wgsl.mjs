@@ -1274,15 +1274,49 @@ struct PairJob {
 }
 `;
 
+// Pair candidates carry a byte offset in the upper half and a run distance in
+// the lower half of the orientation-selected word. Walk the distance row until it
+// reaches that distance, then start at the next candidate's byte offset.
+const MLAA_PAIR_SCAN_WGSL = /* wgsl */ `
+fn advanceMlaaPairScan(distanceOffset: u32, candidateOffset: u32, row: u32, list: u32, word: u32) -> vec2u {
+  let run = spu_lqd(row + distanceOffset)[(distanceOffset >> 2u) & 3u] & 0xffffu;
+  let candidate = spu_lqd(list + candidateOffset)[word];
+  if (run != (candidate & 0xffffu)) {
+    return vec2u(distanceOffset + 4u, candidateOffset);
+  }
+  let nextCandidate = candidateOffset + 16u;
+  return vec2u(spu_lqd(list + nextCandidate)[word] >> 16u, nextCandidate);
+}
+
+// Each candidate can search independently from its encoded byte offset.
+// A zero result means the distance was absent within the iteration budget.
+fn findMlaaPairRun(row: u32, start: u32, distance: u32, budget: u32) -> u32 {
+  let lanes = vec4u(0u, 1u, 2u, 3u);
+  for (var step = 0u; step < budget;) {
+    let offset = start + step * 4u;
+    let first = (offset >> 2u) & 3u;
+    let count = min(4u - first, budget - step);
+    let runs = spu_lqd(row + offset) & vec4u(0xffffu);
+    let hits = (runs == vec4u(distance)) & (lanes >= vec4u(first)) & (lanes < vec4u(first + count));
+    let mask = u32(hits.x) | (u32(hits.y) << 1u) | (u32(hits.z) << 2u) | (u32(hits.w) << 3u);
+    if (mask != 0u) { return step + firstTrailingBit(mask) - first + 1u; }
+    step += count;
+  }
+  return 0u;
+}
+
+`;
+
 // Each MLAA pairing call reads the strip's distances and candidate list and
 // writes only its own packed pair records. Detach that output so the four
 // calls can run concurrently on a read-only strip local store.
 export function compileMlaaParallelPairingToWgsl(lsWords, {
-  workgroupSize = 32, collapseSelfLoops = true, diagnostics = false,
+  workgroupSize = 32, collapseSelfLoops = true, diagnostics = false, traceScan = false,
 } = {}) {
   if (!Number.isInteger(workgroupSize) || workgroupSize < 1 || workgroupSize > 256) {
     throw new RangeError("MLAA pairing workgroup size must be an integer from 1 to 256");
   }
+  if (traceScan && (diagnostics || !collapseSelfLoops)) throw new Error("Scan tracing requires collapsed loops without job diagnostics");
   const entryPc = 0x8610;
   const { helperSource, blocks, blockCount } = liftSpuLeafBlocks(entryPc, lsWords);
   const record = (status, blocks = "0u", count = "0u", pairs = "0u") =>
@@ -1290,13 +1324,42 @@ export function compileMlaaParallelPairingToWgsl(lsWords, {
   const cases = blocks.map(({ pc, fn, selfLoop }) => {
     if (!collapseSelfLoops || !selfLoop) return `      case ${u32Hex(pc)}: { ${fn}(); }`;
     // Keep the original block budget while staying in the static loop body.
+    const trace = traceScan && (pc === 0x8a70 || pc === 0x8ea8);
     return `      case ${u32Hex(pc)}: {
+        ${trace ? `let traceBase = index * 7u;
+        let entry = vec3u(pair_r13.x, pair_r52.x, pair_r56.x);
+        scanTrace[traceBase] = vec4u(entry, ${u32Hex(pc)});
+        scanTrace[traceBase + 1u] = pair_r33;
+        scanTrace[traceBase + 2u] = pair_r37;
+        scanTrace[traceBase + 3u] = pair_r39;
+        scanTrace[traceBase + 4u] = pair_r40;
+        let candidateWord = select(0u, 2u, job.output.x != 0u);
+        let shuffleOffset = candidateWord * 0x0404u;
+        let scalarAbi = all(pair_r33 == vec4u(0x80800001u + shuffleOffset)) && all(pair_r37 == vec4u(0xfffffff0u)) &&
+          all(pair_r39 == vec4u(0x80800203u)) && all(pair_r40 == vec4u(0x80800203u + shuffleOffset)) &&
+          ((pair_r4.x | pair_r7.x) & 15u) == 0u;
+        var scalarMismatches = 0u;
+        var scanSteps = 0u;
+        var scanMatches = 0u;` : ""}
         loop {
+          ${trace ? `let previousCandidate = pair_r52.x;
+          let previousDistance = pair_r13.x;
+          let scalar = advanceMlaaPairScan(pair_r13.x, pair_r52.x, pair_r4.x, pair_r7.x, candidateWord);
+          let aligned = (pair_r13.x & 3u) == 0u && (pair_r52.x & 15u) == 0u;` : ""}
           ${fn}();
+          ${trace ? `scanSteps += 1u;
+          if (pair_r52.x != previousCandidate) {
+            let capacity = arrayLength(&matchPositions) / arrayLength(&jobs);
+            if (scanMatches < capacity) { matchPositions[index * capacity + scanMatches] = previousDistance; }
+            scanMatches += 1u;
+          }
+          scalarMismatches += u32(!aligned || any(scalar != vec2u(pair_r13.x, pair_r52.x)));` : ""}
           if (pairStatus != 0u || pairPc != ${u32Hex(pc)} || pairPc == job.addresses.w) { break; }
           block += 1u;
           if (block >= 4096u) { ${record(16, "block", "candidateCount")}return; }
         }
+        ${trace ? `scanTrace[traceBase + 5u] = vec4u(pair_r13.x, pair_r52.x, scanSteps, scanMatches);
+        scanTrace[traceBase + 6u] = vec4u(u32(scalarAbi), scalarMismatches, 0u, 0u);` : ""}
       }`;
   }).join("\n");
   const registerPattern = /\bctx\.gpr\[(\d+)u\]/g;
@@ -1316,6 +1379,9 @@ ${MLAA_PAIR_JOB_WGSL}
 @group(0) @binding(2) var<storage, read_write> pairs: array<vec4u>;
 @group(0) @binding(3) var<storage, read_write> strips: array<vec4u>;
 @group(0) @binding(4) var<storage, read> jobOrder: array<u32>;
+${traceScan ? "@group(0) @binding(5) var<storage, read_write> scanTrace: array<vec4u>;" : ""}
+${traceScan ? "@group(0) @binding(6) var<storage, read_write> candidateSearches: array<vec2u>;" : ""}
+${traceScan ? "@group(0) @binding(7) var<storage, read_write> matchPositions: array<u32>;" : ""}
 ${diagnostics ? `
 @group(0) @binding(5) var<storage, read_write> pairJobDiagnostics: array<vec4u>;
 fn recordPairJob(index: u32, status: u32, blocks: u32, candidates: u32, pairs: u32) {
@@ -1340,6 +1406,23 @@ fn spu_lqd(address: u32) -> vec4u {
   return states[stripIndex].ls[(address & 0x3fff0u) >> 4u];
 }
 
+${traceScan ? MLAA_PAIR_SCAN_WGSL : ""}
+${traceScan ? `@compute @workgroup_size(32)
+fn mlaa_find_pair_runs(@builtin(global_invocation_id) id: vec3u) {
+  if (id.y >= arrayLength(&jobs)) { return; }
+  let stride = arrayLength(&candidateSearches) / arrayLength(&jobs);
+  let start = scanTrace[id.y * 7u];
+  let budget = start.z;
+  if (id.x >= min(budget, stride)) { return; }
+  let job = jobs[id.y];
+  stripIndex = id.y / (arrayLength(&jobs) / arrayLength(&states));
+  let word = select(0u, 2u, job.output.x != 0u);
+  let descriptor = (job.addresses.x + start.y) + id.x * 16u;
+  let candidate = spu_lqd(descriptor)[word];
+  let offset = select(candidate >> 16u, start.x, id.x == 0u);
+  let steps = findMlaaPairRun(job.distanceRows.y, offset, candidate & 0xffffu, budget);
+  candidateSearches[id.y * stride + id.x] = vec2u(offset, steps);
+}` : ""}
 fn spu_stqd(address: u32, value: vec4u) {
   let aligned = address & 0x3fff0u;
   let slot = (aligned - pairStart) / 16u;

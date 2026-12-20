@@ -1276,16 +1276,21 @@ for (const pc of [0x91b0, 0x93a0]) {
 test("one offline SPU dispatch pairs captured strips independently", { skip: !pairingCapture || !batchPairingCapture },
   t => compareSpuBatch(t, 0x8610, [pairingCapture, batchPairingCapture]));
 
-test("parallel pairing reproduces captured SPU descriptors for independent strips", { skip: !pairingCapture || !batchPairingCapture }, async () => {
+test("parallel pairing reproduces captured SPU descriptors for independent strips", { skip: !pairingCapture || !batchPairingCapture }, async t => {
   const captures = await Promise.all([pairingCapture, batchPairingCapture].map(async path => ({
     image: await readFile(path), registers: await readFile(`${path}.gpr`),
   })));
+  const traceScan = process.env.RPCS3_TEST_MLAA_TRACE_PAIR_SCAN === "1";
+  if (traceScan) {
+    // Use the same SDK rows and list with fewer iterations to exercise the short loop.
+    captures.push({ ...captures[0], scanCount: 2 }, { ...captures[0], scanCount: 3 });
+  }
   const lsSize = 0x40000;
   const stateWords = SPU_LEAF_STATE_BYTES / 4;
   const capacity = 640;
   const states = new Uint32Array(captures.length * stateWords);
   const jobs = new Uint32Array(captures.length * 12);
-  const expected = captures.map(({ image, registers }, index) => {
+  const expected = captures.map(({ image, registers, scanCount }, index) => {
     assert.equal(image.length, lsSize * 2);
     assert.equal(registers.length, 4096);
     const base = index * stateWords + 512;
@@ -1293,15 +1298,19 @@ test("parallel pairing reproduces captured SPU descriptors for independent strip
     const countAddress = 0x3ff00;
     const lane = (reg, word = 0) => registers.readUInt32LE(reg * 16 + (3 - word) * 4);
     for (let word = 0; word < 4; word++) states[base + countAddress / 4 + word] = lane(10, word);
+    if (scanCount) states[base + countAddress / 4] = (lane(10) & 0xff000000) | scanCount;
     const start = lane(8);
     const width = lane(11) / 4;
     assert.ok(Number.isInteger(width) && width > 0 && width <= 1280, "invalid guest pairing width");
     jobs.set([lane(3), lane(4), lane(5), lane(6), lane(7), start, countAddress, lane(0), lane(9), width, 0, width], index * 12);
+    if (scanCount) return undefined;
     const end = registers.readUInt32LE(2048 + 3 * 16 + 12);
     assert.ok(end >= start && (end - start) % 16 === 0 && end - start <= capacity * 16);
     return Uint32Array.from({ length: (end - start) / 4 }, (_, word) => image.readUInt32BE(lsSize + start + word * 4));
   });
-  const { wgsl, entryFnName, workgroupSize } = compileMlaaParallelPairingToWgsl(states.subarray(512, 512 + lsSize / 4));
+  const { wgsl, entryFnName, workgroupSize } = compileMlaaParallelPairingToWgsl(states.subarray(512, 512 + lsSize / 4), {
+    traceScan,
+  });
   const gpu = create(["backend=vulkan"]);
   const adapter = await gpu.requestAdapter();
   assert.ok(adapter);
@@ -1314,30 +1323,88 @@ test("parallel pairing reproduces captured SPU descriptors for independent strip
     const job = device.createBuffer({ size: jobs.byteLength, usage: STORAGE | COPY_DST });
     const pairs = device.createBuffer({ size: pairsBytes, usage: STORAGE | COPY_SRC });
     const strips = device.createBuffer({ size: stripsBytes, usage: STORAGE | COPY_SRC });
-    const readback = device.createBuffer({ size: pairsBytes + stripsBytes, usage: COPY_DST | MAP_READ });
+    const traceBytes = traceScan ? captures.length * 7 * 16 : 0;
+    const trace = traceBytes ? device.createBuffer({ size: traceBytes, usage: STORAGE | COPY_SRC }) : undefined;
+    const maxCandidates = Math.max(1, ...captures.map(({ registers, scanCount }) =>
+      scanCount ?? (registers.readUInt32LE(10 * 16 + 12) & 0xffffff)));
+    const searchStride = Math.ceil(Math.min(maxCandidates, 4096) / 32) * 32;
+    const searchBytes = trace ? searchStride * captures.length * 8 : 0;
+    const searches = searchBytes ? device.createBuffer({ size: searchBytes, usage: STORAGE | COPY_SRC }) : undefined;
+    const matchBytes = searchBytes / 2;
+    const matches = matchBytes ? device.createBuffer({ size: matchBytes, usage: STORAGE | COPY_SRC }) : undefined;
+    const readback = device.createBuffer({ size: pairsBytes + stripsBytes + traceBytes + searchBytes + matchBytes, usage: COPY_DST | MAP_READ });
     device.queue.writeBuffer(state, 0, states);
     device.queue.writeBuffer(job, 0, jobs);
-    const pipeline = await device.createComputePipelineAsync({ layout: "auto", compute: {
-      module: device.createShaderModule({ code: wgsl }), entryPoint: entryFnName,
-    } });
+    const module = device.createShaderModule({ code: wgsl });
+    const pipeline = await device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint: entryFnName } });
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginComputePass();
     pass.setPipeline(pipeline);
-    pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries:
-      [state, job, pairs, strips, job].map((buffer, binding) => ({ binding, resource: { buffer } })),
-    }));
+    const bindings = [state, job, pairs, strips, job].map((buffer, binding) => ({ binding, resource: { buffer } }));
+    if (trace) bindings.push({ binding: 5, resource: { buffer: trace } }, { binding: 7, resource: { buffer: matches } });
+    pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: bindings }));
     pass.dispatchWorkgroups(Math.ceil(captures.length / workgroupSize));
     pass.end();
+    if (searches) {
+      const search = await device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint: "mlaa_find_pair_runs" } });
+      const searchPass = encoder.beginComputePass();
+      searchPass.setPipeline(search);
+      searchPass.setBindGroup(0, device.createBindGroup({ layout: search.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: { buffer: state } }, { binding: 1, resource: { buffer: job } },
+        { binding: 5, resource: { buffer: trace } }, { binding: 6, resource: { buffer: searches } },
+      ] }));
+      searchPass.dispatchWorkgroups(searchStride / 32, captures.length);
+      searchPass.end();
+    }
     encoder.copyBufferToBuffer(pairs, 0, readback, 0, pairsBytes);
     encoder.copyBufferToBuffer(strips, 0, readback, pairsBytes, stripsBytes);
+    if (trace) encoder.copyBufferToBuffer(trace, 0, readback, pairsBytes + stripsBytes, traceBytes);
+    if (searches) encoder.copyBufferToBuffer(searches, 0, readback, pairsBytes + stripsBytes + traceBytes, searchBytes);
+    if (matches) encoder.copyBufferToBuffer(matches, 0, readback, pairsBytes + stripsBytes + traceBytes + searchBytes, matchBytes);
     device.queue.submit([encoder.finish()]);
     await readback.mapAsync(globals.GPUMapMode.READ);
     const actual = new Uint32Array(readback.getMappedRange());
+    const scanLoops = new Set();
     for (const [index, descriptors] of expected.entries()) {
-      assert.equal(actual[pairsBytes / 4 + index * 4 + 1], descriptors.length / 4, `strip ${index} count`);
-      const start = index * capacity * 4;
-      assert.deepEqual(actual.subarray(start, start + descriptors.length), descriptors, `strip ${index} descriptors`);
+      if (descriptors) {
+        assert.equal(actual[pairsBytes / 4 + index * 4 + 1], descriptors.length / 4, `strip ${index} count`);
+        const start = index * capacity * 4;
+        assert.deepEqual(actual.subarray(start, start + descriptors.length), descriptors, `strip ${index} descriptors`);
+      }
+      if (trace) {
+        const offset = (pairsBytes + stripsBytes) / 4 + index * 28;
+        const scan = actual.subarray(offset, offset + 28);
+        if (scan[3]) {
+          scanLoops.add(scan[3]);
+          t.diagnostic(`Pair scan ${index}, loop 0x${scan[3].toString(16)}, ${scan[22]} steps, ${scan[23]} advances, ${scan[25]} mismatches`);
+          assert.equal(scan[24], 1, `strip ${index} candidate ABI, masks ${Array.from(scan.subarray(4, 20), value => value.toString(16)).join(" ")}`);
+          assert.equal(scan[25], 0, `strip ${index} scalar cursor after each step`);
+          assert.equal(scan[22], scan[2], `strip ${index} loop consumes its entry budget`);
+          assert.ok(scan[2] <= searchStride, `strip ${index} search covers the loop budget`);
+          const candidates = (pairsBytes + stripsBytes + traceBytes) / 4 + index * searchStride * 2;
+          const guestMatches = (pairsBytes + stripsBytes + traceBytes + searchBytes) / 4 + index * searchStride;
+          let remaining = scan[2];
+          let advances = 0;
+          let nextDistance = scan[0];
+          while (remaining) {
+            const start = actual[candidates + advances * 2];
+            const steps = actual[candidates + advances * 2 + 1];
+            if (steps === 0 || steps > remaining) {
+              nextDistance = start + remaining * 4;
+              break;
+            }
+            assert.equal(start + (steps - 1) * 4, actual[guestMatches + advances], `strip ${index} match ${advances} position`);
+            remaining -= steps;
+            advances++;
+            nextDistance = captures[index].image.readUInt16BE((jobs[index * 12 + 4] + scan[1] +
+              advances * 16 + (jobs[index * 12 + 8] ? 8 : 0)) & 0x3ffff);
+          }
+          assert.equal(advances, scan[23], `strip ${index} parallel search match count`);
+          assert.equal(nextDistance, scan[20], `strip ${index} parallel search final distance cursor`);
+        } else t.diagnostic(`Pair scan ${index} used a path without an inner loop`);
+      }
     }
+    if (traceScan) assert.ok(scanLoops.has(0x8ea8), "limited counts exercise the short scan loop");
   } finally {
     device.destroy();
   }

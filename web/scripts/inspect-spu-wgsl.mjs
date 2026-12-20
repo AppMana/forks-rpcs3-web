@@ -3,13 +3,20 @@ import { readFile, writeFile } from "node:fs/promises";
 import { compileSpuBlockToWgsl, compileSpuLeafToWgsl, compileSpuRegionToWgsl, spuWgslDirectTargets, spuWgslEntryPrefixLength } from "../public/rpcs3-spu-wgsl.mjs";
 
 const [imagePath, ...options] = process.argv.slice(2);
-if (options.length === 1 && options[0] === "--pair-effects") {
+if (options.length === 1 && ["--pair-effects", "--pairing-abi"].includes(options[0])) {
   const localStoreSize = 0x40000;
   const [capture, registers] = await Promise.all([readFile(imagePath), readFile(`${imagePath}.gpr`)]);
   if (capture.length !== localStoreSize * 2 || registers.length !== 4096) {
     throw new Error("expected paired SPU local-store and GPR captures");
   }
   const registerSize = 16;
+  const entryLane = reg => registers.readUInt32LE(reg * registerSize + 12);
+  if (options[0] === "--pairing-abi") {
+    console.log(JSON.stringify({
+      recordOffset: entryLane(8), orientation: entryLane(9), candidates: entryLane(10) & 0xffffff, width: entryLane(11) / 4,
+    }));
+    process.exit(0);
+  }
   const registerCount = 128;
   const changedRegisters = [];
   for (let reg = 0; reg < registerCount; reg++) {
@@ -26,7 +33,7 @@ if (options.length === 1 && options[0] === "--pair-effects") {
     if (last?.end === byte) last.end += 4;
     else changedLocalStore.push({ start: byte, end: byte + 4 });
   }
-  const entryLanes = Array.from({ length: 8 }, (_, reg) => registers.readUInt32LE(reg * registerSize + 12));
+  const entryLanes = Array.from({ length: 8 }, (_, reg) => entryLane(reg));
   console.log(JSON.stringify({ entryLanes, changedRegisters, changedLocalStore }));
   process.exit(0);
 }
@@ -59,7 +66,7 @@ if (!imagePath || !addresses.length || ((batched || skipCompleted || validate) &
   (regionCatalogPath && (instructions || leaf || cfg || stores || loopLiveness || recurrenceOption || range)) ||
   recurrenceRegisters.some(register => !Number.isInteger(register) || register < 0 || register > 127) ||
   addresses.some(pc => !Number.isInteger(pc) || pc < 0 || pc >= localStoreBytes || pc % 4)) {
-  throw new Error("usage: inspect-spu-wgsl.mjs LOCAL_STORE [--region-catalog=PATH | --leaf [--batch] [--skip-completed] [--validate-webgpu] [--output=SHADER.wgsl] | --stores | --cfg | --loop-liveness | --loop-recurrences[=REG,...] | --loop-slice=REG,... | --instructions [--end=PC]] PC [PC ...], or PAIRED_CALL [--entry-image=PATH | --pair-effects]");
+  throw new Error("usage: inspect-spu-wgsl.mjs LOCAL_STORE [--region-catalog=PATH | --leaf [--batch] [--skip-completed] [--validate-webgpu] [--output=SHADER.wgsl] | --stores | --cfg | --loop-liveness | --loop-recurrences[=REG,...] | --loop-slice=REG,... | --instructions [--end=PC]] PC [PC ...], or PAIRED_CALL [--entry-image=PATH | --pair-effects | --pairing-abi]");
 }
 
 function registerEffects(body, returns) {
