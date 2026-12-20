@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 const [target, directory, config] = process.argv.slice(2);
 if (!target || !directory || !config) throw new Error("usage: run-native-performance.mjs target output-directory config.yml");
 // RPCS3_NATIVE_SPU_DMA_PROBE=PC:OFFSET samples a completed GET's local-store word.
+// RPCS3_NATIVE_SPU_DMA_PROBE=put:PC:OFFSET samples a completed PUT's local-store word.
 // RPCS3_NATIVE_SPU_DMA_PROBE=ea:ADDRESS samples both DMA directions at a guest address.
 // RPCS3_NATIVE_SPU_DMA_PROBE_START_FLIP=N arms the native DMA probe after flip N.
 // RPCS3_NATIVE_SPU_DMA_PROBE_CODE=LS_OFFSET:WORD_PAIR requires two adjacent big-endian instruction words.

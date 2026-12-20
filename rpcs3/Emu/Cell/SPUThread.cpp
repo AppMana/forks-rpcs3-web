@@ -5136,6 +5136,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			u32 first_flip = 0;
 			u32 code_offset = umax;
 			u64 code = 0;
+			bool watch_put = false;
 		} result;
 		if (const char* setting = std::getenv("RPCS3_NATIVE_SPU_DMA_PROBE"))
 		{
@@ -5143,11 +5144,16 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			char extra;
 			if (std::sscanf(setting, "ea:%x%c", &ea, &extra) == 1 && ea % 4 == 0)
 				result.ea = ea;
-			else if (std::sscanf(setting, "%x:%x%c", &pc, &offset, &extra) == 2 &&
-				pc < SPU_LS_SIZE && offset < SPU_LS_SIZE && (pc | offset) % 4 == 0)
+			else
 			{
-				result.pc = pc;
-				result.offset = offset;
+				const bool watch_put = std::strncmp(setting, "put:", 4) == 0;
+				if (std::sscanf(setting + (watch_put ? 4 : 0), "%x:%x%c", &pc, &offset, &extra) == 2 &&
+					pc < SPU_LS_SIZE && offset < SPU_LS_SIZE && (pc | offset) % 4 == 0)
+				{
+					result.pc = pc;
+					result.offset = offset;
+					result.watch_put = watch_put;
+				}
 			}
 		}
 		if (const char* setting = std::getenv("RPCS3_NATIVE_SPU_DMA_PROBE_START_FLIP"))
@@ -5175,7 +5181,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 	const bool watch_ea = probe.ea != umax;
 	const u32 watched_offset = watch_ea ? probe.ea - args.eal : probe.offset;
 	const bool watched = _this && ls && args.cmd != MFC_SDCRZ_CMD &&
-		(watch_ea ? probe.ea >= args.eal : is_get && _this->pc == probe.pc) &&
+		(watch_ea ? probe.ea >= args.eal : is_get != probe.watch_put && _this->pc == probe.pc) &&
 		args.size >= sizeof(u32) && watched_offset <= args.size - sizeof(u32) &&
 		(probe.code_offset == umax || [&]
 		{
