@@ -4685,10 +4685,11 @@ void ppu_thread::exec_task()
 							if (hit < 64)
 							{
 								std::fprintf(stderr,
-									"RPCS3 Web PPU compiled trace: pc=0x%08x aot=%u span=%u..%u seg0=0x%08x r1=0x%08llx r2=0x%08llx r3=0x%08llx r4=0x%08llx r11=0x%08llx r12=0x%08llx r17=0x%08llx r29=0x%08llx r30=0x%08llx r31=0x%08llx lr=0x%08llx cia=0x%08x saved_lr=0x%08x lr_writer=0x%08x lr_value=0x%08x\n",
+									"RPCS3 Web PPU compiled trace: pc=0x%08x aot=%u span=%u..%u seg0=0x%08x r1=0x%08llx r2=0x%08llx r3=0x%08llx r4=0x%08llx r5=0x%08llx r7=0x%08llx r9=0x%08llx r10=0x%08llx r11=0x%08llx r12=0x%08llx r17=0x%08llx r29=0x%08llx r30=0x%08llx r31=0x%08llx lr=0x%08llx cia=0x%08x saved_lr=0x%08x lr_writer=0x%08x lr_value=0x%08x mem9=%08x,%08x,%08x,%08x\n",
 									web_instruction_pc, aot_index, web_context.table_begin, web_context.table_end, static_cast<u32>(entry_seg0), gpr[1],
-									gpr[2], gpr[3], gpr[4], gpr[11], gpr[12], gpr[17], gpr[29], gpr[30], gpr[31], lr, cia,
-									web_trace_read32(gpr[1] + 128), web_context.lr_write_pc, web_context.lr_write_value);
+									gpr[2], gpr[3], gpr[4], gpr[5], gpr[7], gpr[9], gpr[10], gpr[11], gpr[12], gpr[17], gpr[29], gpr[30], gpr[31], lr, cia,
+									web_trace_read32(gpr[1] + 128), web_context.lr_write_pc, web_context.lr_write_value,
+									web_trace_read32(gpr[9]), web_trace_read32(gpr[9] + 4), web_trace_read32(gpr[9] + 8), web_trace_read32(gpr[9] + 12));
 								if (hit == 0)
 								{
 									PPUDisAsm disasm(cpu_disasm_mode::normal, vm::g_sudo_addr);
