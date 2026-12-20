@@ -1010,41 +1010,35 @@ void spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt)
 // Activate a workload
 void spursSysServiceActivateWorkload(spu_thread& spu, SpursKernelContext* ctxt)
 {
-	const auto spurs = spu._ptr<CellSpurs>(0x100);
-	std::memcpy(spu._ptr<void>(0x30000), ctxt->spurs->wklInfo1, 0x200);
-	if (spurs->flags1 & SF1_32_WORKLOADS)
-	{
-		std::memcpy(spu._ptr<void>(0x30200), ctxt->spurs->wklInfo2, 0x200);
-	}
-
-
-	for (u32 i = 0; i < CELL_SPURS_MAX_WORKLOAD; i++)
-	{
-		const auto wklInfo1 = spu._ptr<CellSpurs::WorkloadInfo>(0x30000);
-
-		// Copy the priority of the workload for this SPU and its unique id to the LS
-		ctxt->priority[i] = wklInfo1[i].priority[ctxt->spuNum] == 0 ? 0 : 0x10 - wklInfo1[i].priority[ctxt->spuNum];
-		ctxt->wklUniqueId[i] = wklInfo1[i].uniqueId;
-
-		if (spurs->flags1 & SF1_32_WORKLOADS)
-		{
-			const auto wklInfo2 = spu._ptr<CellSpurs::WorkloadInfo>(0x30200);
-
-			// Copy the priority of the workload for this SPU to the LS
-			if (wklInfo2[i].priority[ctxt->spuNum])
-			{
-				ctxt->priority[i] |= (0x10 - wklInfo2[i].priority[ctxt->spuNum]) << 4;
-			}
-		}
-	}
-
 	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt->spurs.addr()));
 	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
 	const bool extended = (owner->flags1 & SF1_32_WORKLOADS) != 0;
+	const auto priority_for_spu = [spu_index = ctxt->spuNum](const CellSpurs::WorkloadInfo& workload) -> u8
+	{
+		const u8 priority = std::bit_cast<std::array<u8, 8>>(workload.prio64.load())[spu_index];
+		return priority ? 0x10 - priority : 0;
+	};
+
 	spurs_wkl_state_op::activation result;
 	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
 	{
+		// Workload creation publishes uniqueId and RUNNABLE under this same reservation.
 		result = state.activate(ctxt->spuNum, extended);
+		for (u32 i = 0; i < CELL_SPURS_MAX_WORKLOAD; i++)
+		{
+			ctxt->priority[i] = 0;
+			ctxt->wklUniqueId[i] = 0;
+			if (result.runnable & (0x80000000u >> i))
+			{
+				ctxt->priority[i] = priority_for_spu(owner->wklInfo1[i]);
+				ctxt->wklUniqueId[i] = owner->wklInfo1[i].uniqueId.load();
+			}
+			if (result.runnable & (0x8000u >> i))
+			{
+				ctxt->priority[i] |= priority_for_spu(owner->wklInfo2[i]) << 4;
+			}
+		}
+
 		std::memcpy(spu._ptr<void>(0x2D80), &state, sizeof(state));
 	});
 
