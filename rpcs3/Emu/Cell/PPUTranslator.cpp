@@ -921,7 +921,13 @@ void PPUTranslator::WasmCallThroughTable(Value* target, Value* /*seg0*/)
 
 	const auto record_dispatch = [&](BasicBlock* block, Value* dispatch_index, u32 kind)
 	{
+		static const bool trace_dispatch = []() {
+			const char* env = std::getenv("RPCS3_PPU_WASM_TRACE_DISPATCH");
+			return env && env[0] == '1';
+		}();
 		m_ir->SetInsertPoint(block);
+		if (!trace_dispatch)
+			return;
 		const auto store = [&](u32 slot, Value* value)
 		{
 			m_ir->CreateStore(value, m_ir->CreateStructGEP(m_thread_type, m_thread, 175 + slot));
@@ -1058,7 +1064,11 @@ void PPUTranslator::RegStore(llvm::Value* value, llvm::Value*& local)
 
 void PPUTranslator::RecordLrWrite(llvm::Value* value)
 {
-	if (!m_wasm_aot || m_wasm_branch_mode != ppu_wasm_branch_mode::return_to_dispatcher || !m_base)
+	static const bool trace_dispatch = []() {
+		const char* env = std::getenv("RPCS3_PPU_WASM_TRACE_DISPATCH");
+		return env && env[0] == '1';
+	}();
+	if (!trace_dispatch || !m_wasm_aot || m_wasm_branch_mode != ppu_wasm_branch_mode::return_to_dispatcher || !m_base)
 	{
 		return;
 	}
@@ -1072,7 +1082,11 @@ void PPUTranslator::RecordLrWrite(llvm::Value* value)
 
 void PPUTranslator::RecordGpr11Write(llvm::Value* value)
 {
-	if (!m_wasm_aot || m_wasm_branch_mode != ppu_wasm_branch_mode::return_to_dispatcher || !m_base)
+	static const bool trace_dispatch = []() {
+		const char* env = std::getenv("RPCS3_PPU_WASM_TRACE_DISPATCH");
+		return env && env[0] == '1';
+	}();
+	if (!trace_dispatch || !m_wasm_aot || m_wasm_branch_mode != ppu_wasm_branch_mode::return_to_dispatcher || !m_base)
 	{
 		return;
 	}

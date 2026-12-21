@@ -185,6 +185,11 @@ namespace ps3recomp
 			using namespace llvm;
 			const ppu_codegen_policy codegen_policy = make_ppu_codegen_policy(ppu_backend_kind::aot, ppu_target_kind::wasm);
 
+			auto tm = make_wasm_pic_target_machine(err);
+			if (!tm) return false;
+			mod.setTargetTriple(tm->getTargetTriple());
+			mod.setDataLayout(tm->createDataLayout());
+
 			if (frontend == LiftFrontend::LlvmIr)
 			{
 				const auto sce_stubs = desc.materialize_sce_stubs(true);
@@ -197,7 +202,9 @@ namespace ps3recomp
 				// erase the fallback shape before it is recognized.
 				if (opts.optimize_ir)
 				{
-					llvm_opt::optimize_module(mod, nullptr, codegen_policy.optimization);
+					wasm_codegen::simplify_ppu_ir_before_opt(mod);
+					llvm_opt::optimize_module(mod, tm.get(), codegen_policy.optimization);
+					wasm_codegen::forward_ppu_vm_writes_to_reads(mod);
 				}
 				if (!desc.is_relocatable_wasm)
 				{
@@ -207,6 +214,10 @@ namespace ps3recomp
 				if (opts.form_regions)
 				{
 					out_obj.region_links = wasm_codegen::form_regions(mod).linked_calls;
+				}
+				if (opts.optimize_ir)
+				{
+					wasm_codegen::optimize_ppu_loops(mod);
 				}
 				if (opts.inline_reads)
 				{
@@ -254,11 +265,6 @@ namespace ps3recomp
 					return false;
 				}
 			}
-
-			auto tm = make_wasm_pic_target_machine(err);
-			if (!tm) return false;
-			mod.setTargetTriple(tm->getTargetTriple());
-			mod.setDataLayout(tm->createDataLayout());
 
 			// NOTE: Do NOT run another LLVM optimization pipeline *after*
 			// inline_vm_reads / inline_vm_writes! form_regions() already ran EarlyCSE, SimplifyCFG,

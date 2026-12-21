@@ -359,7 +359,9 @@ namespace
 			// Use "wake all" arg for robustness, only 1 thread is expected
 			futex(&sync, FUTEX_WAKE_PRIVATE, 0x7fff'ffff);
 #elif defined(USE_WEB_FUTEX)
-			emscripten_futex_wake(&sync, INT_MAX);
+			// Each cond slot is waited on by a single worker pthread; notify inline via
+			// Wasm memory.atomic.notify instead of emscripten_futex_wake(..., INT_MAX).
+			__builtin_wasm_memory_atomic_notify(reinterpret_cast<int*>(&sync), 1);
 #elif defined(USE_STD)
 			// Not super efficient: locking is required to avoid lost notifications
 			mtx->lock();
@@ -384,7 +386,7 @@ namespace
 #if defined(USE_FUTEX)
 			return false;
 #elif defined(USE_WEB_FUTEX)
-			emscripten_futex_wake(&sync, INT_MAX);
+			__builtin_wasm_memory_atomic_notify(reinterpret_cast<int*>(&sync), 1);
 			return true;
 #elif defined(USE_STD)
 			// Optimistic non-blocking path
