@@ -9363,13 +9363,13 @@ public:
 			register_intrinsic("spu_re", [&](llvm::CallInst* ci)
 			{
 				const auto a = value<f32[4]>(ci->getOperand(0));
-				return fre(a);
+				return m_wasm_aot ? eval(fsplat<f32[4]>(1.0f) / a) : eval(fre(a));
 			});
 
 			register_intrinsic("spu_rsqrte", [&](llvm::CallInst* ci)
 			{
 				const auto a = value<f32[4]>(ci->getOperand(0));
-				return frsqe(a);
+				return m_wasm_aot ? eval(fsplat<f32[4]>(1.0f) / fsqrt(a)) : eval(frsqe(a));
 			});
 			break;
 		}
