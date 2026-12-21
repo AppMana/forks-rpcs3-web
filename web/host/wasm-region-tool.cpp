@@ -101,27 +101,26 @@ namespace
 		}
 		if (opts.optimize_ir && tm)
 		{
-			// Preserve SPU Local Store DMA visibility before middle-end -O3 runs.
+			// SPU IR is already optimized by form_regions()'s safe intraprocedural
+			// pipeline (EarlyCSE/SimplifyCFG/LoopRotate/LICM/GVN/DSE/ADCE). Running
+			// LLVM's interprocedural buildPerModuleDefaultPipeline(O3) ahead of
+			// form_regions miscompiles Local Store DMA accesses (observed as
+			// eal=0x3f800000 / 1.0f at flip 3242/3981 in LBP2 image=0x00848).
+			bool has_spu = false;
 			for (auto& f : *module)
 			{
-				if (f.getName().starts_with("__spu-0x") && f.arg_size() >= 2)
+				if (f.getName().starts_with("__spu-0x"))
 				{
-					for (auto& block : f)
-					{
-						for (auto& instruction : block)
-						{
-							if (auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
-								load && llvm::getUnderlyingObject(load->getPointerOperand()) == f.getArg(1))
-							{
-								load->setVolatile(true);
-							}
-						}
-					}
+					has_spu = true;
+					break;
 				}
 			}
-			module->setTargetTriple(tm->getTargetTriple());
-			module->setDataLayout(tm->createDataLayout());
-			llvm_opt::optimize_module(*module, tm, ppu_llvm_optimization::o3);
+			if (!has_spu)
+			{
+				module->setTargetTriple(tm->getTargetTriple());
+				module->setDataLayout(tm->createDataLayout());
+				llvm_opt::optimize_module(*module, tm, ppu_llvm_optimization::o3);
+			}
 		}
 		wasm_codegen::set_active_sce_stubs(opts.stubs);
 		const auto stub_calls = (opts.regions || opts.stubs_only || opts.inline_reads || opts.inline_writes) ? wasm_codegen::lower_import_stub_calls(*module) : 0;
