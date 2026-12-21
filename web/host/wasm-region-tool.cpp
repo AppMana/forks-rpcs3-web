@@ -109,7 +109,7 @@ namespace
 			bool has_spu = false;
 			for (auto& f : *module)
 			{
-				if (f.getName().starts_with("__spu-0x"))
+				if (f.getName().starts_with("__spu-"))
 				{
 					has_spu = true;
 					break;
