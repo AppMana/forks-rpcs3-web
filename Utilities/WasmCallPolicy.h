@@ -1508,8 +1508,16 @@ namespace wasm_codegen
 
 		auto& ctx = module.getContext();
 		auto* i32_ty = llvm::Type::getInt32Ty(ctx);
+		auto* i64_ty = llvm::Type::getInt64Ty(ctx);
 		auto* pages_ty = llvm::ArrayType::get(i32_ty, 0x100000);
 		auto* pages = module.getOrInsertGlobal("__rpcs3_guest_pages", pages_ty);
+		// Disjoint TBAA hierarchy so post-inline EarlyCSE can merge adjacent
+		// page-table lookups without aliasing guest RAM or ppu_thread state.
+		auto* tbaa_root = llvm::MDNode::get(ctx, llvm::MDString::get(ctx, "rpcs3.tbaa"));
+		auto* tbaa_page_table_type = llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "rpcs3.page_table"), tbaa_root, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
+		auto* tbaa_page_table_tag = llvm::MDNode::get(ctx, {tbaa_page_table_type, tbaa_page_table_type, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
+		auto* tbaa_guest_ram_type = llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "rpcs3.guest_ram"), tbaa_root, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
+		auto* tbaa_guest_ram_tag = llvm::MDNode::get(ctx, {tbaa_guest_ram_type, tbaa_guest_ram_type, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
 		stack_quad_cache_t quad_cache;
 
 		for (std::size_t idx = 0; idx < calls.size(); ++idx)
@@ -1561,7 +1569,8 @@ namespace wasm_codegen
 						llvm::IRBuilder<> ir(orig_bb);
 						auto* page_idx = ir.CreateLShr(guest_addr, 12, "vmrpi");
 						auto* page_ptr = ir.CreateInBoundsGEP(pages_ty, pages, {ir.getInt32(0), page_idx}, "vmrp");
-						auto* page_val = ir.CreateAlignedLoad(i32_ty, page_ptr, llvm::Align(4), true, "vmrpv");
+						auto* page_val = ir.CreateAlignedLoad(i32_ty, page_ptr, llvm::Align(4), false, "vmrpv");
+						page_val->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_page_table_tag);
 						auto* offset = ir.CreateAnd(guest_addr, 0xfff, "vmro");
 						auto* mapped = ir.CreateICmpNE(page_val, ir.getInt32(0), "vmrm");
 						llvm::Value* go = mapped;
@@ -1653,7 +1662,8 @@ namespace wasm_codegen
 			llvm::IRBuilder<> ir(orig_bb);
 			auto* page_idx = ir.CreateLShr(guest_addr, 12, "vmrpi");
 			auto* page_ptr = ir.CreateInBoundsGEP(pages_ty, pages, {ir.getInt32(0), page_idx}, "vmrp");
-			auto* page_val = ir.CreateAlignedLoad(i32_ty, page_ptr, llvm::Align(4), true, "vmrpv");
+			auto* page_val = ir.CreateAlignedLoad(i32_ty, page_ptr, llvm::Align(4), false, "vmrpv");
+			page_val->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_page_table_tag);
 			auto* offset = ir.CreateAnd(guest_addr, 0xfff, "vmro");
 			auto* mapped = ir.CreateICmpNE(page_val, ir.getInt32(0), "vmrm");
 			llvm::Value* go = mapped;
@@ -1673,6 +1683,7 @@ namespace wasm_codegen
 			auto* host_addr = ir_d.CreateAdd(page_val, offset, "vmra");
 			auto* host_ptr = ir_d.CreateIntToPtr(host_addr, llvm::PointerType::getUnqual(ctx), "vmrpt");
 			auto* loaded = ir_d.CreateAlignedLoad(val_ty, host_ptr, llvm::Align(1), true, "vmrv");
+			loaded->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_guest_ram_tag);
 			ir_d.CreateBr(merge_bb);
 
 			llvm::IRBuilder<> ir_f(fallback_bb);

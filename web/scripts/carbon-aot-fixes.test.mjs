@@ -35,7 +35,9 @@ test("WasmCallPolicy attaches disjoint TBAA metadata and ModuleCompiler runs pos
   assert.match(policy, /"rpcs3\.page_table"/, "must define disjoint page_table TBAA node");
   assert.match(policy, /"rpcs3\.guest_ram"/, "must define disjoint guest_ram TBAA node");
   assert.match(policy, /CreateAlignedLoad\(i32_ty,\s*page_ptr,\s*llvm::Align\(4\),\s*false,\s*"vmhwpv"\)/,
-    "page_table load must be non-volatile so EarlyCSE can merge adjacent lookups");
+    "write page_table load must be non-volatile so EarlyCSE can merge adjacent lookups");
+  assert.match(policy, /CreateAlignedLoad\(i32_ty,\s*page_ptr,\s*llvm::Align\(4\),\s*false,\s*"vmrpv"\)/,
+    "read page_table load must be non-volatile so EarlyCSE can merge adjacent lookups");
   assert.match(compiler, /fpm\.addPass\(llvm::EarlyCSEPass\(true\)\);/, "must run post-inline EarlyCSE");
   assert.match(compiler, /fpm\.addPass\(llvm::SimplifyCFGPass\(\)\);/, "must run post-inline SimplifyCFG");
 });
