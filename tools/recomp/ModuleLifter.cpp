@@ -645,7 +645,12 @@ namespace ps3recomp
 		{
 			translator.add_wasm_direct_targets(extra_direct_targets);
 		}
-		const auto fn_ty = FunctionType::get(translator.get_type<void>(), {
+		const bool shadow_lr = []() {
+			const char* env = std::getenv("RPCS3_PPU_SHADOW_LR");
+			return env && env[0] == '1';
+		}();
+		const auto fn_ty = FunctionType::get(
+			shadow_lr ? translator.get_type<u32>() : translator.get_type<void>(), {
 			translator.get_type<u8*>(),
 			translator.get_type<u8*>(),
 			translator.get_type<u64>(),

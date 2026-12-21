@@ -4779,7 +4779,15 @@ void ppu_thread::exec_task()
 								}
 							}
 						}
+#ifdef RPCS3_STATIC_TITLE_SHADOW_LR
+						using ppu_shadow_lr_func_t = u32 (*)(void* exec, ppu_thread* thread, u64 seg0, void* base, u64 r0, u64 r1, u64 r2);
+						if (const u32 redirect = reinterpret_cast<ppu_shadow_lr_func_t>(static_cast<uptr>(aot_index))(web_exec_base, this, entry_seg0, &web_context, gpr[0], gpr[1], gpr[2]))
+						{
+							cia = redirect;
+						}
+#else
 						reinterpret_cast<ppu_web_aot_func_t>(static_cast<uptr>(aot_index))(web_exec_base, this, entry_seg0, &web_context, gpr[0], gpr[1], gpr[2]);
+#endif
 						if (cia == 0 && web_instruction_pc && !web_reported_zero_pc) [[unlikely]]
 						{
 							web_reported_zero_pc = true;

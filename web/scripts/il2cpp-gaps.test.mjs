@@ -22,13 +22,14 @@ test("GAP 1: static PPU and SPU registration avoid startup std::vector heap allo
   );
 });
 
-test("GAP 2: Shadow-LR direct call ABI option exists in PPUTranslator for real host call/ret", () => {
+test("GAP 2: Shadow-LR direct call ABI option exists in PPUTranslator, ModuleLifter, and PPUThread", () => {
   const translator = read("rpcs3/Emu/Cell/PPUTranslator.cpp");
-  assert.match(
-    translator,
-    /shadow_lr|expected_lr/,
-    "PPUTranslator must support Shadow-LR direct host call/ret ABI (returning 0 on matching lr)",
-  );
+  const lifter = read("tools/recomp/ModuleLifter.cpp");
+  const thread = read("rpcs3/Emu/Cell/PPUThread.cpp");
+  assert.match(translator, /m_wasm_expected_lr = Trunc\(RegLoad\(m_lr\)/, "PPUTranslator must capture expected_lr on entry");
+  assert.match(translator, /shadow_lr_ret/, "BCLR must emit Shadow-LR host ret select");
+  assert.match(lifter, /RPCS3_PPU_SHADOW_LR/, "ModuleLifter must support i32 return signature under RPCS3_PPU_SHADOW_LR=1");
+  assert.match(thread, /RPCS3_STATIC_TITLE_SHADOW_LR/, "PPUThread must handle non-zero Shadow-LR redirect PC");
 });
 
 test("GAP 3: RSX vertex stream cache avoids unconditional memcmp when page version is unchanged", () => {

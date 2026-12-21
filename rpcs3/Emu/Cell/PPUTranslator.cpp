@@ -317,6 +317,10 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 	{
 		m_ir->CreateStore(m_gpr[reg], m_ir->CreateStructGEP(m_thread_type, m_thread, 3 + reg));
 	}
+	if (m_wasm_shadow_lr && m_function->getReturnType()->isIntegerTy(32))
+	{
+		m_wasm_expected_lr = Trunc(RegLoad(m_lr), GetType<u32>());
+	}
 
 	const auto entry_body = BasicBlock::Create(m_context, "__body", m_function);
 	m_wasm_local_blocks.emplace(info.addr, entry_body);
