@@ -74,6 +74,10 @@ namespace vm
 
 	std::array<u8*, 0x100000> g_web_pages{};
 	std::array<u8*, 0x100000> g_web_write_pages{};
+#ifdef RPCS3_STATIC_TITLE_LINK
+	extern "C" std::array<u8*, 0x100000> __rpcs3_guest_pages __attribute__((alias("_ZN2vm11g_web_pagesE")));
+	extern "C" std::array<u8*, 0x100000> __rpcs3_guest_write_pages __attribute__((alias("_ZN2vm17g_web_write_pagesE")));
+#endif
 	std::array<std::atomic<u16>, 0x100000> g_web_write_page_watches{};
 	std::array<u32, 0x100000> g_web_reverse_pages{};
 	// Write version per guest page (web_note_write / web_page_version_sum)

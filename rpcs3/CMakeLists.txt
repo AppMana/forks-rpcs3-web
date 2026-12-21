@@ -57,8 +57,11 @@ if(RPCS3_WEB)
 		${CMAKE_SOURCE_DIR}/tools/recomp/ModuleExtractor.cpp)
 	set(RPCS3_STATIC_TITLE_LIB "" CACHE FILEPATH "Optional statically linked per-title PPU archive (.a)")
 	set(RPCS3_STATIC_TITLE_REGISTER_CPP "" CACHE FILEPATH "Optional generated static block registration .cpp")
+	set(RPCS3_STATIC_OUTPUT_NAME "rpcs3-web" CACHE STRING "Output base name for rpcs3_web_runtime")
 	if(RPCS3_STATIC_TITLE_LIB)
 		message(STATUS "Statically linking per-title PPU archive: ${RPCS3_STATIC_TITLE_LIB}")
+		target_compile_definitions(rpcs3_web_runtime PRIVATE RPCS3_STATIC_TITLE_LINK=1)
+		target_compile_definitions(rpcs3_emu PRIVATE RPCS3_STATIC_TITLE_LINK=1)
 		target_link_libraries(rpcs3_web_runtime PRIVATE "${RPCS3_STATIC_TITLE_LIB}")
 		if(RPCS3_STATIC_TITLE_REGISTER_CPP)
 			target_sources(rpcs3_web_runtime PRIVATE "${RPCS3_STATIC_TITLE_REGISTER_CPP}")
@@ -69,7 +72,7 @@ if(RPCS3_WEB)
 		3rdparty::fusion
 		3rdparty::zlib)
 	set_target_properties(rpcs3_web_runtime PROPERTIES
-		OUTPUT_NAME "rpcs3-web"
+		OUTPUT_NAME "${RPCS3_STATIC_OUTPUT_NAME}"
 		SUFFIX ".mjs")
 	# webgpu.h for the host's backend selection (emdawnwebgpu port include path)
 	target_compile_options(rpcs3_web_runtime PRIVATE "--use-port=emdawnwebgpu")
@@ -142,7 +145,7 @@ if(RPCS3_WEB)
 	else()
 		target_link_options(rpcs3_web_runtime PRIVATE "-sALLOW_MEMORY_GROWTH=0")
 	endif()
-	if(RPCS3_WEB_JSPI)
+	if(RPCS3_WEB_JSPI AND NOT RPCS3_STATIC_TITLE_LIB)
 		add_custom_command(TARGET rpcs3_web_runtime POST_BUILD
 			COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/web/public/core/jspi"
 			COMMAND ${CMAKE_COMMAND} -E copy_if_different
