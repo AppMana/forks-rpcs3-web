@@ -1364,7 +1364,7 @@ scope.addEventListener("message", async (event) => {
       : 0;
     const expectedPpuPolicy = {
       semanticsVersion: ppuSemanticsVersion,
-      returnDispatch: strictAot || event.data.ppuReturnDispatch === true,
+      ...(event.data.ppuReturnDispatch === true ? { returnDispatch: true } : {}),
       inlineReads: strictAot || (autoRecomp ? event.data.ppuInlineReads !== false : event.data.ppuInlineReads === true),
       inlineWrites: event.data.ppuInlineWrites === true,
       ...(event.data.ppuInlineWrites === true ? { inlineStoreAbi: 1 } : {}),

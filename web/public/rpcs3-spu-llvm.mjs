@@ -629,7 +629,13 @@ export async function createLlvmCompilerPool({
       wasmRegions,
     };
     const mismatches = Object.entries(expectedPolicy)
-      .filter(([key, expected]) => firmwareIndex.codegen?.[key] !== expected)
+      .filter(([key, expected]) => {
+        const actual = firmwareIndex.codegen?.[key];
+        // Relocatable firmware .sprx modules compiled with --link-hle-exports use
+        // returnDispatch=true, which shares the exact same 7-arg ABI as tail_call EBOOTs.
+        if (key === "returnDispatch" && actual === true && expected === false) return false;
+        return actual !== expected;
+      })
       .map(([key, expected]) => `${key}: expected ${expected}, got ${firmwareIndex.codegen?.[key]}`);
     if (mismatches.length) {
       throw new Error(`Strict AOT requires a compatible relocatable PPU index (${mismatches.join(", ")})`);
