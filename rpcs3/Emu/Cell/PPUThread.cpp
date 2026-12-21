@@ -4541,7 +4541,7 @@ void ppu_thread::exec_task()
 
 #ifdef RPCS3_WEB
 	thread_local u32 tl_web_slice_count = 0;
-	u32 remaining_entries = (tl_web_slice_count < 16) ? (++tl_web_slice_count, 64u) : 4096u;
+	u32 remaining_entries = (tl_web_slice_count < 16) ? (++tl_web_slice_count, 64u) : 65536u;
 #endif
 	while (true)
 	{
@@ -4715,7 +4715,7 @@ void ppu_thread::exec_task()
 							ppu_web_record_boundary(*this, ppu_web_boundary_kind::compiled, web_instruction_pc, aot_index, web_dispatch_source);
 						}
 						const u64 entry_seg0 = ppu_web_dispatch_seg0_fast(web_instruction_pc >> 16);
-						if (web_is_trace_pc(web_instruction_pc))
+						if (web_has_trace && web_is_trace_pc(web_instruction_pc)) [[unlikely]]
 						{
 							const u32 hit = g_ppu_web_trace_hits.fetch_add(1);
 							if (hit < 64)
@@ -4789,7 +4789,7 @@ void ppu_thread::exec_task()
 						// Only return to the scheduler after the requested trace point. Breaking on
 						// every compiled block while tracing changes dispatch cadence and can expose
 						// unrelated failures, making focused traces unreliable.
-						if (web_is_trace_pc(web_instruction_pc)) [[unlikely]]
+						if (web_has_trace && web_is_trace_pc(web_instruction_pc)) [[unlikely]]
 						{
 							if (web_trace_pc && web_trace_pc == web_instruction_pc)
 							{
