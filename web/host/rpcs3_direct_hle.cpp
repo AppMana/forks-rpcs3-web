@@ -21,24 +21,38 @@ extern "C"
 	// trampolines. In a single statically linked per-title binary with ThinLTO,
 	// LLVM can inline these directly into the guest callers.
 
+	// LV2 helpers invoked by sys_lwmutex_* set cpu_flag::wait on entry and
+	// rely on BIND_FUNC's ppu.test_stopped() epilogue to clear it. Because
+	// direct C-ABI HLE calls bypass BIND_FUNC, we must clear cpu_flag::wait
+	// before returning or emit_direct_call() will unwind to exec_task_slice()
+	// on every single lwmutex call.
+	static inline void finish_direct_hle(ppu_thread* ppu)
+	{
+		if (ppu->state) [[unlikely]]
+		{
+			static_cast<void>(ppu->test_stopped());
+		}
+		ppu->cia = static_cast<u32>(ppu->lr);
+	}
+
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_lock(ppu_thread* ppu, u32 lwmutex, u64 timeout)
 	{
 		const u64 ret = static_cast<u32>(sys_lwmutex_lock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex), timeout));
-		ppu->cia = static_cast<u32>(ppu->lr);
+		finish_direct_hle(ppu);
 		return ret;
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_unlock(ppu_thread* ppu, u32 lwmutex)
 	{
 		const u64 ret = static_cast<u32>(sys_lwmutex_unlock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
-		ppu->cia = static_cast<u32>(ppu->lr);
+		finish_direct_hle(ppu);
 		return ret;
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_trylock(ppu_thread* ppu, u32 lwmutex)
 	{
 		const u64 ret = static_cast<u32>(sys_lwmutex_trylock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
-		ppu->cia = static_cast<u32>(ppu->lr);
+		finish_direct_hle(ppu);
 		return ret;
 	}
 
@@ -48,14 +62,14 @@ extern "C"
 			*ppu,
 			vm::ptr<sys_lwmutex_t>::make(lwmutex),
 			vm::ptr<sys_lwmutex_attribute_t>::make(attr)));
-		ppu->cia = static_cast<u32>(ppu->lr);
+		finish_direct_hle(ppu);
 		return ret;
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_destroy(ppu_thread* ppu, u32 lwmutex)
 	{
 		const u64 ret = static_cast<u32>(sys_lwmutex_destroy(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
-		ppu->cia = static_cast<u32>(ppu->lr);
+		finish_direct_hle(ppu);
 		return ret;
 	}
 
@@ -67,7 +81,7 @@ extern "C"
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_ppu_thread_get_id(ppu_thread* ppu, u32 id_ptr)
 	{
 		const u64 ret = static_cast<u32>(sys_ppu_thread_get_id(*ppu, vm::ptr<u64>::make(id_ptr)));
-		ppu->cia = static_cast<u32>(ppu->lr);
+		finish_direct_hle(ppu);
 		return ret;
 	}
 
