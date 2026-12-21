@@ -7021,7 +7021,33 @@ public:
 		set_vr(op.rt, ctlz(get_vr(op.ra)));
 #else
 		// The float trick below needs the host FPU in round-towards-zero; wasm rounds to nearest
-		if (m_use_avx512 || m_wasm_aot)
+		if (m_wasm_aot)
+		{
+			// WebAssembly SIMD128 has no i32x4.clz; LLVM scalarizes llvm.ctlz.v4i32.
+			// Use a nibble-LUT i8x16.swizzle + bottom-up byte cascade in pure SIMD128.
+			const auto bytes = eval(bitcast<u8[16]>(get_vr(op.ra)));
+			const auto lo = eval(bytes & splat<u8[16]>(0x0f));
+			const auto hi = eval(bytes >> 4);
+			const auto lut = eval(build<u8[16]>(4, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0));
+			const auto swizzle = get_intrinsic(llvm::Intrinsic::wasm_swizzle);
+			value_t<u8[16]> clz_hi, clz_lo;
+			clz_hi.value = m_ir->CreateCall(swizzle, {lut.value, hi.value});
+			clz_lo.value = m_ir->CreateCall(swizzle, {lut.value, lo.value});
+			const auto clz_byte = eval(select(hi == 0, clz_lo + splat<u8[16]>(4), clz_hi));
+			const auto clz_u32 = eval(bitcast<u32[4]>(clz_byte));
+			const auto b3 = eval(clz_u32 >> 24);
+			const auto b2 = eval((clz_u32 >> 16) & splat<u32[4]>(0xff));
+			const auto b1 = eval((clz_u32 >> 8) & splat<u32[4]>(0xff));
+			const auto b0 = eval(clz_u32 & splat<u32[4]>(0xff));
+			const auto eight = splat<u32[4]>(8);
+			auto c = eval(b0 + splat<u32[4]>(24));
+			c = eval(select(b1 == eight, c, b1 + splat<u32[4]>(16)));
+			c = eval(select(b2 == eight, c, b2 + splat<u32[4]>(8)));
+			c = eval(select(b3 == eight, c, b3));
+			set_vr(op.rt, c);
+			return;
+		}
+		if (m_use_avx512)
 		{
 			set_vr(op.rt, ctlz(get_vr(op.ra)));
 			return;

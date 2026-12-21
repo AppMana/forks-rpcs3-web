@@ -15,6 +15,9 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Scalar/EarlyCSE.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Program.h"
@@ -274,6 +277,37 @@ namespace ps3recomp
 			// mis-alias guest memory against ppu_thread / page-table accesses and interprocedurally
 			// mutate hidden @__0x... block functions. Matching wasm-region-tool's exact pass order
 			// preserves guest memory semantics identically on desktop and browser Wasm.
+			// Intraprocedural post-inline cleanup: guest loads/stores and page-table
+			// loads stay volatile so LLVM cannot reorder or mis-alias them against
+			// NoAlias %0 / %1 parameters, while EarlyCSE(false), InstCombine, and
+			// SimplifyCFG collapse duplicate page_idx / offset / in_page arithmetic
+			// and empty splitBasicBlock merge blocks across the 367k+ inline stores.
+			if (opts.optimize_ir && (opts.inline_reads || opts.inline_writes))
+			{
+				llvm::LoopAnalysisManager lam;
+				llvm::FunctionAnalysisManager fam;
+				llvm::CGSCCAnalysisManager cgam;
+				llvm::ModuleAnalysisManager mam;
+				llvm::PassBuilder pb(tm.get());
+				pb.registerModuleAnalyses(mam);
+				pb.registerCGSCCAnalyses(cgam);
+				pb.registerFunctionAnalyses(fam);
+				pb.registerLoopAnalyses(lam);
+				pb.crossRegisterProxies(lam, fam, cgam, mam);
+
+				llvm::FunctionPassManager fpm;
+				fpm.addPass(llvm::EarlyCSEPass(false));
+				fpm.addPass(llvm::InstCombinePass());
+				fpm.addPass(llvm::SimplifyCFGPass());
+				for (auto& fn : mod)
+				{
+					if (!fn.isDeclaration())
+					{
+						fpm.run(fn, fam);
+					}
+				}
+			}
+
 			SmallVector<char, 0> sv_bytes;
 			{
 				raw_svector_ostream obj_stream(sv_bytes);

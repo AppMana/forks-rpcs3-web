@@ -1467,15 +1467,18 @@ namespace wasm_codegen
 						auto* page_val = ir.CreateAlignedLoad(i32_ty, page_ptr, llvm::Align(4), true, "vmrpv");
 						auto* offset = ir.CreateAnd(guest_addr, 0xfff, "vmro");
 						auto* mapped = ir.CreateICmpNE(page_val, ir.getInt32(0), "vmrm");
-						if (mod16 == 0)
-						{
-							ir.CreateCondBr(mapped, direct_bb, fallback_bb);
-						}
-						else
+						llvm::Value* go = mapped;
+						if (mod16 != 0)
 						{
 							auto* in_page = ir.CreateICmpULE(offset, ir.getInt32(0x1000 - 16), "vmrin");
-							ir.CreateCondBr(ir.CreateAnd(in_page, mapped, "vmrgo"), direct_bb, fallback_bb);
+							go = ir.CreateAnd(in_page, mapped, "vmrgo");
 						}
+						auto* br = ir.CreateCondBr(go, direct_bb, fallback_bb);
+						br->setMetadata(llvm::LLVMContext::MD_prof, llvm::MDNode::get(ctx, {
+							llvm::MDString::get(ctx, "branch_weights"),
+							llvm::ConstantAsMetadata::get(ir.getInt32(2000)),
+							llvm::ConstantAsMetadata::get(ir.getInt32(1)),
+						}));
 
 						llvm::IRBuilder<> ir_d(direct_bb);
 						auto* host_addr = ir_d.CreateAdd(page_val, offset, "vmra");
@@ -1556,15 +1559,18 @@ namespace wasm_codegen
 			auto* page_val = ir.CreateAlignedLoad(i32_ty, page_ptr, llvm::Align(4), true, "vmrpv");
 			auto* offset = ir.CreateAnd(guest_addr, 0xfff, "vmro");
 			auto* mapped = ir.CreateICmpNE(page_val, ir.getInt32(0), "vmrm");
-			if (mod16 >= 0 && mod16 + static_cast<int>(byte_width) <= 16)
-			{
-				ir.CreateCondBr(mapped, direct_bb, fallback_bb);
-			}
-			else
+			llvm::Value* go = mapped;
+			if (byte_width > 1 && !(mod16 >= 0 && mod16 + static_cast<int>(byte_width) <= 16))
 			{
 				auto* in_page = ir.CreateICmpULE(offset, ir.getInt32(0x1000 - byte_width), "vmrin");
-				ir.CreateCondBr(ir.CreateAnd(in_page, mapped, "vmrgo"), direct_bb, fallback_bb);
+				go = ir.CreateAnd(in_page, mapped, "vmrgo");
 			}
+			auto* br = ir.CreateCondBr(go, direct_bb, fallback_bb);
+			br->setMetadata(llvm::LLVMContext::MD_prof, llvm::MDNode::get(ctx, {
+				llvm::MDString::get(ctx, "branch_weights"),
+				llvm::ConstantAsMetadata::get(ir.getInt32(2000)),
+				llvm::ConstantAsMetadata::get(ir.getInt32(1)),
+			}));
 
 			llvm::IRBuilder<> ir_d(direct_bb);
 			auto* host_addr = ir_d.CreateAdd(page_val, offset, "vmra");
@@ -1818,8 +1824,19 @@ namespace wasm_codegen
 				auto* page_val = ir.CreateAlignedLoad(i32_ty, page_ptr, llvm::Align(4), true, "vmhwpv");
 				auto* offset = ir.CreateAnd(guest_addr, 0xfff, "vmhwo");
 				auto* mapped = ir.CreateICmpNE(page_val, ir.getInt32(0), "vmhwm");
-				auto* in_page = ir.CreateICmpULE(offset, ir.getInt32(0x1000 - byte_width), "vmhwin");
-				ir.CreateCondBr(ir.CreateAnd(in_page, mapped, "vmhwgo"), direct_bb, fallback_bb);
+				llvm::Value* go = mapped;
+				if (byte_width > 1)
+				{
+					auto* in_page = ir.CreateICmpULE(offset, ir.getInt32(0x1000 - byte_width), "vmhwin");
+					go = ir.CreateAnd(in_page, mapped, "vmhwgo");
+				}
+				auto* br = ir.CreateCondBr(go, direct_bb, fallback_bb);
+				auto* prof_md = llvm::MDNode::get(ctx, {
+					llvm::MDString::get(ctx, "branch_weights"),
+					llvm::ConstantAsMetadata::get(ir.getInt32(2000)),
+					llvm::ConstantAsMetadata::get(ir.getInt32(1)),
+				});
+				br->setMetadata(llvm::LLVMContext::MD_prof, prof_md);
 
 				llvm::IRBuilder<> ir_d(direct_bb);
 				auto* host_addr = ir_d.CreateAdd(page_val, offset, "vmhwa");

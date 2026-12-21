@@ -16,28 +16,44 @@ extern void ppu_web_dump_current_state(const char* reason);
 
 namespace
 {
-	std::mutex s_lwmutex_guest_mutex;
-
 	u32 lwmutex_vars_offset()
 	{
 		static const u32 value = ::offset32(&sys_lwmutex_t::vars);
 		return value;
 	}
 
+	u8* lwmutex_host_ptr(vm::ptr<sys_lwmutex_t> lwmutex, u32 offset, u32 size = 4) noexcept
+	{
+		const u32 addr = lwmutex.addr() + offset;
+		if ((addr & (size - 1)) != 0 || (addr & 0xfffu) > (0x1000u - size)) [[unlikely]]
+			return nullptr;
+		u8* page = vm::g_web_pages[addr >> 12];
+		return page ? page + (addr & 0xfffu) : nullptr;
+	}
+
 	u32 lwmutex_read_u32(vm::ptr<sys_lwmutex_t> lwmutex, u32 offset)
 	{
+		if (u8* ptr = lwmutex_host_ptr(lwmutex, offset, sizeof(u32))) [[likely]]
+		{
+			return +reinterpret_cast<atomic_t<be_t<u32>>*>(ptr)->load();
+		}
 		be_t<u32> value{};
 		if (!vm::web_copy_range(lwmutex.addr() + offset, &value, sizeof(value), false))
 		{
 			ppu_web_dump_current_state("invalid lwmutex read");
 			fmt::throw_exception("Invalid lwmutex read (lwmutex=*0x%x, offset=0x%x)", lwmutex, offset);
 		}
-
 		return +value;
 	}
 
 	void lwmutex_write_u32(vm::ptr<sys_lwmutex_t> lwmutex, u32 offset, u32 value)
 	{
+		if (u8* ptr = lwmutex_host_ptr(lwmutex, offset, sizeof(u32))) [[likely]]
+		{
+			reinterpret_cast<atomic_t<be_t<u32>>*>(ptr)->release(value);
+			vm::web_note_write_addr(lwmutex.addr() + offset, sizeof(u32));
+			return;
+		}
 		be_t<u32> guest_value = value;
 		if (!vm::web_copy_range(lwmutex.addr() + offset, &guest_value, sizeof(guest_value), true))
 		{
@@ -45,13 +61,22 @@ namespace
 			fmt::throw_exception("Invalid lwmutex write (lwmutex=*0x%x, offset=0x%x)", lwmutex, offset);
 		}
 	}
+
+	atomic_t<sys_lwmutex_t::sync_var_t>* lwmutex_lock_var(vm::ptr<sys_lwmutex_t> lwmutex)
+	{
+		if (u8* ptr = lwmutex_host_ptr(lwmutex, lwmutex_vars_offset(), sizeof(sys_lwmutex_t::sync_var_t))) [[likely]]
+		{
+			return reinterpret_cast<atomic_t<sys_lwmutex_t::sync_var_t>*>(ptr);
+		}
+		ppu_web_dump_current_state("invalid lwmutex lock_var");
+		fmt::throw_exception("Invalid lwmutex lock_var (lwmutex=*0x%x)", lwmutex);
+	}
 }
 #endif
 
 u32 lwmutex_owner_load(vm::ptr<sys_lwmutex_t> lwmutex)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
 	return lwmutex_read_u32(lwmutex, lwmutex_vars_offset());
 #else
 	return lwmutex->vars.owner.load();
@@ -61,13 +86,16 @@ u32 lwmutex_owner_load(vm::ptr<sys_lwmutex_t> lwmutex)
 u32 lwmutex_owner_compare_and_swap(vm::ptr<sys_lwmutex_t> lwmutex, u32 expected, u32 desired)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
-	const u32 old = lwmutex_read_u32(lwmutex, lwmutex_vars_offset());
-	if (old == expected)
+	const u32 offset = lwmutex_vars_offset();
+	if (u8* ptr = lwmutex_host_ptr(lwmutex, offset, sizeof(u32))) [[likely]]
 	{
-		lwmutex_write_u32(lwmutex, lwmutex_vars_offset(), desired);
+		const u32 old = +reinterpret_cast<atomic_t<be_t<u32>>*>(ptr)->compare_and_swap(expected, desired);
+		if (old == expected)
+			vm::web_note_write_addr(lwmutex.addr() + offset, sizeof(u32));
+		return old;
 	}
-	return old;
+	ppu_web_dump_current_state("invalid lwmutex owner cas");
+	fmt::throw_exception("Invalid lwmutex owner cas (lwmutex=*0x%x)", lwmutex);
 #else
 	return +lwmutex->vars.owner.compare_and_swap(expected, desired);
 #endif
@@ -81,10 +109,15 @@ bool lwmutex_owner_compare_and_swap_test(vm::ptr<sys_lwmutex_t> lwmutex, u32 exp
 u32 lwmutex_owner_exchange(vm::ptr<sys_lwmutex_t> lwmutex, u32 value)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
-	const u32 old = lwmutex_read_u32(lwmutex, lwmutex_vars_offset());
-	lwmutex_write_u32(lwmutex, lwmutex_vars_offset(), value);
-	return old;
+	const u32 offset = lwmutex_vars_offset();
+	if (u8* ptr = lwmutex_host_ptr(lwmutex, offset, sizeof(u32))) [[likely]]
+	{
+		const u32 old = +reinterpret_cast<atomic_t<be_t<u32>>*>(ptr)->exchange(value);
+		vm::web_note_write_addr(lwmutex.addr() + offset, sizeof(u32));
+		return old;
+	}
+	ppu_web_dump_current_state("invalid lwmutex owner exchange");
+	fmt::throw_exception("Invalid lwmutex owner exchange (lwmutex=*0x%x)", lwmutex);
 #else
 	return +lwmutex->vars.owner.exchange(value);
 #endif
@@ -93,7 +126,6 @@ u32 lwmutex_owner_exchange(vm::ptr<sys_lwmutex_t> lwmutex, u32 value)
 void lwmutex_owner_release(vm::ptr<sys_lwmutex_t> lwmutex, u32 value)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
 	lwmutex_write_u32(lwmutex, lwmutex_vars_offset(), value);
 #else
 	lwmutex->vars.owner.release(value);
@@ -103,7 +135,6 @@ void lwmutex_owner_release(vm::ptr<sys_lwmutex_t> lwmutex, u32 value)
 u32 lwmutex_get_attribute(vm::ptr<sys_lwmutex_t> lwmutex)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
 	return lwmutex_read_u32(lwmutex, ::offset32(&sys_lwmutex_t::attribute));
 #else
 	return +lwmutex->attribute;
@@ -113,7 +144,6 @@ u32 lwmutex_get_attribute(vm::ptr<sys_lwmutex_t> lwmutex)
 void lwmutex_set_attribute(vm::ptr<sys_lwmutex_t> lwmutex, u32 value)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
 	lwmutex_write_u32(lwmutex, ::offset32(&sys_lwmutex_t::attribute), value);
 #else
 	lwmutex->attribute = value;
@@ -123,7 +153,6 @@ void lwmutex_set_attribute(vm::ptr<sys_lwmutex_t> lwmutex, u32 value)
 u32 lwmutex_get_recursive_count(vm::ptr<sys_lwmutex_t> lwmutex)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
 	return lwmutex_read_u32(lwmutex, ::offset32(&sys_lwmutex_t::recursive_count));
 #else
 	return +lwmutex->recursive_count;
@@ -133,7 +162,6 @@ u32 lwmutex_get_recursive_count(vm::ptr<sys_lwmutex_t> lwmutex)
 void lwmutex_set_recursive_count(vm::ptr<sys_lwmutex_t> lwmutex, u32 value)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
 	lwmutex_write_u32(lwmutex, ::offset32(&sys_lwmutex_t::recursive_count), value);
 #else
 	lwmutex->recursive_count = value;
@@ -143,7 +171,6 @@ void lwmutex_set_recursive_count(vm::ptr<sys_lwmutex_t> lwmutex, u32 value)
 u32 lwmutex_get_sleep_queue(vm::ptr<sys_lwmutex_t> lwmutex)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
 	return lwmutex_read_u32(lwmutex, ::offset32(&sys_lwmutex_t::sleep_queue));
 #else
 	return +lwmutex->sleep_queue;
@@ -153,7 +180,6 @@ u32 lwmutex_get_sleep_queue(vm::ptr<sys_lwmutex_t> lwmutex)
 void lwmutex_set_sleep_queue(vm::ptr<sys_lwmutex_t> lwmutex, u32 value)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
 	lwmutex_write_u32(lwmutex, ::offset32(&sys_lwmutex_t::sleep_queue), value);
 #else
 	lwmutex->sleep_queue = value;
@@ -163,9 +189,8 @@ void lwmutex_set_sleep_queue(vm::ptr<sys_lwmutex_t> lwmutex, u32 value)
 void lwmutex_set_free(vm::ptr<sys_lwmutex_t> lwmutex)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
-	lwmutex_write_u32(lwmutex, lwmutex_vars_offset(), lwmutex_free);
-	lwmutex_write_u32(lwmutex, lwmutex_vars_offset() + sizeof(u32), 0);
+	lwmutex_lock_var(lwmutex)->store({ lwmutex_free, 0 });
+	vm::web_note_write_addr(lwmutex.addr() + lwmutex_vars_offset(), sizeof(sys_lwmutex_t::sync_var_t));
 #else
 	lwmutex->lock_var.store({ lwmutex_free, 0 });
 #endif
@@ -174,10 +199,15 @@ void lwmutex_set_free(vm::ptr<sys_lwmutex_t> lwmutex)
 void lwmutex_add_waiter(vm::ptr<sys_lwmutex_t> lwmutex, s32 value)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
 	const u32 offset = lwmutex_vars_offset() + sizeof(u32);
-	const u32 waiter = lwmutex_read_u32(lwmutex, offset);
-	lwmutex_write_u32(lwmutex, offset, waiter + static_cast<u32>(value));
+	if (u8* ptr = lwmutex_host_ptr(lwmutex, offset, sizeof(u32))) [[likely]]
+	{
+		reinterpret_cast<atomic_t<be_t<u32>>*>(ptr)->fetch_add(static_cast<u32>(value));
+		vm::web_note_write_addr(lwmutex.addr() + offset, sizeof(u32));
+		return;
+	}
+	ppu_web_dump_current_state("invalid lwmutex add_waiter");
+	fmt::throw_exception("Invalid lwmutex add_waiter (lwmutex=*0x%x)", lwmutex);
 #else
 	lwmutex->all_info += value;
 #endif
@@ -186,11 +216,12 @@ void lwmutex_add_waiter(vm::ptr<sys_lwmutex_t> lwmutex, s32 value)
 void lwmutex_reserve_owner(vm::ptr<sys_lwmutex_t> lwmutex)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
-	const u32 waiter_offset = lwmutex_vars_offset() + sizeof(u32);
-	const u32 waiter = lwmutex_read_u32(lwmutex, waiter_offset);
-	lwmutex_write_u32(lwmutex, waiter_offset, waiter + 1);
-	lwmutex_write_u32(lwmutex, lwmutex_vars_offset(), lwmutex_reserved);
+	lwmutex_lock_var(lwmutex)->atomic_op([](sys_lwmutex_t::sync_var_t& var)
+	{
+		var.waiter++;
+		var.owner = lwmutex_reserved;
+	});
+	vm::web_note_write_addr(lwmutex.addr() + lwmutex_vars_offset(), sizeof(sys_lwmutex_t::sync_var_t));
 #else
 	lwmutex->lock_var.atomic_op([](sys_lwmutex_t::sync_var_t& var)
 	{
@@ -203,11 +234,12 @@ void lwmutex_reserve_owner(vm::ptr<sys_lwmutex_t> lwmutex)
 void lwmutex_restore_owner(vm::ptr<sys_lwmutex_t> lwmutex, u32 owner)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
-	const u32 waiter_offset = lwmutex_vars_offset() + sizeof(u32);
-	const u32 waiter = lwmutex_read_u32(lwmutex, waiter_offset);
-	lwmutex_write_u32(lwmutex, waiter_offset, waiter - 1);
-	lwmutex_write_u32(lwmutex, lwmutex_vars_offset(), owner);
+	lwmutex_lock_var(lwmutex)->atomic_op([owner](sys_lwmutex_t::sync_var_t& var)
+	{
+		var.waiter--;
+		var.owner = owner;
+	});
+	vm::web_note_write_addr(lwmutex.addr() + lwmutex_vars_offset(), sizeof(sys_lwmutex_t::sync_var_t));
 #else
 	lwmutex->lock_var.atomic_op([owner](sys_lwmutex_t::sync_var_t& var)
 	{
@@ -220,14 +252,10 @@ void lwmutex_restore_owner(vm::ptr<sys_lwmutex_t> lwmutex, u32 owner)
 bool lwmutex_release_if_unwaited(vm::ptr<sys_lwmutex_t> lwmutex, u32 owner)
 {
 #ifdef RPCS3_WEB
-	std::lock_guard lock(s_lwmutex_guest_mutex);
-	const u32 waiter = lwmutex_read_u32(lwmutex, lwmutex_vars_offset() + sizeof(u32));
-	if (waiter == 0 && lwmutex_read_u32(lwmutex, lwmutex_vars_offset()) == owner)
-	{
-		lwmutex_write_u32(lwmutex, lwmutex_vars_offset(), lwmutex_free);
-		return true;
-	}
-	return false;
+	const bool ok = lwmutex_lock_var(lwmutex)->compare_and_swap_test({ owner, 0 }, { lwmutex_free, 0 });
+	if (ok)
+		vm::web_note_write_addr(lwmutex.addr() + lwmutex_vars_offset(), sizeof(sys_lwmutex_t::sync_var_t));
+	return ok;
 #else
 	return lwmutex->lock_var.compare_and_swap_test({ owner, 0 }, { lwmutex_free, 0 });
 #endif
