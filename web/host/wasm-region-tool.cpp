@@ -101,6 +101,24 @@ namespace
 		}
 		if (opts.optimize_ir && tm)
 		{
+			// Preserve SPU Local Store DMA visibility before middle-end -O3 runs.
+			for (auto& f : *module)
+			{
+				if (f.getName().starts_with("__spu-0x") && f.arg_size() >= 2)
+				{
+					for (auto& block : f)
+					{
+						for (auto& instruction : block)
+						{
+							if (auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+								load && llvm::getUnderlyingObject(load->getPointerOperand()) == f.getArg(1))
+							{
+								load->setVolatile(true);
+							}
+						}
+					}
+				}
+			}
 			module->setTargetTriple(tm->getTargetTriple());
 			module->setDataLayout(tm->createDataLayout());
 			llvm_opt::optimize_module(*module, tm, ppu_llvm_optimization::o3);
