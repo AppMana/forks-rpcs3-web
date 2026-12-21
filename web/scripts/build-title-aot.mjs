@@ -22,6 +22,7 @@ const spuLiftCache = option("spu-lift-cache");
 const ppuOnly = args.includes("--ppu-only");
 const adoptExistingPpu = args.includes("--adopt-existing-ppu");
 const spuChain = args.includes("--spu-chain");
+const spuStaticLib = args.includes("--spu-static-lib");
 const gameRuntimeFirmware = args.includes("--game-runtime-firmware");
 const profileSpuEdges = args.includes("--spu-profile-edges");
 const spuEdgeProfile = option("spu-edge-profile");
@@ -660,6 +661,7 @@ function buildTitle(scratch) {
     run(process.execPath, [
       spuBundler, spuIr, join(output, "spu"), "--regions", `--jobs=${jobs}`, `--overlay-catalog=${overlayCatalog}`,
       ...(spuChain ? ["--chain"] : []),
+      ...(spuStaticLib ? ["--static-lib"] : []),
       ...(profileSpuEdges ? ["--profile-edges"] : []),
       ...(spuEdgeProfile || shardSpuByImage ? [`--program-catalog=${programCatalog}`] : []),
       ...(spuEdgeProfile ? [`--edge-profile=${resolve(spuEdgeProfile)}`] : []),

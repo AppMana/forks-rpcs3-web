@@ -158,7 +158,7 @@ if (chain) {
   const ir = join(outputDirectory, "spu-chain.ll");
   execFileSync(process.env.RPCS3_CLANG || "/usr/lib/llvm-22/bin/clang", [
     "--target=wasm32-unknown-unknown", "-O3", "-ffreestanding", "-matomics", "-mbulk-memory",
-    "-fPIC", "-S", "-emit-llvm", source, "-o", ir,
+    ...(staticLib ? [] : ["-fPIC"]), "-S", "-emit-llvm", source, "-o", ir,
     "-DRPCS3_SPU_CHAIN_WGSL_HANDOFF=1",
     ...(profileEdges ? ["-DRPCS3_SPU_CHAIN_PROFILE=1"] : []),
     ...(regionHandoff ? ["-DRPCS3_SPU_CHAIN_REGION_HANDOFF=1"] : []),
@@ -186,11 +186,15 @@ if (staticLib) {
     "#include <cstdint>",
     "#include <vector>",
     "extern void spu_web_aot_register(const uint32_t* pairs, uint32_t count);",
+    "extern bool spu_web_aot_register_overlay(const uint32_t* words, uint32_t count);",
     'extern "C" {',
   ];
+  const symIndex = new Map();
   for (let i = 0; i < entries.length; ++i) {
+    symIndex.set(entries[i].symbol, i);
     lines.push(`void spu_static_fn_${i}(void*, void*, uint64_t) __asm__("${entries[i].symbol}");`);
   }
+  const overlays = [...(overlayCatalog ? JSON.parse(readFileSync(overlayCatalog, "utf8")) : []), ...(baseManifest?.overlays ?? [])];
   lines.push("uint32_t rpcs3_web_register_static_spu_blocks() {");
   lines.push("  static const uint32_t k_pcs[] = {");
   for (let i = 0; i < entries.length; i += 8) {
@@ -206,6 +210,19 @@ if (staticLib) {
   lines.push("  std::vector<uint32_t> pairs(k_count * 2u);");
   lines.push("  for (uint32_t i = 0; i < k_count; ++i) { pairs[i * 2u] = k_pcs[i]; pairs[i * 2u + 1u] = k_fns[i]; }");
   lines.push("  spu_web_aot_register(pairs.data(), k_count);");
+  for (let oi = 0; oi < overlays.length; ++oi) {
+    const ov = overlays[oi];
+    const validEntries = (ov.entries ?? []).filter(([, opcode, name]) => symIndex.has(name) && opcode);
+    if (!validEntries.length || !Array.isArray(ov.signature) || ov.signature.length !== 4) continue;
+    lines.push(`  { static const uint32_t ov_${oi}[] = {`);
+    lines.push(`    ${ov.signature.map((w) => `0x${(w >>> 0).toString(16)}u`).join(", ")}, 0x${(ov.extent >>> 0).toString(16)}u,`);
+    for (const [offset, opcode, name] of validEntries) {
+      const idx = symIndex.get(name);
+      lines.push(`    0x${(offset >>> 0).toString(16)}u, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&spu_static_fn_${idx})), 0x${(opcode >>> 0).toString(16)}u,`);
+    }
+    lines.push("  };");
+    lines.push(`  spu_web_aot_register_overlay(ov_${oi}, ${validEntries.length}u); }`);
+  }
   lines.push("  return k_count;");
   lines.push("}");
   lines.push('} // extern "C"');
