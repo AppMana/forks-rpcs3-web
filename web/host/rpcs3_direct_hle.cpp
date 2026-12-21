@@ -98,20 +98,27 @@ extern "C"
 	extern const size_t g_ppu_static_count_EBOOT_BIN __attribute__((weak));
 
 	// IL2CPP-style O(log N) lookup over the sorted parallel .rodata arrays.
-	// Zero heap allocation, zero startup copy.
-	RPCS3_DIRECT_EXPORT u32 rpcs3_web_lookup_static_title_fn(u32 addr)
+	// Uses upper_bound - 1 so interior block resume PCs (folded into their owning
+	// function by form_regions()) resolve straight to their owning entry function.
+	RPCS3_DIRECT_EXPORT __attribute__((weak)) u32 rpcs3_web_lookup_static_title_fn(u32 addr)
 	{
 		if (!&g_ppu_static_count_EBOOT_BIN || !g_ppu_static_count_EBOOT_BIN)
 			return 0;
 		const u32* begin = g_ppu_static_addrs_EBOOT_BIN;
 		const u32* end = begin + g_ppu_static_count_EBOOT_BIN;
-		const u32* it = std::lower_bound(begin, end, addr);
-		if (it == end || *it != addr)
+		if (addr < *begin)
+			return 0;
+		const u32* it = std::upper_bound(begin, end, addr);
+		if (it == begin)
+			return 0;
+		--it;
+		// Sanity-bound interior offset to 256 KiB from the owning function entry.
+		if (addr - *it >= 0x40000u)
 			return 0;
 		return static_cast<u32>(reinterpret_cast<uptr>(g_ppu_static_fns_EBOOT_BIN[it - begin]));
 	}
 
-	RPCS3_DIRECT_EXPORT u32 rpcs3_web_register_static_title_blocks()
+	RPCS3_DIRECT_EXPORT __attribute__((weak)) u32 rpcs3_web_register_static_title_blocks()
 	{
 		if (!&g_ppu_static_count_EBOOT_BIN || !g_ppu_static_count_EBOOT_BIN)
 			return 0;

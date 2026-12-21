@@ -1267,6 +1267,9 @@ extern u32 ppu_web_aot_blocks()
 	return g_ppu_web_aot_registered_count.load();
 }
 
+#ifdef RPCS3_STATIC_TITLE_LINK
+extern "C" u32 rpcs3_web_lookup_static_title_fn(u32 addr);
+#endif
 // (guest address, table index) pairs; hooked addresses stay with the hook
 extern void ppu_web_aot_register(const u32* pairs, u32 count)
 {
@@ -4910,6 +4913,14 @@ void ppu_thread::exec_task()
 		}
 		if (web_fail_closed)
 		{
+#ifdef RPCS3_STATIC_TITLE_LINK
+			if (const u32 owner_idx = rpcs3_web_lookup_static_title_fn(web_instruction_pc))
+			{
+				const u32 pair[2]{web_instruction_pc, owner_idx};
+				ppu_web_aot_register(pair, 1);
+				continue;
+			}
+#endif
 			if (ppu_web_jit_compile_sync(web_instruction_pc))
 			{
 				continue;

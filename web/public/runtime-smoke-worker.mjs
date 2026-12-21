@@ -1057,9 +1057,10 @@ scope.addEventListener("message", async (event) => {
     const { default: createRPCS3 } = reuse ? { default: undefined } : await import(coreUrl);
     let mainInstance = reuse ? persistentMainInstance : undefined;
     let mainMemory = reuse ? persistentMainMemory : undefined;
+    const coreWasmName = coreUrl.split("/").pop().replace(/\.mjs(\?.*)?$/, ".wasm");
     const [mainWasm, aotWasm, spuAotWasm] = reuse ? [] : await Promise.all([
       event.data.ppuAot === true || event.data.spuAot === true || typeof event.data.ppuAotBundle === "string" || typeof event.data.spuAotBundle === "string"
-        ? WebAssembly.compileStreaming(fetch(resolveCoreFile("rpcs3-web.wasm"))) : undefined,
+        ? WebAssembly.compileStreaming(fetch(resolveCoreFile(coreWasmName))) : undefined,
       event.data.ppuAot === true
         ? WebAssembly.compileStreaming(fetch("./fixtures/web_dispatch_conformance-aot.wasm")) : undefined,
       event.data.spuAot === true
@@ -1099,8 +1100,9 @@ scope.addEventListener("message", async (event) => {
       const manifestUrl = new URL(url, scope.location.href).href;
       return { manifestUrl, bundle: openAotBundle?.(kind, manifestUrl, { eager: true }) };
     };
+    const hasStaticPpu = typeof module._rpcs3_web_register_static_title_blocks === "function";
     const spuBundle = prepareBundle("SPU", event.data.spuAotBundle);
-    const ppuBundle = prepareBundle("PPU", event.data.ppuAotBundle);
+    const ppuBundle = hasStaticPpu ? undefined : prepareBundle("PPU", event.data.ppuAotBundle);
     persistentMainInstance = mainInstance;
     persistentMainMemory = mainMemory;
     frameCounterAddress = module.ccall("rpcs3_webgpu_frame_counter_address", "number", [], []) >>> 0;
@@ -1356,8 +1358,15 @@ scope.addEventListener("message", async (event) => {
     autoRecomp = !strictAot && event.data.autoRecomp !== false && event.data.ppuAot !== true;
     const linkPrebuiltPrx = strictAot && typeof event.data.prxAotIndex === "string";
     const ppuBackend = strictAot || event.data.ppuBackend === "aot" || event.data.ppuAot === true ? "aot" : "jit";
-    if (strictAot && (!suspendingCore || typeof event.data.ppuAotBundle !== "string" || typeof event.data.spuAotBundle !== "string")) {
+    if (strictAot && (!suspendingCore || (!hasStaticPpu && typeof event.data.ppuAotBundle !== "string") || typeof event.data.spuAotBundle !== "string")) {
       throw new Error("Strict AOT requires JSPI and prebuilt PPU and SPU bundles");
+    }
+    if (hasStaticPpu && module._rpcs3_web_ppu_register_instance_span && mainInstance?.exports?.__indirect_function_table) {
+      const staticEnd = mainInstance.exports.__indirect_function_table.length;
+      if (staticEnd > 1) {
+        module.ccall("rpcs3_web_ppu_register_instance_span", null, ["number", "number"], [1, staticEnd]);
+        recordLog(`Static title PPU: registered monolithic tail-call span 1+${staticEnd - 1} (direct C-ABI HLE active)`);
+      }
     }
     const ppuSemanticsVersion = module._rpcs3_web_ppu_codegen_semantics_version
       ? module.ccall("rpcs3_web_ppu_codegen_semantics_version", "number", [], []) >>> 0
@@ -1406,7 +1415,7 @@ scope.addEventListener("message", async (event) => {
       });
     }
     if (!reuse) {
-      if (strictAot && (!ppuAotTable || !spuAotTable)) {
+      if (strictAot && ((!hasStaticPpu && !ppuAotTable) || !spuAotTable)) {
         throw new Error("Strict AOT could not register compatible PPU and SPU bundles");
       }
       if (module._rpcs3_web_set_strict_aot || strictAot) {
