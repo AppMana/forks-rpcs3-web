@@ -147,8 +147,6 @@ error_code sys_mutex_destroy(ppu_thread& ppu, u32 mutex_id)
 
 error_code sys_mutex_lock(ppu_thread& ppu, u32 mutex_id, u64 timeout)
 {
-	ppu.state += cpu_flag::wait;
-
 	sys_mutex.trace("sys_mutex_lock(mutex_id=0x%x, timeout=0x%llx)", mutex_id, timeout);
 
 	const auto mutex = idm::get<lv2_obj, lv2_mutex>(mutex_id, [&, notify = lv2_obj::notify_all_t()](lv2_mutex& mutex)
@@ -172,6 +170,7 @@ error_code sys_mutex_lock(ppu_thread& ppu, u32 mutex_id, u64 timeout)
 
 		if (result == CELL_EBUSY)
 		{
+			ppu.state += cpu_flag::wait;
 			lv2_obj::prepare_for_sleep(ppu);
 
 			ppu.cancel_sleep = 1;
@@ -311,7 +310,9 @@ error_code sys_mutex_lock(ppu_thread& ppu, u32 mutex_id, u64 timeout)
 
 error_code sys_mutex_trylock(ppu_thread& ppu, u32 mutex_id)
 {
+#ifndef RPCS3_WEB
 	ppu.state += cpu_flag::wait;
+#endif
 
 	sys_mutex.trace("sys_mutex_trylock(mutex_id=0x%x)", mutex_id);
 
@@ -340,7 +341,9 @@ error_code sys_mutex_trylock(ppu_thread& ppu, u32 mutex_id)
 
 error_code sys_mutex_unlock(ppu_thread& ppu, u32 mutex_id)
 {
+#ifndef RPCS3_WEB
 	ppu.state += cpu_flag::wait;
+#endif
 
 	sys_mutex.trace("sys_mutex_unlock(mutex_id=0x%x)", mutex_id);
 

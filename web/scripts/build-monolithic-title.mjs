@@ -19,6 +19,8 @@ const outDir = opt("out");
 const name = opt("name") || "title";
 const jobs = opt("jobs") || "16";
 const fastLink = args.includes("--fast-link");
+const returnDispatch = args.includes("--return-dispatch");
+const prxLibs = opt("prx-libs") || "";
 const spuLiftCache = opt("spu-lift-cache") || join(outDir || "/tmp", "spu-lift-cache");
 const pruneUnused = !args.includes("--no-spu-prune-unused");
 
@@ -66,6 +68,7 @@ const cmakeArgs = [
   `-DRPCS3_STATIC_TITLE_REGISTER_CPP=${join(ppuOut, "EBOOT_BIN_static_register.cpp")}`,
   `-DRPCS3_STATIC_SPU_LIB=${join(spuOut, "spu/libspu_static.a")}`,
   `-DRPCS3_STATIC_SPU_REGISTER_CPP=${join(spuOut, "spu/spu_static_register.cpp")}`,
+  ...(prxLibs ? [`-DRPCS3_STATIC_PRX_LIBS=${prxLibs}`] : []),
   `-DRPCS3_STATIC_OUTPUT_NAME=rpcs3-${name}`,
   "-DCMAKE_CXX_SCAN_FOR_MODULES=OFF",
   "-DCMAKE_BUILD_TYPE=Release",

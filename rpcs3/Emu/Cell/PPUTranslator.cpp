@@ -78,6 +78,11 @@ void PPUTranslator::prepare()
 				m_wasm_part_blocks.emplace(func.addr);
 			}
 		}
+		static const bool s_shadow_lr = []() {
+			const char* env = std::getenv("RPCS3_PPU_SHADOW_LR");
+			return env && env[0] == '1';
+		}();
+		m_wasm_shadow_lr = s_shadow_lr;
 	}
 
 	// Initialize transform passes
@@ -894,6 +899,29 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect, bool link)
 	}
 
 	m_ir->SetInsertPoint(block);
+	if (m_wasm_shadow_lr && !indirect && link && m_function->getReturnType()->isIntegerTy(32))
+	{
+		const u32 ret_pc = static_cast<u32>(m_addr + 4);
+		const auto ret_val = m_ir->CreateCall(callee, {m_exec, m_thread, seg0, m_base, GetGpr(0), GetGpr(1), GetGpr(2)});
+		ret_val->setCallingConv(CallingConv::C);
+		ret_val->setTailCallKind(llvm::CallInst::TCK_NoTail);
+		const auto cont_bb = m_wasm_local_blocks.find(ret_pc);
+		const auto unwind_bb = BasicBlock::Create(m_context, "__shadow_lr_unwind", m_function);
+		const auto is_ok = m_ir->CreateOr(
+			m_ir->CreateICmpEQ(ret_val, m_ir->getInt32(0)),
+			m_ir->CreateICmpEQ(ret_val, m_ir->getInt32(ret_pc)));
+		if (cont_bb != m_wasm_local_blocks.end())
+		{
+			m_ir->CreateCondBr(is_ok, cont_bb->second, unwind_bb, m_md_likely);
+		}
+		else
+		{
+			m_ir->CreateBr(unwind_bb);
+		}
+		m_ir->SetInsertPoint(unwind_bb);
+		m_ir->CreateRet(ret_val);
+		return;
+	}
 	const auto c = m_ir->CreateCall(callee, {m_exec, m_thread, seg0, m_base, GetGpr(0), GetGpr(1), GetGpr(2)});
 	c->setTailCallKind(m_wasm_aot ? llvm::CallInst::TCK_MustTail : llvm::CallInst::TCK_Tail);
 	c->setCallingConv(m_wasm_aot ? CallingConv::C : CallingConv::GHC);
