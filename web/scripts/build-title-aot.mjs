@@ -247,7 +247,7 @@ function writeLinkJson(path, value) {
   }
 }
 
-function readCachedPpu(moduleDir, sha1, relocatable, sourceHash) {
+function readCachedPpu(moduleDir, sha1, relocatable, sourceHash, expectReturnDispatch) {
   try {
     try {
       const stamp = JSON.parse(readFileSync(join(moduleDir, "build-input.json"), "utf8"));
@@ -257,7 +257,7 @@ function readCachedPpu(moduleDir, sha1, relocatable, sourceHash) {
     }
     const manifest = JSON.parse(readFileSync(join(moduleDir, "manifest.json"), "utf8"));
     const policy = manifest.codegen;
-    if (manifest.version !== 2 || manifest.sha1 !== sha1 || policy?.returnDispatch !== Boolean(ppuReturnDispatch.length) ||
+    if (manifest.version !== 2 || manifest.sha1 !== sha1 || policy?.returnDispatch !== expectReturnDispatch ||
       policy.inlineReads !== true || policy.inlineWrites !== Boolean(ppuStores.length) ||
       policy.wasmRegions !== !ppuRegions.length || (policy.inlineWrites && policy.inlineStoreAbi !== 1) ||
       !Array.isArray(manifest.parts) || !manifest.parts.length ||
@@ -543,12 +543,13 @@ function buildTitle(scratch) {
       const manifestPath = hasPpuCode && !spuOnly ? join(moduleDir, "manifest.json") : null;
       if (manifestPath) {
         const hleExports = kind === "firmware" && relocatable ? ["--link-hle-exports"] : [];
-        const codegenArgs = [...ppuReturnDispatch, ...hleExports, ...ppuRegions, ...ppuStores];
+        const dispatchArgs = (kind === "firmware" && relocatable) ? ["--return-dispatch"] : ppuReturnDispatch;
+        const codegenArgs = [...dispatchArgs, ...hleExports, ...ppuRegions, ...ppuStores];
         const sourceHash = createHash("sha256").update(JSON.stringify({
           hash, sha1, relocatable, compiler, compilerSize, compilerModified, codegenArgs,
           environment: Object.keys(ppuCodegenEnvironment).length ? ppuCodegenEnvironment : undefined,
         })).digest("hex");
-        let manifest = readCachedPpu(moduleDir, sha1, relocatable, sourceHash);
+        let manifest = readCachedPpu(moduleDir, sha1, relocatable, sourceHash, dispatchArgs.length > 0);
         if (!manifest) {
           mkdirSync(moduleDir, { recursive: true });
           writeLinkJson(join(moduleDir, "build-input.json"), { sourceHash: null });
