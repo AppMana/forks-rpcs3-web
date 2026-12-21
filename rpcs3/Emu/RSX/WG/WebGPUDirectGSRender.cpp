@@ -415,7 +415,64 @@ namespace
 	constexpr u32 mlaa_capture_bytes = mlaa_capture_width * mlaa_capture_height * 4;
 	std::string mlaa_verify_bundle;
 	std::array<char, 256> mlaa_comparison_json{};
+	std::atomic<bool> g_gpu_mlaa_enabled{false};
+	WGPUTexture g_gpu_mlaa_pending_surface = nullptr;
+	u64 g_gpu_mlaa_pending_seq = 0;
+	u32 g_gpu_mlaa_pending_host_base = 0;
+	u32 g_gpu_mlaa_pending_host_end = 0;
+	u64 g_gpu_mlaa_dispatches = 0;
+	u64 g_gpu_mlaa_skipped_readbacks = 0;
+	u64 g_gpu_mlaa_skipped_uploads = 0;
 }
+
+EM_JS(void, rpcs3_web_direct_gpu_mlaa_prepare, (WGPUDevice device, u32 width, u32 height), {
+	const gpu = WebGPU.getJsObject(device);
+	self.__rpcs3FastMlaa = import(new URL("/rpcs3-mlaa-fast-wgsl.mjs", location.origin).href).then(async module => {
+		const pass = await module.createFastMlaaPass(gpu, { width, height, format: "bgra8unorm", outputAlpha: -1 });
+		const scratch = gpu.createTexture({
+			size: { width, height },
+			format: "bgra8unorm",
+			usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+		});
+		const scratchView = scratch.createView();
+		const targetViews = new WeakMap();
+		const ready = { pass, scratch, scratchView, targetViews, width, height };
+		self.__rpcs3FastMlaaReady = ready;
+		return ready;
+	}).catch(error => {
+		console.error("RPCS3 fast GPU MLAA preparation failed", error);
+		self.__rpcs3FastMlaaReady = null;
+		return null;
+	});
+});
+
+EM_JS(int, rpcs3_web_direct_gpu_mlaa_encode, (WGPUDevice device, WGPUQueue queue, WGPUTexture surface, u32 width, u32 height), {
+	const ready = self.__rpcs3FastMlaaReady;
+	if (!ready || ready.width !== width || ready.height !== height) return 0;
+	const gpu = WebGPU.getJsObject(device);
+	const q = WebGPU.getJsObject(queue);
+	const target = WebGPU.getJsObject(surface);
+	let targetView = ready.targetViews.get(target);
+	if (!targetView) {
+		targetView = target.createView();
+		ready.targetViews.set(target, targetView);
+	}
+	const encoder = gpu.createCommandEncoder({ label: "rpcs3-fast-mlaa" });
+	encoder.copyTextureToTexture({ texture: target }, { texture: ready.scratch }, { width, height });
+	ready.pass.encode(encoder, ready.scratchView, targetView);
+	q.submit([encoder.finish()]);
+	return 1;
+});
+
+EM_JS(void, rpcs3_web_direct_gpu_mlaa_release, (), {
+	const pending = self.__rpcs3FastMlaa;
+	self.__rpcs3FastMlaa = null;
+	self.__rpcs3FastMlaaReady = null;
+	pending?.then(ready => {
+		ready?.pass.destroy();
+		ready?.scratch.destroy();
+	});
+});
 
 EM_JS(void, rpcs3_web_direct_mlaa_prepare, (WGPUDevice device, const char* bundle, u32 width, u32 height), {
 	const gpu = WebGPU.getJsObject(device);
@@ -748,6 +805,8 @@ void WebGPUDirectGSRender::on_init_thread()
 	restore_color_surfaces();
 	if (!mlaa_verify_bundle.empty())
 		rpcs3_web_direct_mlaa_prepare(m_device, mlaa_verify_bundle.c_str(), mlaa_capture_width, mlaa_capture_height);
+	if (g_gpu_mlaa_enabled.load(std::memory_order_acquire))
+		rpcs3_web_direct_gpu_mlaa_prepare(m_device, mlaa_capture_width, mlaa_capture_height);
 #endif
 	rsx_log.success("WebGPU direct: device ready on the RSX thread (surface %s)", m_ready ? "configured" : "missing");
 }
@@ -761,6 +820,9 @@ void WebGPUDirectGSRender::on_exit()
 	if (saving_renderer_state.load())
 		save_color_surfaces();
 	rpcs3_web_direct_mlaa_release();
+	rpcs3_web_direct_gpu_mlaa_release();
+	g_gpu_mlaa_pending_surface = nullptr;
+	g_gpu_mlaa_pending_seq = 0;
 	release_surface_readback();
 	if (m_surface_readback_storage)
 	{
@@ -1018,6 +1080,36 @@ namespace
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_mlaa_set_verify_bundle(const char* url)
 {
 	mlaa_verify_bundle = url;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_gpu_mlaa(u32 enabled)
+{
+	g_gpu_mlaa_enabled.store(enabled != 0, std::memory_order_release);
+	g_gpu_mlaa_pending_surface = nullptr;
+	g_gpu_mlaa_pending_seq = 0;
+	g_gpu_mlaa_dispatches = 0;
+	g_gpu_mlaa_skipped_readbacks = 0;
+	g_gpu_mlaa_skipped_uploads = 0;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_gpu_mlaa_dispatches()
+{
+	return static_cast<u32>(g_gpu_mlaa_dispatches);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_gpu_mlaa_skipped_readbacks()
+{
+	return static_cast<u32>(g_gpu_mlaa_skipped_readbacks);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_gpu_mlaa_skipped_uploads()
+{
+	return static_cast<u32>(g_gpu_mlaa_skipped_uploads);
+}
+
+bool rpcs3_web_gpu_mlaa_active()
+{
+	return g_gpu_mlaa_enabled.load(std::memory_order_relaxed) && g_gpu_mlaa_dispatches > 0;
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_mlaa_capture_arm(u32 enabled, u32 first_frame, u32 sync_spu)
@@ -1282,6 +1374,22 @@ bool WebGPUDirectGSRender::scaled_image_from_memory(const rsx::blit_src_info& sr
 		match->height == mlaa_capture_height && dst.clip_height == mlaa_capture_height;
 	if (upload)
 	{
+		if (g_gpu_mlaa_enabled.load(std::memory_order_relaxed) &&
+			g_gpu_mlaa_pending_surface == match->texture &&
+			match->width == mlaa_capture_width && match->height == mlaa_capture_height)
+		{
+			const u32 src_end = src_address + (dst.clip_height - 1) * src.pitch + row_bytes;
+			if (src_address >= g_gpu_mlaa_pending_host_base && src_end <= g_gpu_mlaa_pending_host_end)
+			{
+				g_gpu_mlaa_skipped_uploads++;
+				if (x + dst.clip_width >= match->width && y + dst.clip_height >= match->height)
+					g_gpu_mlaa_pending_surface = nullptr;
+				match->write_seq = ++m_surface_write_seq;
+				vm::note_write(dst_address, dst_size);
+				write_barrier(dst_address, dst_size);
+				return true;
+			}
+		}
 		utils::frame_timing::phase_scope timing(utils::frame_timing::phase::blit_upload);
 		const u32 src_size = (dst.clip_height - 1) * src.pitch + row_bytes;
 		if ((src_address & 3) || !vm::check_addr(src_address, vm::page_readable, src_size) ||
@@ -1326,6 +1434,34 @@ bool WebGPUDirectGSRender::scaled_image_from_memory(const rsx::blit_src_info& sr
 		write_barrier(dst_address, dst_size);
 		trace_memory_transfer("WebGPU upload", src_address, src_size, dst_address, dst_size, src.pitch, dst.pitch);
 		return true;
+	}
+
+	if (g_gpu_mlaa_enabled.load(std::memory_order_relaxed) &&
+		match->width == mlaa_capture_width && match->height == mlaa_capture_height)
+	{
+		const u32 dst_end = dst_address + dst_size;
+		if (g_gpu_mlaa_pending_surface == match->texture && g_gpu_mlaa_pending_seq == match->write_seq &&
+			dst_address >= g_gpu_mlaa_pending_host_base && dst_end <= g_gpu_mlaa_pending_host_end)
+		{
+			g_gpu_mlaa_skipped_readbacks++;
+			return true;
+		}
+		if (!x && !y && dst.clip_height == match->height && dst.clip_width >= (match->width + 1) / 2)
+		{
+			end_pass();
+			submit_commands();
+			if (rpcs3_web_direct_gpu_mlaa_encode(m_device, m_queue, match->texture, match->width, match->height))
+			{
+				g_gpu_mlaa_dispatches++;
+				g_gpu_mlaa_skipped_readbacks++;
+				g_gpu_mlaa_pending_surface = match->texture;
+				g_gpu_mlaa_pending_seq = ++m_surface_write_seq;
+				match->write_seq = g_gpu_mlaa_pending_seq;
+				g_gpu_mlaa_pending_host_base = dst_address;
+				g_gpu_mlaa_pending_host_end = dst_address + dst.pitch * match->height;
+				return true;
+			}
+		}
 	}
 
 	auto& cache = m_surface_readback;

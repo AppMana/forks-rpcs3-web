@@ -131,6 +131,7 @@ atomic_t<u64> g_spu_web_instruction_count{0};
 atomic_t<u32> g_spu_web_last_pc[6]{};
 
 #ifdef RPCS3_WEB_JSPI
+bool rpcs3_web_gpu_mlaa_active();
 enum class spu_web_mlaa_mode : u32
 {
 	disabled, verify, hle, hle_edges, hle_runs, hle_compact, verify_compact, verify_transpose, hle_transpose, hle_without_transpose
@@ -356,7 +357,8 @@ static bool spu_web_mlaa_step(spu_thread& spu, spu_web_mlaa_mode mode)
 		return false;
 	}
 
-	spu_web_mlaa_classify(spu, pending.rows, nullptr);
+	if (!rpcs3_web_gpu_mlaa_active())
+		spu_web_mlaa_classify(spu, pending.rows, nullptr);
 	spu.pc = spu_mlaa_return;
 	spu_web_note_mlaa_dispatch(spu);
 	return true;
@@ -488,6 +490,15 @@ static bool spu_web_mlaa_run_step(spu_thread& spu, spu_web_mlaa_mode mode)
 		!spu_web_mlaa_run_match(spu, pending.args))
 		return false;
 
+	if (mode != spu_web_mlaa_mode::verify && rpcs3_web_gpu_mlaa_active())
+	{
+		for (u32 row = 0; row < 4; ++row)
+			spu.gpr[3]._u32[3 - row] = pending.args.lists[row];
+		spu.pc = spu_mlaa_run_return;
+		spu_web_note_mlaa_dispatch(spu);
+		return true;
+	}
+
 	for (u32 row = 0; row < 4; ++row)
 	{
 		const auto* pixels = spu_web_mlaa_pixels(spu, pending.args.rows[row]);
@@ -604,7 +615,9 @@ static bool spu_web_mlaa_compact_step(spu_thread& spu, bool verify)
 		pending.sp = spu.gpr[1]._u32[3];
 		return false;
 	}
-	spu.gpr[3] = spu_web_mlaa_compact_spans(data, count, row_a, row_b);
+	spu.gpr[3] = rpcs3_web_gpu_mlaa_active()
+		? v128::from32r(0, 0, 0, 0)
+		: spu_web_mlaa_compact_spans(data, count, row_a, row_b);
 	spu.pc = spu_mlaa_compact_return;
 	spu_web_note_mlaa_dispatch(spu);
 	return true;
@@ -650,6 +663,12 @@ static bool spu_web_mlaa_transpose_step(spu_thread& spu, bool verify)
 	};
 	if (!spu_web_mlaa_matches_code<spu_mlaa_transpose_entry, 0xa12c, 0x95a8, 0xa030, 0xb7e0, 0x70>(spu, expected))
 		return false;
+	if (!verify && rpcs3_web_gpu_mlaa_active())
+	{
+		spu.pc = return_pc;
+		spu_web_note_mlaa_dispatch(spu);
+		return true;
+	}
 	const auto* src = spu._ptr<u8>(source);
 	auto* dst = verify ? pending.tile.data() : spu._ptr<u8>(destination);
 	for (u32 y = 0; y < size; y += 4)
@@ -2063,71 +2082,130 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 		auto* owner = trace_us ? &g_spu_web_dma_reservation_owners[(ea & 0xff80) >> 7] : nullptr;
 		double started = 0;
 		u64 observed_owner = 0;
-		auto [reservation, stamp] = owner
-			? vm::reservation_lock(ea, required, &slow_paths, [&]
-			{
-				started = utils::frame_timing::now_us();
-				observed_owner = owner->load(std::memory_order_relaxed);
-			})
-			: vm::reservation_lock(ea, required, Profile ? &slow_paths : nullptr);
-		const double wait_us = started ? utils::frame_timing::now_us() - started : 0;
-		if (stamp == umax) [[unlikely]]
+		if constexpr (IsGet)
 		{
-			fmt::throw_exception("SPU DMA could not reserve guest memory: eal=0x%x size=0x%x", ea, chunk);
-		}
-		if (owner)
-			owner->store((u64{1} << 63) | (u64{spu->pc} << 32) | (ea & -128u), std::memory_order_relaxed);
-		u32 transition = 0;
-		if constexpr (CaptureTransition)
-			transition = spu_web_find_put_transition(ea, destination, source, chunk, rule);
-		std::memcpy(destination, source, chunk);
-		u64 transition_sequence = 0;
-		if (watch_descriptor) [[unlikely]]
-			transition_sequence = spu_web_record_descriptor_dma(*spu, transfer_ea, lsa, transfer_size, local_store, IsGet, ea, chunk, transition);
-		if (owner)
-			owner->store(0, std::memory_order_relaxed);
-		reservation.release(stamp + (IsGet ? 0 : 128));
-		if (owner && wait_us >= trace_us) [[unlikely]]
-		{
-			const u32 event = g_spu_web_reservation_trace_events.fetch_add(1);
-			if (event < 4096)
+			// Match vanilla RPCS3's accurate DMA GET: read optimistically against the
+			// reservation stamp instead of taking an exclusive lock on every 128-byte line.
+			auto& res = vm::reservation_acquire(ea);
+			u64 spin = 0;
+			u64 stamp = 0;
+			while (true)
 			{
-				const char* kind = !observed_owner ? "unknown" : static_cast<u32>(observed_owner) == (ea & -128u) ? "same-line" : "aliased-line";
-				std::fprintf(stderr, "RPCS3 Web SPU reservation wait: event=%u direction=%s kind=%s pc=0x%05x lr=0x%05x ea=0x%08x owner_pc=0x%05x owner_line=0x%08x start_us=%.0f wait_us=%.0f completed_flip=%u\n",
-					event, IsGet ? "get" : "put", kind, spu->pc, spu->gpr[0]._u32[3], ea, static_cast<u32>((observed_owner >> 32) & 0x3ffff),
-					static_cast<u32>(observed_owner), started, wait_us, rpcs3_webgpu_frame_counter());
-			}
-			else if (event == 4096)
-				std::fprintf(stderr, "RPCS3 Web SPU reservation wait trace reached its 4096-event limit\n");
-		}
-		if constexpr (CaptureTransition)
-		{
-			if (transition && spu_web_capture_local_store(*spu, spu->pc, SPU_LS_SIZE))
-			{
-				const uptr source_offset = reinterpret_cast<uptr>(transfer_source) - reinterpret_cast<uptr>(spu->_ptr<u8>(0));
-				const u32 transfer_lsa = source_offset < SPU_LS_SIZE ? static_cast<u32>(source_offset) : umax;
-				std::fprintf(stderr, "RPCS3 Web SPU PUT transition: thread=0x%x pc=0x%05x lr=0x%05x ea=0x%08x before=0x%08x after=0x%08x transfer_ea=0x%08x lsa=0x%05x size=0x%x seq=%llu\n",
-					spu->id, spu->pc, spu->gpr[0]._u32[3], transition, static_cast<u32>(rule >> 32), static_cast<u32>(rule),
-					transfer_ea, transfer_lsa, transfer_size, static_cast<unsigned long long>(transition_sequence));
-				const u32 end = s_spu_web_dma_history_cursor;
-				const u32 source_word = transfer_lsa + (transition - transfer_ea);
-				for (u32 i = 0; transfer_lsa != umax && i < std::min(end, spu_web_dma_history_size); ++i)
+				stamp = res.load();
+				if (!(stamp & vm::rsrv_lock_mask)) [[likely]]
 				{
-					const auto& transfer = s_spu_web_dma_history[(end - 1 - i) % spu_web_dma_history_size];
-					if (!transfer.is_get || transfer.thread != spu->id || transfer.size < sizeof(u32) ||
-						source_word - transfer.lsa > transfer.size - sizeof(u32))
-						continue;
-					const u32 offset = source_word - transfer.lsa;
-					std::fprintf(stderr, "RPCS3 Web SPU PUT preceding GET: pc=0x%05x ea=0x%08x lsa=0x%05x size=0x%x source_word_ea=0x%08x value_recorded=%d fetched_word=0x%08x\n",
-						transfer.pc, transfer.ea, transfer.lsa, transfer.size, transfer.ea + offset,
-						transfer.watched_offset == offset, transfer.watched_offset == offset ? transfer.watched_word : 0);
-					break;
+					std::memcpy(destination, source, chunk);
+					std::atomic_thread_fence(std::memory_order_acquire);
+					if (res.load() == stamp) [[likely]]
+						break;
+				}
+				if constexpr (Profile)
+					++slow_paths;
+				if (!started && owner)
+				{
+					started = utils::frame_timing::now_us();
+					observed_owner = owner->load(std::memory_order_relaxed);
+				}
+				if (spu && spu->state)
+				{
+					const_cast<spu_thread*>(spu)->check_state();
+				}
+				else if (++spin < 15) [[likely]]
+				{
+					busy_wait(300);
+				}
+				else
+				{
+					if ((vm::g_pages[ea / 4096] & required) != required) [[unlikely]]
+						fmt::throw_exception("SPU DMA could not reserve guest memory: eal=0x%x size=0x%x", ea, chunk);
+					std::this_thread::yield();
 				}
 			}
+			const double wait_us = started ? utils::frame_timing::now_us() - started : 0;
+			if (watch_descriptor) [[unlikely]]
+				spu_web_record_descriptor_dma(*spu, transfer_ea, lsa, transfer_size, local_store, true, ea, chunk, 0);
+			if (owner && wait_us >= trace_us) [[unlikely]]
+			{
+				const u32 event = g_spu_web_reservation_trace_events.fetch_add(1);
+				if (event < 4096)
+				{
+					const char* kind = !observed_owner ? "unknown" : static_cast<u32>(observed_owner) == (ea & -128u) ? "same-line" : "aliased-line";
+					std::fprintf(stderr, "RPCS3 Web SPU reservation wait: event=%u direction=get kind=%s pc=0x%05x lr=0x%05x ea=0x%08x owner_pc=0x%05x owner_line=0x%08x start_us=%.0f wait_us=%.0f completed_flip=%u\n",
+						event, kind, spu->pc, spu->gpr[0]._u32[3], ea, static_cast<u32>((observed_owner >> 32) & 0x3ffff),
+						static_cast<u32>(observed_owner), started, wait_us, rpcs3_webgpu_frame_counter());
+				}
+				else if (event == 4096)
+					std::fprintf(stderr, "RPCS3 Web SPU reservation wait trace reached its 4096-event limit\n");
+			}
 		}
-		if (notify_waiters && vm::g_web_spu_waiter_addr[vm::web_spu_waiter_slot(ea)].load(std::memory_order_relaxed) != 0) [[unlikely]]
+		else
 		{
-			vm::web_notify_spu_waiter(ea & -128u);
+			auto [reservation, stamp] = owner
+				? vm::reservation_lock(ea, required, &slow_paths, [&]
+				{
+					started = utils::frame_timing::now_us();
+					observed_owner = owner->load(std::memory_order_relaxed);
+				})
+				: vm::reservation_lock(ea, required, Profile ? &slow_paths : nullptr);
+			const double wait_us = started ? utils::frame_timing::now_us() - started : 0;
+			if (stamp == umax) [[unlikely]]
+			{
+				fmt::throw_exception("SPU DMA could not reserve guest memory: eal=0x%x size=0x%x", ea, chunk);
+			}
+			if (owner)
+				owner->store((u64{1} << 63) | (u64{spu->pc} << 32) | (ea & -128u), std::memory_order_relaxed);
+			u32 transition = 0;
+			if constexpr (CaptureTransition)
+				transition = spu_web_find_put_transition(ea, destination, source, chunk, rule);
+			std::memcpy(destination, source, chunk);
+			u64 transition_sequence = 0;
+			if (watch_descriptor) [[unlikely]]
+				transition_sequence = spu_web_record_descriptor_dma(*spu, transfer_ea, lsa, transfer_size, local_store, false, ea, chunk, transition);
+			if (owner)
+				owner->store(0, std::memory_order_relaxed);
+			reservation.release(stamp + 128);
+			if (owner && wait_us >= trace_us) [[unlikely]]
+			{
+				const u32 event = g_spu_web_reservation_trace_events.fetch_add(1);
+				if (event < 4096)
+				{
+					const char* kind = !observed_owner ? "unknown" : static_cast<u32>(observed_owner) == (ea & -128u) ? "same-line" : "aliased-line";
+					std::fprintf(stderr, "RPCS3 Web SPU reservation wait: event=%u direction=put kind=%s pc=0x%05x lr=0x%05x ea=0x%08x owner_pc=0x%05x owner_line=0x%08x start_us=%.0f wait_us=%.0f completed_flip=%u\n",
+						event, kind, spu->pc, spu->gpr[0]._u32[3], ea, static_cast<u32>((observed_owner >> 32) & 0x3ffff),
+						static_cast<u32>(observed_owner), started, wait_us, rpcs3_webgpu_frame_counter());
+				}
+				else if (event == 4096)
+					std::fprintf(stderr, "RPCS3 Web SPU reservation wait trace reached its 4096-event limit\n");
+			}
+			if constexpr (CaptureTransition)
+			{
+				if (transition && spu_web_capture_local_store(*spu, spu->pc, SPU_LS_SIZE))
+				{
+					const uptr source_offset = reinterpret_cast<uptr>(transfer_source) - reinterpret_cast<uptr>(spu->_ptr<u8>(0));
+					const u32 transfer_lsa = source_offset < SPU_LS_SIZE ? static_cast<u32>(source_offset) : umax;
+					std::fprintf(stderr, "RPCS3 Web SPU PUT transition: thread=0x%x pc=0x%05x lr=0x%05x ea=0x%08x before=0x%08x after=0x%08x transfer_ea=0x%08x lsa=0x%05x size=0x%x seq=%llu\n",
+						spu->id, spu->pc, spu->gpr[0]._u32[3], transition, static_cast<u32>(rule >> 32), static_cast<u32>(rule),
+						transfer_ea, transfer_lsa, transfer_size, static_cast<unsigned long long>(transition_sequence));
+					const u32 end = s_spu_web_dma_history_cursor;
+					const u32 source_word = transfer_lsa + (transition - transfer_ea);
+					for (u32 i = 0; transfer_lsa != umax && i < std::min(end, spu_web_dma_history_size); ++i)
+					{
+						const auto& transfer = s_spu_web_dma_history[(end - 1 - i) % spu_web_dma_history_size];
+						if (!transfer.is_get || transfer.thread != spu->id || transfer.size < sizeof(u32) ||
+							source_word - transfer.lsa > transfer.size - sizeof(u32))
+							continue;
+						const u32 offset = source_word - transfer.lsa;
+						std::fprintf(stderr, "RPCS3 Web SPU PUT preceding GET: pc=0x%05x ea=0x%08x lsa=0x%05x size=0x%x source_word_ea=0x%08x value_recorded=%d fetched_word=0x%08x\n",
+							transfer.pc, transfer.ea, transfer.lsa, transfer.size, transfer.ea + offset,
+							transfer.watched_offset == offset, transfer.watched_offset == offset ? transfer.watched_word : 0);
+						break;
+					}
+				}
+			}
+			if (notify_waiters && vm::g_web_spu_waiter_addr[vm::web_spu_waiter_slot(ea)].load(std::memory_order_relaxed) != 0) [[unlikely]]
+			{
+				vm::web_notify_spu_waiter(ea & -128u);
+			}
 		}
 		ea += chunk;
 		destination += chunk;

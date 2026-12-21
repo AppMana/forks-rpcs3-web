@@ -107,6 +107,9 @@ function spuAotStats() {
     mlaaVerifiedByStage,
     mlaaMismatches: module._rpcs3_web_spu_mlaa_mismatches?.() >>> 0,
     mlaaDispatches: module._rpcs3_web_spu_mlaa_dispatches?.() >>> 0,
+    gpuMlaaDispatches: module._rpcs3_web_gpu_mlaa_dispatches?.() >>> 0,
+    gpuMlaaSkippedReadbacks: module._rpcs3_web_gpu_mlaa_skipped_readbacks?.() >>> 0,
+    gpuMlaaSkippedUploads: module._rpcs3_web_gpu_mlaa_skipped_uploads?.() >>> 0,
     wgslRegions: module._rpcs3_web_spu_wgsl_regions?.() >>> 0,
     wgslInstructions: Number(module._rpcs3_web_spu_wgsl_instructions?.() ?? 0n),
   };
@@ -1299,6 +1302,7 @@ scope.addEventListener("message", async (event) => {
     spuMlaaMode = module._rpcs3_web_set_spu_mlaa_mode && mlaaModes.has(event.data.spuMlaaMode)
       ? event.data.spuMlaaMode : "off";
     module._rpcs3_web_set_spu_mlaa_mode?.(mlaaModes.get(spuMlaaMode) ?? 0);
+    module._rpcs3_web_set_gpu_mlaa?.(event.data.gpuMlaa === true ? 1 : 0);
     if (event.data.spursJobChainHle === false && !module._rpcs3_web_set_spurs_job_chain_hle) {
       throw new Error("This core does not support the SPURS job-chain AOT control");
     }
