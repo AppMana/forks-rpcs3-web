@@ -1787,6 +1787,7 @@ namespace wasm_codegen
 		auto* v2i64_ty = llvm::FixedVectorType::get(i64_ty, 2);
 		auto* pages_ty = llvm::ArrayType::get(i32_ty, 0x100000);
 		auto* pages = module.getOrInsertGlobal("__rpcs3_guest_pages", pages_ty);
+		auto* write_pages = module.getOrInsertGlobal("__rpcs3_guest_write_pages", pages_ty);
 		stack_quad_cache_t quad_cache;
 		unsigned inlined_count = 0;
 
@@ -1800,7 +1801,40 @@ namespace wasm_codegen
 			auto* orig_bb = call->getParent();
 			auto* func = orig_bb->getParent();
 			const bool is_stack = is_ppu_stack_derived(guest_addr, func);
-			if (!is_stack) continue;
+			if (!is_stack)
+			{
+				// Non-stack store: fast path through soft write-watch page table
+				// (__rpcs3_guest_write_pages). Falls back to helper when unmapped,
+				// executable, RSX-cached, reservation-watched, or page-straddling.
+				auto* merge_bb = orig_bb->splitBasicBlock(call, "vmhw_m");
+				orig_bb->getTerminator()->eraseFromParent();
+
+				auto* direct_bb = llvm::BasicBlock::Create(ctx, "vmhw_d", func, merge_bb);
+				auto* fallback_bb = llvm::BasicBlock::Create(ctx, "vmhw_f", func, merge_bb);
+
+				llvm::IRBuilder<> ir(orig_bb);
+				auto* page_idx = ir.CreateLShr(guest_addr, 12, "vmhwpi");
+				auto* page_ptr = ir.CreateInBoundsGEP(pages_ty, write_pages, {ir.getInt32(0), page_idx}, "vmhwp");
+				auto* page_val = ir.CreateAlignedLoad(i32_ty, page_ptr, llvm::Align(4), true, "vmhwpv");
+				auto* offset = ir.CreateAnd(guest_addr, 0xfff, "vmhwo");
+				auto* mapped = ir.CreateICmpNE(page_val, ir.getInt32(0), "vmhwm");
+				auto* in_page = ir.CreateICmpULE(offset, ir.getInt32(0x1000 - byte_width), "vmhwin");
+				ir.CreateCondBr(ir.CreateAnd(in_page, mapped, "vmhwgo"), direct_bb, fallback_bb);
+
+				llvm::IRBuilder<> ir_d(direct_bb);
+				auto* host_addr = ir_d.CreateAdd(page_val, offset, "vmhwa");
+				auto* host_ptr = ir_d.CreateIntToPtr(host_addr, llvm::PointerType::getUnqual(ctx), "vmhwpt");
+				ir_d.CreateAlignedStore(val, host_ptr, llvm::Align(1), true);
+				ir_d.CreateBr(merge_bb);
+
+				llvm::IRBuilder<> ir_f(fallback_bb);
+				ir_f.CreateCall(call->getFunctionType(), call->getCalledOperand(), {guest_addr, val});
+				ir_f.CreateBr(merge_bb);
+
+				call->eraseFromParent();
+				++inlined_count;
+				continue;
+			}
 			const int mod16 = get_known_align16_mod(guest_addr, func);
 
 			// 1. Fuse 16-call dcbz cache-line zeroing burst (write64(base + 8*k, 0) for k = 0..15)

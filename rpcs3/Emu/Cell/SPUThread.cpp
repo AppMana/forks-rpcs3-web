@@ -1611,12 +1611,15 @@ extern atomic_t<u64> g_ppu_web_watch_access_sequence;
 struct spu_web_reservation_waiter
 {
 	u32 slot = umax;
+	u32 addr = 0;
 
-	explicit spu_web_reservation_waiter(u32 addr) noexcept
+	explicit spu_web_reservation_waiter(u32 addr_) noexcept
 	{
-		if (addr)
+		if (addr_)
 		{
+			addr = addr_;
 			slot = vm::web_spu_waiter_slot(addr);
+			vm::web_set_write_page_waiter(addr, true);
 			vm::g_web_spu_waiter_addr[slot].fetch_add(1, std::memory_order_seq_cst);
 		}
 	}
@@ -1626,6 +1629,7 @@ struct spu_web_reservation_waiter
 		if (slot != umax)
 		{
 			vm::g_web_spu_waiter_addr[slot].fetch_sub(1, std::memory_order_release);
+			vm::web_set_write_page_waiter(addr, false);
 		}
 	}
 };

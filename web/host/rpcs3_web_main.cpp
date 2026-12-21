@@ -393,6 +393,8 @@ namespace
 				{
 					std::memcpy(page + (addr & 0xfff), &value, sizeof(T));
 					vm::web_note_write_addr(addr, sizeof(T));
+					if (g_ppu_web_watch_address.load() == 0) [[likely]]
+						vm::web_refresh_write_page(page_idx);
 					return;
 				}
 			}
@@ -1083,6 +1085,11 @@ extern "C"
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_vm_page_table_address()
 	{
 		return static_cast<u32>(reinterpret_cast<uptr>(vm::g_web_pages.data()));
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_vm_write_page_table_address()
+	{
+		return static_cast<u32>(reinterpret_cast<uptr>(vm::g_web_write_pages.data()));
 	}
 
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_versions_address()

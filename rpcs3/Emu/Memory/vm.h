@@ -52,6 +52,12 @@ namespace vm
 	// Translate the PS3's u32 address space through 4 KiB forward/reverse page
 	// tables into compact, demand-allocated WebAssembly linear memory.
 	extern std::array<u8*, 0x100000> g_web_pages;
+	// Soft write-watch page table mirroring g_web_pages. Non-null only for writable,
+	// non-executable pages with no active RSX cache watch or SPU/RSX reservation waiter.
+	extern std::array<u8*, 0x100000> g_web_write_pages;
+	void web_watch_write_pages(u32 addr, u32 size) noexcept;
+	void web_set_write_page_waiter(u32 addr, bool add) noexcept;
+	void web_refresh_write_page(u32 page) noexcept;
 	extern std::array<u32, 0x100000> g_web_reverse_pages;
 	void web_map(u32 addr, u32 size, u8* host_ptr);
 	void web_unmap(u32 addr, u32 size);

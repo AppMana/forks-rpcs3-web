@@ -45,6 +45,12 @@ Module["rpcs3PopulatePpuAot"] = (load) => {
         guestPages.__rpcs3_guest_pages = new WebAssembly.Global({ value: "i32", mutable: true }, address);
         continue;
       }
+      if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_guest_write_pages") {
+        const address = wasmExports["rpcs3_web_vm_write_page_table_address"]?.() >>> 0;
+        if (!address) throw new Error("PPU module requires a guest write-watch page table from the runtime");
+        guestPages.__rpcs3_guest_write_pages = new WebAssembly.Global({ value: "i32", mutable: true }, address);
+        continue;
+      }
       if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_page_versions") {
         const address = wasmExports["rpcs3_web_versions_address"]?.() >>> 0;
         if (!address) throw new Error("PPU module requires a page version table from the runtime");
@@ -315,6 +321,12 @@ function rpcs3InstantiatePpuSide(module, elemBase, memoryBase, importsTable, tab
       const address = wasmExports["rpcs3_web_vm_page_table_address"]?.() >>> 0;
       if (!address) throw new Error("PPU module requires a guest page table from the runtime");
       guestPages.__rpcs3_guest_pages = new WebAssembly.Global({ value: "i32", mutable: true }, address);
+      continue;
+    }
+    if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_guest_write_pages") {
+      const address = wasmExports["rpcs3_web_vm_write_page_table_address"]?.() >>> 0;
+      if (!address) throw new Error("PPU module requires a guest write-watch page table from the runtime");
+      guestPages.__rpcs3_guest_write_pages = new WebAssembly.Global({ value: "i32", mutable: true }, address);
       continue;
     }
     if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_page_versions") {

@@ -89,6 +89,12 @@ export async function loadPpuAotBundle({
         }
         continue;
       }
+      if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_guest_write_pages") {
+        if (typeof module._rpcs3_web_vm_write_page_table_address !== "function") {
+          throw new Error("PPU bundle requires direct guest-page writes unsupported by this runtime");
+        }
+        continue;
+      }
       if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_page_versions") {
         if (typeof module._rpcs3_web_versions_address !== "function") {
           throw new Error("PPU bundle requires the write-version array unsupported by this runtime");

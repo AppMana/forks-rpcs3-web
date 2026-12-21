@@ -358,6 +358,7 @@ namespace rsx
 			const auto& word = vm::_ref<atomic_t<be_t<u32>>>(addr);
 			auto* const wait_word = reinterpret_cast<s32*>(const_cast<be_t<u32>*>(&word.raw()));
 			vm::g_web_rsx_wait_ptr.store(wait_word, std::memory_order_release);
+			vm::web_set_write_page_waiter(addr, true);
 			vm::g_web_rsx_wait_raddr.store(addr & -128u, std::memory_order_release);
 			// The expected word comes from the FIFO check. If it has since
 			// changed, the atomic wait returns immediately even without a wake.
@@ -382,6 +383,7 @@ namespace rsx
 #endif
 				utils::spin_on_cacheline_once(word, expected, timeout_us);
 			vm::g_web_rsx_wait_raddr.store(umax, std::memory_order_relaxed);
+			vm::web_set_write_page_waiter(addr, false);
 			vm::g_web_rsx_wait_ptr.store(nullptr, std::memory_order_relaxed);
 		}
 #endif

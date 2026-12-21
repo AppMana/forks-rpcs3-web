@@ -2437,6 +2437,7 @@ WebGPUDirectGSRender::gpu_texture* WebGPUDirectGSRender::upload_texture(const rs
 		return &found->second;
 	}
 	const u64 version = vm::web_page_version_sum(address, size);
+	vm::web_watch_write_pages(address, size);
 	if (found != m_textures.end() && found->second.version == version)
 	{
 		found->second.last_use = m_frame_serial;
@@ -2912,6 +2913,7 @@ void WebGPUDirectGSRender::end()
 		const auto location = rsx::method_registers.shader_program_address().second;
 		const u32 address = rsx::get_address(current_fragment_program.offset, location);
 		const u64 version = vm::web_page_version_sum(address, fl);
+		vm::web_watch_write_pages(address, fl);
 		const usz slot = ((address >> 4) ^ (static_cast<usz>(fl) * 131u)) & (m_fp_hashes.size() - 1);
 		auto& entry = m_fp_hashes[slot];
 		// Guest programs can be replaced in place between binds.

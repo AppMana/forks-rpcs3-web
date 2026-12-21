@@ -73,6 +73,8 @@ namespace vm
 	u8* const g_free_addr = &g_web_alias_markers[4];
 
 	std::array<u8*, 0x100000> g_web_pages{};
+	std::array<u8*, 0x100000> g_web_write_pages{};
+	std::array<std::atomic<u16>, 0x100000> g_web_write_page_watches{};
 	std::array<u32, 0x100000> g_web_reverse_pages{};
 	// Write version per guest page (web_note_write / web_page_version_sum)
 	std::array<std::atomic<u32>, 0x100000> g_web_page_versions{};
@@ -103,6 +105,49 @@ namespace vm
 			vm::reservation_notifier_notify(raddr, ntime);
 			vm::reservation_notifier_notify(raddr, ntime - 128);
 		}
+	}
+
+	void web_watch_write_pages(u32 addr, u32 size) noexcept
+	{
+		if (!size) return;
+		const u32 first = addr >> 12;
+		const u32 last = static_cast<u32>((static_cast<u64>(addr) + size - 1) >> 12);
+		for (u32 page = first; page <= last && page < 0x100000; ++page)
+		{
+			g_web_write_page_watches[page].fetch_or(0x8000u, std::memory_order_seq_cst);
+			__atomic_store_n(&g_web_write_pages[page], nullptr, __ATOMIC_SEQ_CST);
+		}
+	}
+
+	void web_set_write_page_waiter(u32 addr, bool add) noexcept
+	{
+		const u32 page = addr >> 12;
+		if (page >= 0x100000) return;
+		if (add)
+		{
+			g_web_write_page_watches[page].fetch_add(1, std::memory_order_seq_cst);
+			__atomic_store_n(&g_web_write_pages[page], nullptr, __ATOMIC_SEQ_CST);
+		}
+		else
+		{
+			if (g_web_write_page_watches[page].fetch_sub(1, std::memory_order_release) == 1)
+			{
+				web_refresh_write_page(page);
+			}
+		}
+	}
+
+	void web_refresh_write_page(u32 page) noexcept
+	{
+		if (page >= 0x100000) return;
+		u8* const host_page = g_web_pages[page];
+		if (!host_page || (g_pages[page].load() & page_executable) ||
+			g_web_write_page_watches[page].load(std::memory_order_acquire) != 0)
+		{
+			__atomic_store_n(&g_web_write_pages[page], nullptr, __ATOMIC_RELEASE);
+			return;
+		}
+		__atomic_store_n(&g_web_write_pages[page], host_page, __ATOMIC_RELEASE);
 	}
 
 	void web_note_write_slow(u32 addr, u32 size) noexcept
@@ -192,6 +237,7 @@ namespace vm
 				g_web_mapped_pages++;
 			}
 			g_web_pages[guest_page] = host_page;
+			web_refresh_write_page(guest_page);
 			g_web_page_versions[guest_page].fetch_add(1, std::memory_order_relaxed);
 
 			// Shared guest aliases can point at the same backing. Keep the first
@@ -211,6 +257,8 @@ namespace vm
 		{
 			const u32 guest_page = (addr + offset) >> 12;
 			u8* host_page = std::exchange(g_web_pages[guest_page], nullptr);
+			__atomic_store_n(&g_web_write_pages[guest_page], nullptr, __ATOMIC_RELEASE);
+			g_web_write_page_watches[guest_page].fetch_and(0x7fffu, std::memory_order_relaxed);
 
 			if (!host_page)
 			{
@@ -2532,6 +2580,7 @@ namespace vm
 #ifdef RPCS3_WEB
 			vm_log.notice("Guest memory uses sparse 4 KiB Wasm32 translation tables (no 4/8 GiB host aliases)");
 			std::memset(&g_web_pages, 0, sizeof(g_web_pages));
+		std::memset(&g_web_write_pages, 0, sizeof(g_web_write_pages));
 			std::memset(&g_web_reverse_pages, 0, sizeof(g_web_reverse_pages));
 #else
 			vm_log.notice("Guest memory bases address ranges:\n"
@@ -2605,6 +2654,7 @@ namespace vm
 #endif
 #else
 		std::memset(&g_web_pages, 0, sizeof(g_web_pages));
+		std::memset(&g_web_write_pages, 0, sizeof(g_web_write_pages));
 		std::memset(&g_web_reverse_pages, 0, sizeof(g_web_reverse_pages));
 #endif
 
