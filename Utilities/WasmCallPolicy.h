@@ -540,9 +540,78 @@ namespace wasm_codegen
 
 			auto* gep1_pre = ir_hle.CreateInBoundsGEP(context_ty, function.getArg(1), {ir_hle.getInt32(0), ir_hle.getInt32(4)});
 			ir_hle.CreateAlignedStore(r1_current, gep1_pre, llvm::Align(8));
-			auto* ret_pc = ir_hle.CreateCall(hle_callee, {
-				function.getArg(1), hle_target_arg, ir_hle.getInt32(hle_fnid_arg), ir_hle.getInt32(const_lr)
-			}, "hle_ret_pc");
+
+			// Direct C-ABI HLE fast path: call verified non-transferring sysPrxForUser
+			// functions straight from recompiled PPU code without @__hle_call_fnid,
+			// OPD checks, cache lookups, or ppu_intrp_func_t trampolines.
+			llvm::Value* ret_pc = nullptr;
+			if (!is_relocatable_wasm && direct_stub && direct_stub->is_direct_hle && context_ty)
+			{
+				const auto emit_direct_call = [&](const char* sym, llvm::ArrayRef<llvm::Type*> arg_tys, llvm::ArrayRef<llvm::Value*> args) -> llvm::Value*
+				{
+					auto* fty = llvm::FunctionType::get(i64_ty, arg_tys, false);
+					auto callee = module.getOrInsertFunction(sym, fty);
+					if (auto* f = llvm::dyn_cast<llvm::Function>(callee.getCallee()))
+					{
+						f->addFnAttr(llvm::Attribute::NoUnwind);
+						if (!arg_tys.empty() && arg_tys[0]->isPointerTy()) f->addParamAttr(0, nocap);
+					}
+					auto* res = ir_hle.CreateCall(callee, args, "direct_hle_r3");
+					auto* r3_gep = ir_hle.CreateInBoundsGEP(context_ty, function.getArg(1), {ir_hle.getInt32(0), ir_hle.getInt32(6)});
+					ir_hle.CreateAlignedStore(res, r3_gep, llvm::Align(8));
+					auto* state_gep = ir_hle.CreateInBoundsGEP(context_ty, function.getArg(1), {ir_hle.getInt32(0), ir_hle.getInt32(1)});
+					auto* st = ir_hle.CreateAlignedLoad(i32_ty, state_gep, llvm::Align(4), true, "direct_hle_state");
+					llvm::Value* cont_pc = const_lr ? static_cast<llvm::Value*>(ir_hle.getInt32(const_lr))
+						: ir_hle.CreateTrunc(load_context_gpr(163, "direct_hle_lr"), i32_ty);
+					return ir_hle.CreateSelect(ir_hle.CreateICmpEQ(st, ir_hle.getInt32(0)), cont_pc, ir_hle.getInt32(0), "hle_ret_pc");
+				};
+
+				switch (hle_fnid_arg)
+				{
+				case 359914559u: // sys_lwmutex_lock(ppu, lwmutex, timeout)
+					ret_pc = emit_direct_call("rpcs3_direct_hle_sys_lwmutex_lock",
+						{ptr_ty, i32_ty, i64_ty},
+						{function.getArg(1), ir_hle.CreateTrunc(load_context_gpr(6, "arg_r3"), i32_ty), load_context_gpr(7, "arg_r4")});
+					break;
+				case 465699060u: // sys_lwmutex_unlock(ppu, lwmutex)
+					ret_pc = emit_direct_call("rpcs3_direct_hle_sys_lwmutex_unlock",
+						{ptr_ty, i32_ty},
+						{function.getArg(1), ir_hle.CreateTrunc(load_context_gpr(6, "arg_r3"), i32_ty)});
+					break;
+				case 2931263269u: // sys_lwmutex_trylock(ppu, lwmutex)
+					ret_pc = emit_direct_call("rpcs3_direct_hle_sys_lwmutex_trylock",
+						{ptr_ty, i32_ty},
+						{function.getArg(1), ir_hle.CreateTrunc(load_context_gpr(6, "arg_r3"), i32_ty)});
+					break;
+				case 797294831u: // sys_lwmutex_create(ppu, lwmutex, attr)
+					ret_pc = emit_direct_call("rpcs3_direct_hle_sys_lwmutex_create",
+						{ptr_ty, i32_ty, i32_ty},
+						{function.getArg(1), ir_hle.CreateTrunc(load_context_gpr(6, "arg_r3"), i32_ty), ir_hle.CreateTrunc(load_context_gpr(7, "arg_r4"), i32_ty)});
+					break;
+				case 3276238092u: // sys_lwmutex_destroy(ppu, lwmutex)
+					ret_pc = emit_direct_call("rpcs3_direct_hle_sys_lwmutex_destroy",
+						{ptr_ty, i32_ty},
+						{function.getArg(1), ir_hle.CreateTrunc(load_context_gpr(6, "arg_r3"), i32_ty)});
+					break;
+				case 2221008168u: // sys_time_get_system_time()
+					ret_pc = emit_direct_call("rpcs3_direct_hle_sys_time_get_system_time", {}, {});
+					break;
+				case 890062158u: // sys_ppu_thread_get_id(ppu, id_ptr)
+					ret_pc = emit_direct_call("rpcs3_direct_hle_sys_ppu_thread_get_id",
+						{ptr_ty, i32_ty},
+						{function.getArg(1), ir_hle.CreateTrunc(load_context_gpr(6, "arg_r3"), i32_ty)});
+					break;
+				default:
+					break;
+				}
+			}
+
+			if (!ret_pc)
+			{
+				ret_pc = ir_hle.CreateCall(hle_callee, {
+					function.getArg(1), hle_target_arg, ir_hle.getInt32(hle_fnid_arg), ir_hle.getInt32(const_lr)
+				}, "hle_ret_pc");
+			}
 
 			// The bridge commits the next guest context. HLE returns with the
 			// caller's registers, while an LLE import supplies the callee's TOC.

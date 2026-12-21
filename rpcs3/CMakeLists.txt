@@ -53,7 +53,17 @@ if(RPCS3_WEB)
 		"Keep function names, assertions, and profiling symbols in the browser runtime" OFF)
 	add_executable(rpcs3_web_runtime
 		${CMAKE_SOURCE_DIR}/web/host/rpcs3_web_main.cpp
+		${CMAKE_SOURCE_DIR}/web/host/rpcs3_direct_hle.cpp
 		${CMAKE_SOURCE_DIR}/tools/recomp/ModuleExtractor.cpp)
+	set(RPCS3_STATIC_TITLE_LIB "" CACHE FILEPATH "Optional statically linked per-title PPU archive (.a)")
+	set(RPCS3_STATIC_TITLE_REGISTER_CPP "" CACHE FILEPATH "Optional generated static block registration .cpp")
+	if(RPCS3_STATIC_TITLE_LIB)
+		message(STATUS "Statically linking per-title PPU archive: ${RPCS3_STATIC_TITLE_LIB}")
+		target_link_libraries(rpcs3_web_runtime PRIVATE "${RPCS3_STATIC_TITLE_LIB}")
+		if(RPCS3_STATIC_TITLE_REGISTER_CPP)
+			target_sources(rpcs3_web_runtime PRIVATE "${RPCS3_STATIC_TITLE_REGISTER_CPP}")
+		endif()
+	endif()
 	target_link_libraries(rpcs3_web_runtime PRIVATE
 		rpcs3_emu
 		3rdparty::fusion

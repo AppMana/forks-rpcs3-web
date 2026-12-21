@@ -760,6 +760,7 @@ int main(int argc, char** argv)
 		else if (arg == "--shard-filter" && i + 1 < argc) shard_filter = argv[++i];
 		else if (arg == "--no-inline-reads") comp_opts.inline_reads = false;
 		else if (arg == "--inline-writes") comp_opts.inline_writes = true;
+		else if (arg == "--static-lib") comp_opts.static_lib = true;
 		else if (arg == "--no-regions") comp_opts.form_regions = false;
 		else if (arg == "--no-opt") comp_opts.optimize_ir = false;
 		else if ((arg == "--plan-range" || arg == "--range") && i + 1 < argc)
@@ -1685,12 +1686,34 @@ int main(int argc, char** argv)
 			clean_exit(1);
 		}
 		stdfs::create_directories(out_path);
-		for (const auto& p : compiled.parts)
+		if (comp_opts.static_lib)
 		{
-			if (!write_all_bytes(out_path / p.filename, p.wasm_bytes, err))
+			std::string clean_base = desc.name;
+			for (char& c : clean_base)
 			{
-				std::cerr << "[build] write ERROR: " << err << "\n";
+				if (!std::isalnum(static_cast<unsigned char>(c))) c = '_';
+			}
+			if (clean_base.empty()) clean_base = "module";
+			if (!write_all_bytes(out_path / ("lib" + clean_base + "_static.a"), compiled.static_archive_bytes, err))
+			{
+				std::cerr << "[build] write archive ERROR: " << err << "\n";
 				clean_exit(1);
+			}
+			if (!write_all_text(out_path / (clean_base + "_static_register.cpp"), compiled.static_register_cpp, err))
+			{
+				std::cerr << "[build] write register cpp ERROR: " << err << "\n";
+				clean_exit(1);
+			}
+		}
+		else
+		{
+			for (const auto& p : compiled.parts)
+			{
+				if (!write_all_bytes(out_path / p.filename, p.wasm_bytes, err))
+				{
+					std::cerr << "[build] write ERROR: " << err << "\n";
+					clean_exit(1);
+				}
 			}
 		}
 		if (!write_all_text(out_path / "manifest.json", compiled.manifest_json, err))

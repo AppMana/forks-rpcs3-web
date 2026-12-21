@@ -15,6 +15,7 @@ namespace ps3recomp
 		bool inline_writes = false;
 		bool unary_swizzles = true;
 		bool optimize_ir = true;
+		bool static_lib = false;
 	};
 
 	struct CompiledPart
@@ -38,6 +39,9 @@ namespace ps3recomp
 		uint32_t total_inline_vm_stores = 0;
 		uint32_t total_jump_tables = 0;
 		uint32_t total_region_links = 0;
+		// Populated when CompileOptions::static_lib is true.
+		std::vector<uint8_t> static_archive_bytes;
+		std::string static_register_cpp;
 	};
 
 	// Stage 2 (In-Memory Fast Path): Lower an already-lifted llvm::Module + ModuleDescriptor HLE stubs & jump tables
