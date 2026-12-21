@@ -79,7 +79,7 @@ if [[ -n "${RPCS3_WEB_TARGETS:-}" ]]; then
   read -r -a targets <<< "${RPCS3_WEB_TARGETS}"
 fi
 
-runtime_assertions="${RPCS3_WEB_RUNTIME_ASSERTIONS:-1}"
+runtime_assertions="${RPCS3_WEB_RUNTIME_ASSERTIONS:-0}"
 case "${runtime_assertions}" in
   1) runtime_assertions=ON ;;
   0) runtime_assertions=OFF ;;
@@ -102,7 +102,7 @@ cache_value() { grep -E "^$1:[A-Z]+=" "${build_dir}/CMakeCache.txt" 2>/dev/null 
 # RPCS3_WEB_SIMD is an OPT-IN toggle for -msimd128 (LLVM vectorizer emits
 # wasm SIMD128 in the runtime + emulator code, the SIMD-centric codegen lever).
 web_lto="${RPCS3_WEB_LTO:-OFF}"
-web_simd="${RPCS3_WEB_SIMD:-OFF}"
+web_simd="${RPCS3_WEB_SIMD:-ON}"
 # Compose one set of codegen flags for C and CXX (thin-LTO + SIMD128 compose additively).
 compiler_opt=""
 if [[ "${web_simd}" == "ON" ]]; then
