@@ -4598,8 +4598,48 @@ void PPUTranslator::DCBZ(ppu_opcode_t op)
 
 void PPUTranslator::WasmMaskedStore16(Value* aligned_addr, Value* data, Value* mask)
 {
-	// Byte-lane masked store without a host pointer: only the selected bytes are written
+	// Byte-lane masked store without a host pointer: only the selected bytes are written.
 	const auto guest_addr = Trunc(aligned_addr, GetType<u32>());
+
+	if (m_wasm_inline_writes)
+	{
+		// aligned_addr is 16-byte aligned, so it never straddles a 4 KiB page.
+		// Fast path through the soft write-watch page table: v128.load + v128.bitselect + v128.store.
+		auto* i32_ty = GetType<u32>();
+		auto* pages_ty = ArrayType::get(i32_ty, 0x100000);
+		auto* write_pages = m_module->getOrInsertGlobal("__rpcs3_guest_write_pages", pages_ty);
+		auto* page_idx = m_ir->CreateLShr(guest_addr, 12);
+		auto* page_ptr = m_ir->CreateInBoundsGEP(pages_ty, write_pages, {m_ir->getInt32(0), page_idx});
+		auto* page_val = m_ir->CreateAlignedLoad(i32_ty, page_ptr, Align(4));
+		auto* fast_bb = BasicBlock::Create(m_context, "wmst16_fast", m_function);
+		auto* slow_bb = BasicBlock::Create(m_context, "wmst16_slow", m_function);
+		auto* done_bb = BasicBlock::Create(m_context, "wmst16_done", m_function);
+		m_ir->CreateCondBr(m_ir->CreateICmpNE(page_val, m_ir->getInt32(0)), fast_bb, slow_bb);
+
+		m_ir->SetInsertPoint(fast_bb);
+		auto* host_addr = m_ir->CreateAdd(page_val, m_ir->CreateAnd(guest_addr, 0xfff));
+		auto* host_ptr = m_ir->CreateIntToPtr(host_addr, PointerType::getUnqual(m_context));
+		auto* vec_ty = FixedVectorType::get(GetType<u8>(), 16);
+		auto* old_v = m_ir->CreateAlignedLoad(vec_ty, host_ptr, Align(16));
+		auto* new_v = m_ir->CreateSelect(mask, data, old_v);
+		m_ir->CreateAlignedStore(new_v, host_ptr, Align(16));
+		m_ir->CreateBr(done_bb);
+
+		m_ir->SetInsertPoint(slow_bb);
+		for (u32 lane = 0; lane < 16; lane++)
+		{
+			const auto store = BasicBlock::Create(m_context, "", m_function);
+			const auto next = BasicBlock::Create(m_context, "", m_function);
+			m_ir->CreateCondBr(m_ir->CreateExtractElement(mask, lane), store, next);
+			m_ir->SetInsertPoint(store);
+			Call(GetType<void>(), "rpcs3_web_vm_write8_raw", m_ir->CreateAdd(guest_addr, m_ir->getInt32(lane)), m_ir->CreateExtractElement(data, lane));
+			m_ir->CreateBr(next);
+			m_ir->SetInsertPoint(next);
+		}
+		m_ir->CreateBr(done_bb);
+		m_ir->SetInsertPoint(done_bb);
+		return;
+	}
 
 	for (u32 lane = 0; lane < 16; lane++)
 	{

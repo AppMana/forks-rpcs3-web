@@ -259,14 +259,42 @@ namespace wasm_codegen
 		if (linked_programs)
 		{
 			// A region creates new backedges across program verification boundaries.
-			// DMA may change LS concurrently: do not let CSE/loop optimization turn
-			// these entry reads into one old value for the entire region invocation.
+			// DMA may change LS concurrently only when a function can invoke a runtime/DMA/channel
+			// helper (or external call). Keep LS loads volatile in those functions, while allowing
+			// pure-compute functions to CSE/LICM their Local Store reads across loop iterations.
 			for (auto& f : module)
-				if (f.getName().starts_with("__spu-0x") && f.arg_size() >= 2)
-					for (auto& block : f)
-						for (auto& instruction : block)
-							if (auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
-								load && llvm::getUnderlyingObject(load->getPointerOperand()) == f.getArg(1)) load->setVolatile(true);
+			{
+				if (!f.getName().starts_with("__spu-0x") || f.arg_size() < 2)
+					continue;
+				bool may_mutate_ls_externally = false;
+				for (auto& block : f)
+				{
+					for (auto& instruction : block)
+					{
+						if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction))
+						{
+							const auto* callee = call->getCalledFunction();
+							if (!callee || callee->isDeclaration())
+							{
+								const auto name = callee ? callee->getName() : llvm::StringRef();
+								if (name.empty() || !name.starts_with("llvm."))
+								{
+									may_mutate_ls_externally = true;
+									break;
+								}
+							}
+						}
+					}
+					if (may_mutate_ls_externally)
+						break;
+				}
+				if (!may_mutate_ls_externally)
+					continue;
+				for (auto& block : f)
+					for (auto& instruction : block)
+						if (auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+							load && llvm::getUnderlyingObject(load->getPointerOperand()) == f.getArg(1)) load->setVolatile(true);
+			}
 		}
 		llvm::LoopAnalysisManager lam;
 		llvm::FunctionAnalysisManager fam;

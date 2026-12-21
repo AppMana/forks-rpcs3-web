@@ -83,8 +83,43 @@ namespace vm
 	// Write version per guest page (web_note_write / web_page_version_sum)
 	std::array<std::atomic<u32>, 0x100000> g_web_page_versions{};
 	std::array<std::atomic<u32>, 4096> g_web_spu_waiter_addr{};
+	std::array<std::atomic<u32>, web_spu_active_waiter_cap> g_web_spu_active_waiters{};
+	std::atomic<u32> g_web_spu_active_waiter_overflow{0};
 	std::atomic<u32> g_web_rsx_wait_raddr{0xffff'ffffu};
 	std::atomic<s32*> g_web_rsx_wait_ptr{nullptr};
+
+	void web_register_spu_active_waiter(u32 addr) noexcept
+	{
+		const u32 line = addr & -128u;
+		if (!line) return;
+		for (auto& entry : g_web_spu_active_waiters)
+		{
+			u32 expected = 0;
+			if (entry.compare_exchange_strong(expected, line, std::memory_order_seq_cst, std::memory_order_relaxed))
+			{
+				return;
+			}
+		}
+		g_web_spu_active_waiter_overflow.fetch_add(1, std::memory_order_seq_cst);
+	}
+
+	void web_unregister_spu_active_waiter(u32 addr) noexcept
+	{
+		const u32 line = addr & -128u;
+		if (!line) return;
+		for (auto& entry : g_web_spu_active_waiters)
+		{
+			if (entry.load(std::memory_order_relaxed) == line)
+			{
+				u32 expected = line;
+				if (entry.compare_exchange_strong(expected, 0, std::memory_order_release, std::memory_order_relaxed))
+				{
+					return;
+				}
+			}
+		}
+		g_web_spu_active_waiter_overflow.fetch_sub(1, std::memory_order_release);
+	}
 
 	[[gnu::noinline]] void web_notify_rsx_waiter() noexcept
 	{
@@ -99,16 +134,34 @@ namespace vm
 	[[gnu::noinline]] void web_notify_spu_waiter(u32 raddr) noexcept
 	{
 		if (!raddr) return;
-		if (g_web_rsx_wait_raddr.load(std::memory_order_relaxed) == raddr)
+		const u32 line = raddr & -128u;
+		if (g_web_rsx_wait_raddr.load(std::memory_order_relaxed) == line)
 		{
 			web_notify_rsx_waiter();
 		}
-		if (g_web_spu_waiter_addr[web_spu_waiter_slot(raddr)].load(std::memory_order_relaxed) != 0u)
+		if (g_web_spu_waiter_addr[web_spu_waiter_slot(line)].load(std::memory_order_relaxed) == 0u)
 		{
-			const u64 ntime = vm::reservation_acquire(raddr) & -128ull;
-			vm::reservation_notifier_notify(raddr, ntime);
-			vm::reservation_notifier_notify(raddr, ntime - 128);
+			return;
 		}
+		if (g_web_spu_active_waiter_overflow.load(std::memory_order_relaxed) == 0u)
+		{
+			bool exact_match = false;
+			for (const auto& entry : g_web_spu_active_waiters)
+			{
+				if (entry.load(std::memory_order_relaxed) == line)
+				{
+					exact_match = true;
+					break;
+				}
+			}
+			if (!exact_match)
+			{
+				return;
+			}
+		}
+		const u64 ntime = vm::reservation_acquire(line) & -128ull;
+		vm::reservation_notifier_notify(line, ntime);
+		vm::reservation_notifier_notify(line, ntime - 128);
 	}
 
 	void web_watch_write_pages(u32 addr, u32 size) noexcept

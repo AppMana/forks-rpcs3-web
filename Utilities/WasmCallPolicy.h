@@ -1891,6 +1891,13 @@ namespace wasm_codegen
 		auto* pages_ty = llvm::ArrayType::get(i32_ty, 0x100000);
 		auto* pages = module.getOrInsertGlobal("__rpcs3_guest_pages", pages_ty);
 		auto* write_pages = module.getOrInsertGlobal("__rpcs3_guest_write_pages", pages_ty);
+		// Disjoint TBAA hierarchy so post-inline EarlyCSE/LICM can CSE page-table
+		// lookups without ever aliasing guest RAM or ppu_thread context accesses.
+		auto* tbaa_root = llvm::MDNode::get(ctx, llvm::MDString::get(ctx, "rpcs3.tbaa"));
+		auto* tbaa_page_table_type = llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "rpcs3.page_table"), tbaa_root, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
+		auto* tbaa_page_table_tag = llvm::MDNode::get(ctx, {tbaa_page_table_type, tbaa_page_table_type, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
+		auto* tbaa_guest_ram_type = llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "rpcs3.guest_ram"), tbaa_root, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
+		auto* tbaa_guest_ram_tag = llvm::MDNode::get(ctx, {tbaa_guest_ram_type, tbaa_guest_ram_type, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
 		stack_quad_cache_t quad_cache;
 		unsigned inlined_count = 0;
 
@@ -1918,7 +1925,8 @@ namespace wasm_codegen
 				llvm::IRBuilder<> ir(orig_bb);
 				auto* page_idx = ir.CreateLShr(guest_addr, 12, "vmhwpi");
 				auto* page_ptr = ir.CreateInBoundsGEP(pages_ty, write_pages, {ir.getInt32(0), page_idx}, "vmhwp");
-				auto* page_val = ir.CreateAlignedLoad(i32_ty, page_ptr, llvm::Align(4), true, "vmhwpv");
+				auto* page_val = ir.CreateAlignedLoad(i32_ty, page_ptr, llvm::Align(4), false, "vmhwpv");
+				page_val->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_page_table_tag);
 				auto* offset = ir.CreateAnd(guest_addr, 0xfff, "vmhwo");
 				auto* mapped = ir.CreateICmpNE(page_val, ir.getInt32(0), "vmhwm");
 				llvm::Value* go = mapped;
@@ -1938,7 +1946,8 @@ namespace wasm_codegen
 				llvm::IRBuilder<> ir_d(direct_bb);
 				auto* host_addr = ir_d.CreateAdd(page_val, offset, "vmhwa");
 				auto* host_ptr = ir_d.CreateIntToPtr(host_addr, llvm::PointerType::getUnqual(ctx), "vmhwpt");
-				ir_d.CreateAlignedStore(val, host_ptr, llvm::Align(1), true);
+				auto* st = ir_d.CreateAlignedStore(val, host_ptr, llvm::Align(1), true);
+				st->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_guest_ram_tag);
 				ir_d.CreateBr(merge_bb);
 
 				llvm::IRBuilder<> ir_f(fallback_bb);

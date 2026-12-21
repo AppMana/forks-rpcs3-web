@@ -1,0 +1,53 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import test from "node:test";
+
+const repoRoot = resolve(import.meta.dirname, "../..");
+const read = (rel) => readFileSync(resolve(repoRoot, rel), "utf8");
+
+test("WasmMaskedStore16 uses __rpcs3_guest_write_pages v128 fast path when inline writes enabled", () => {
+  const src = read("rpcs3/Emu/Cell/PPUTranslator.cpp");
+  const start = src.indexOf("void PPUTranslator::WasmMaskedStore16(");
+  assert.ok(start >= 0, "missing WasmMaskedStore16");
+  const body = src.slice(start, start + 2600);
+  assert.match(body, /if \(m_wasm_inline_writes\)/, "must gate fast path on m_wasm_inline_writes");
+  assert.match(body, /__rpcs3_guest_write_pages/, "must use soft write-watch page table");
+  assert.match(body, /CreateSelect\(mask,\s*data,\s*old_v\)/, "must emit masked v128 select");
+  assert.match(body, /rpcs3_web_vm_write8_raw/, "must keep byte-lane slow-path fallback");
+});
+
+test("vm active-waiter table filters 4096-slot hash collisions in web_notify_spu_waiter", () => {
+  const vmH = read("rpcs3/Emu/Memory/vm.h");
+  const vmCpp = read("rpcs3/Emu/Memory/vm.cpp");
+  const spuCpp = read("rpcs3/Emu/Cell/SPUThread.cpp");
+  assert.match(vmH, /g_web_spu_active_waiters/, "vm.h must declare g_web_spu_active_waiters");
+  assert.match(vmCpp, /web_register_spu_active_waiter/, "vm.cpp must define register helper");
+  assert.match(vmCpp, /web_unregister_spu_active_waiter/, "vm.cpp must define unregister helper");
+  assert.match(vmCpp, /exact_match/, "web_notify_spu_waiter must check exact active waiter match");
+  assert.match(spuCpp, /web_register_spu_active_waiter\(addr\)/, "SPUThread must register active waiter");
+  assert.match(spuCpp, /web_unregister_spu_active_waiter\(addr\)/, "SPUThread must unregister active waiter");
+});
+
+test("WasmCallPolicy attaches disjoint TBAA metadata and ModuleCompiler runs post-inline EarlyCSE", () => {
+  const policy = read("Utilities/WasmCallPolicy.h");
+  const compiler = read("tools/recomp/ModuleCompiler.cpp");
+  assert.match(policy, /"rpcs3\.page_table"/, "must define disjoint page_table TBAA node");
+  assert.match(policy, /"rpcs3\.guest_ram"/, "must define disjoint guest_ram TBAA node");
+  assert.match(policy, /CreateAlignedLoad\(i32_ty,\s*page_ptr,\s*llvm::Align\(4\),\s*false,\s*"vmhwpv"\)/,
+    "page_table load must be non-volatile so EarlyCSE can merge adjacent lookups");
+  assert.match(compiler, /fpm\.addPass\(llvm::EarlyCSEPass\(true\)\);/, "must run post-inline EarlyCSE");
+  assert.match(compiler, /fpm\.addPass\(llvm::SimplifyCFGPass\(\)\);/, "must run post-inline SimplifyCFG");
+});
+
+test("WasmRegion only marks LS loads volatile when a function can call an external/DMA helper", () => {
+  const region = read("Utilities/WasmRegion.h");
+  assert.match(region, /may_mutate_ls_externally/, "must guard volatile LS loads on external/DMA calls");
+  assert.match(region, /if \(!may_mutate_ls_externally\)\s*continue;/, "must skip volatile on pure-compute SPU functions");
+});
+
+test("SPU bulk GET DMA coalescing is active in spu_web_copy_dma_lines", () => {
+  const spuCpp = read("rpcs3/Emu/Cell/SPUThread.cpp");
+  assert.match(spuCpp, /const u32 batch_lines = std::min<u32>\(size >> 7,\s*page_rem >> 7\);/,
+    "must coalesce aligned bulk GET DMAs across up to a 4 KiB page");
+});

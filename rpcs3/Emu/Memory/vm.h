@@ -88,6 +88,13 @@ namespace vm
 	// (the RSX texture cache) compare the versions of their pages instead of trapping writes.
 	extern std::array<std::atomic<u32>, 0x100000> g_web_page_versions;
 	extern std::array<std::atomic<u32>, 4096> g_web_spu_waiter_addr;
+	// Exact active-waiter table alongside the 4096-slot hash filter so unrelated
+	// writes colliding on a slot skip reservation_notifier_notify in O(1).
+	static constexpr u32 web_spu_active_waiter_cap = 8;
+	extern std::array<std::atomic<u32>, web_spu_active_waiter_cap> g_web_spu_active_waiters;
+	extern std::atomic<u32> g_web_spu_active_waiter_overflow;
+	void web_register_spu_active_waiter(u32 addr) noexcept;
+	void web_unregister_spu_active_waiter(u32 addr) noexcept;
 	extern std::atomic<u32> g_web_rsx_wait_raddr;
 	extern std::atomic<s32*> g_web_rsx_wait_ptr;
 	inline constexpr u32 web_spu_waiter_slot(u32 addr) noexcept

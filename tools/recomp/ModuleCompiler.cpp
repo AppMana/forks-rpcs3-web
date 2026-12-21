@@ -268,14 +268,24 @@ namespace ps3recomp
 				}
 			}
 
-			// NOTE: Do NOT run another LLVM optimization pipeline *after*
-			// inline_vm_reads / inline_vm_writes! form_regions() already ran EarlyCSE, SimplifyCFG,
-			// LoopRotate, LICM, GVN, DSE, and ADCE while VM accesses were opaque helper calls; once
-			// inline_vm_reads / inline_vm_writes lower guest loads/stores to raw address-space-0
-			// pointers alongside NoAlias %0 / %1 parameters, post-inline IR optimization passes
-			// mis-alias guest memory against ppu_thread / page-table accesses and interprocedurally
-			// mutate hidden @__0x... block functions. Matching wasm-region-tool's exact pass order
-			// preserves guest memory semantics identically on desktop and browser Wasm.
+			// Post-inline intraprocedural cleanup: now that inline_vm_writes attaches
+			// disjoint TBAA metadata ("rpcs3.page_table" vs "rpcs3.guest_ram"),
+			// EarlyCSE + SimplifyCFG can safely CSE adjacent page-table lookups without
+			// interprocedurally mutating @__0x... musttail signatures or mis-aliasing.
+			if (opts.optimize_ir && (opts.inline_reads || opts.inline_writes))
+			{
+				llvm::FunctionAnalysisManager fam;
+				llvm::PassBuilder pb(tm.get());
+				pb.registerFunctionAnalyses(fam);
+				llvm::FunctionPassManager fpm;
+				fpm.addPass(llvm::EarlyCSEPass(true));
+				fpm.addPass(llvm::SimplifyCFGPass());
+				for (auto& fn : mod)
+				{
+					if (!fn.isDeclaration())
+						fpm.run(fn, fam);
+				}
+			}
 			for (const auto& fn : mod)
 			{
 				uint32_t addr = 0;

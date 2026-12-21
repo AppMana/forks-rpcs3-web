@@ -1620,6 +1620,7 @@ struct spu_web_reservation_waiter
 			addr = addr_;
 			slot = vm::web_spu_waiter_slot(addr);
 			vm::web_set_write_page_waiter(addr, true);
+			vm::web_register_spu_active_waiter(addr);
 			vm::g_web_spu_waiter_addr[slot].fetch_add(1, std::memory_order_seq_cst);
 		}
 	}
@@ -1629,6 +1630,7 @@ struct spu_web_reservation_waiter
 		if (slot != umax)
 		{
 			vm::g_web_spu_waiter_addr[slot].fetch_sub(1, std::memory_order_release);
+			vm::web_unregister_spu_active_waiter(addr);
 			vm::web_set_write_page_waiter(addr, false);
 		}
 	}
