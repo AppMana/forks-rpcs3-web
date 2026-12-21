@@ -3083,7 +3083,18 @@ void WebGPUDirectGSRender::end()
 		const bool transient_fits = !requirements.second || m_stream_ring.offset + transient_span <= m_stream_ring.size;
 		bool reuse_stream = cached_stream && transient_fits && cached_stream->address == stream_address
 			&& cached_stream->size == requirements.first && cached_stream->generation == m_stream_cache_generation;
-		if (reuse_stream)
+		u64 current_page_version = 0;
+		if (cached_stream && requirements.first)
+		{
+			for (auto* block : m_vertex_layout.interleaved_blocks)
+			{
+				const auto [first, count] = block->calculate_required_range(upload.first_vertex, upload.allocated_vertex_count);
+				const u32 address = block->real_offset_address + first * block->attribute_stride;
+				const u32 bytes = count * block->attribute_stride;
+				if (bytes) current_page_version += vm::web_page_version_sum(address, bytes);
+			}
+		}
+		if (reuse_stream && !(current_page_version && cached_stream->page_version == current_page_version))
 		{
 			// Compare the actual bytes so writes through aliased guest addresses
 			// cannot leave a stale vertex upload in the ring.
@@ -3105,6 +3116,10 @@ void WebGPUDirectGSRender::end()
 				remaining -= bytes;
 			}
 			reuse_stream &= remaining == 0;
+			if (reuse_stream && current_page_version)
+			{
+				cached_stream->page_version = current_page_version;
+			}
 		}
 		u64 persistent_offset = 0;
 		u64 transient_offset = 0;
@@ -3130,7 +3145,7 @@ void WebGPUDirectGSRender::end()
 				requirements.first ? staging + persistent_offset : nullptr, requirements.second ? staging + transient_offset : nullptr);
 			if (cached_stream)
 			{
-				*cached_stream = {persistent_offset, requirements.first, stream_address, m_stream_cache_generation};
+				*cached_stream = {persistent_offset, requirements.first, current_page_version, stream_address, m_stream_cache_generation};
 			}
 		}
 

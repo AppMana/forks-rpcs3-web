@@ -2985,6 +2985,22 @@ void PPUTranslator::BCLR(ppu_opcode_t op)
 
 	UseCondition(CheckBranchProbability(op.bo), CheckBranchCondition(op.bo, op.bi));
 
+	// Opt-in Shadow-LR ABI (RPCS3_PPU_SHADOW_LR=1): return 0 on matching host
+	// expected_lr so synchronous blr executes a native Wasm/ARM64 ret without
+	// touching WasmCallThroughTable() or switch(cia).
+	if (m_wasm_shadow_lr && !op.lk && m_wasm_expected_lr && m_function->getReturnType()->isIntegerTy(32))
+	{
+		FlushRegisters();
+		const auto live_lr = Trunc(target, GetType<u32>());
+		const auto ret_val = m_ir->CreateSelect(
+			m_ir->CreateICmpEQ(live_lr, m_wasm_expected_lr),
+			m_ir->getInt32(0),
+			live_lr,
+			"shadow_lr_ret");
+		m_ir->CreateRet(ret_val);
+		return;
+	}
+
 	CallFunction(0, target);
 }
 

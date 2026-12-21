@@ -196,20 +196,13 @@ if (staticLib) {
   }
   const overlays = [...(overlayCatalog ? JSON.parse(readFileSync(overlayCatalog, "utf8")) : []), ...(baseManifest?.overlays ?? [])];
   lines.push("uint32_t rpcs3_web_register_static_spu_blocks() {");
-  lines.push("  static const uint32_t k_pcs[] = {");
-  for (let i = 0; i < entries.length; i += 8) {
-    lines.push(`    ${entries.slice(i, i + 8).map((e) => `0x${e.pc.toString(16)}u`).join(", ")},`);
-  }
-  lines.push("  };");
-  lines.push("  static const uint32_t k_fns[] = {");
-  for (let i = 0; i < entries.length; i += 4) {
-    lines.push(`    ${entries.slice(i, i + 4).map((_, j) => `static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&spu_static_fn_${i + j}))`).join(", ")},`);
+  lines.push("  static const uint32_t k_pairs[] = {");
+  for (let i = 0; i < entries.length; i += 2) {
+    lines.push(`    ${entries.slice(i, i + 2).map((e, j) => `0x${e.pc.toString(16)}u, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&spu_static_fn_${i + j}))`).join(", ")},`);
   }
   lines.push("  };");
   lines.push(`  constexpr uint32_t k_count = ${entries.length}u;`);
-  lines.push("  std::vector<uint32_t> pairs(k_count * 2u);");
-  lines.push("  for (uint32_t i = 0; i < k_count; ++i) { pairs[i * 2u] = k_pcs[i]; pairs[i * 2u + 1u] = k_fns[i]; }");
-  lines.push("  spu_web_aot_register(pairs.data(), k_count);");
+  lines.push("  spu_web_aot_register(k_pairs, k_count);");
   for (let oi = 0; oi < overlays.length; ++oi) {
     const ov = overlays[oi];
     const validEntries = (ov.entries ?? []).filter(([, opcode, name]) => symIndex.has(name) && opcode);

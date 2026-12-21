@@ -42,6 +42,16 @@ test("WasmCallPolicy commits cont_pc to cia and preserves direct cross-shard mus
     /!callee->getName\(\)\.starts_with\("__0x"\)/,
     "preserve_import_call_frames must preserve TCK_MustTail on guest __0x* declarations",
   );
+  assert.match(
+    src,
+    /local_bb_names\.contains\(llvm::formatv\("__bb_0x\{0:x\}",\s*case_pc\)/,
+    "lower_jump_table_switches must resolve local interior __bb_0x case blocks",
+  );
+  assert.equal(
+    (src.match(/__bb_0x\{0:x\}/g) || []).length >= 3,
+    true,
+    "import stub, syscall continuation, and jump table passes must all resolve __bb_0x interior blocks",
+  );
 });
 
 test("SPU static chain span avoids split-runner SPU_CHAIN_OTHER_MODULE exits", () => {

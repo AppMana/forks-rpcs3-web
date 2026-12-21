@@ -12,6 +12,8 @@
 #include <llvm/Support/FormatVariadic.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Cloning.h>
+#include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace wasm_codegen
@@ -946,6 +948,18 @@ namespace wasm_codegen
 			auto* unwind_bb = llvm::BasicBlock::Create(ctx, "sc_x", &function);
 
 			llvm::Function* next_fn = module.getFunction(llvm::formatv("__0x{0:x}", next_pc).str());
+			if (!next_fn && !is_reloc_sc)
+			{
+				const std::string bb_name = llvm::formatv("__bb_0x{0:x}", next_pc).str();
+				for (const auto& bb : function)
+				{
+					if (bb.getName() == bb_name)
+					{
+						next_fn = &function;
+						break;
+					}
+				}
+			}
 			if (next_fn && !next_fn->isDeclaration())
 			{
 				ir.CreateCondBr(ok, cont_bb, unwind_bb);
@@ -2260,9 +2274,19 @@ namespace wasm_codegen
 			std::vector<uint32_t> unique_targets = jt.targets;
 			std::sort(unique_targets.begin(), unique_targets.end());
 			unique_targets.erase(std::unique(unique_targets.begin(), unique_targets.end()), unique_targets.end());
+			std::unordered_set<std::string> local_bb_names;
+			for (const auto& bb : *fn)
+			{
+				if (bb.getName().starts_with("__bb_0x"))
+					local_bb_names.emplace(bb.getName().str());
+			}
 			for (uint32_t case_pc : unique_targets)
 			{
 				auto* case_fn = module.getFunction(llvm::formatv("__0x{0:x}", case_pc).str());
+				if ((!case_fn || case_fn->isDeclaration()) && local_bb_names.contains(llvm::formatv("__bb_0x{0:x}", case_pc).str()))
+				{
+					case_fn = fn;
+				}
 				if (case_fn && !case_fn->isDeclaration() && case_fn->arg_size() == 7)
 				{
 					local_cases.emplace_back(case_pc, case_fn);

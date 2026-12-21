@@ -334,6 +334,7 @@ private:
 	{
 		u64 offset = 0;
 		usz size = 0;
+		u64 page_version = 0;
 		u32 address = 0;
 		u32 generation = 0;
 	};

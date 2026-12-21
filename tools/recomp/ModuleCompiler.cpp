@@ -689,16 +689,18 @@ namespace ps3recomp
 				    << "extern uint32_t __ppu_block_index_" << suf << "(uint32_t i);\n";
 			}
 			reg << "uint32_t rpcs3_web_register_static_title_blocks() {\n"
-			    << "  std::vector<uint32_t> pairs;\n"
+			    << "  static uint32_t pairs[16384];\n"
 			    << "  uint32_t total = 0;\n";
 			for (size_t i = 0; i < n; ++i)
 			{
 				const auto& suf = lifted.ppu_shards[i].symbol_suffix;
-				reg << "  { const uint32_t n = __ppu_blocks_" << suf << ".count; pairs.resize(n * 2); "
-				    << "for (uint32_t i = 0; i < n; ++i) { "
-				    << "pairs[i * 2] = __ppu_blocks_" << suf << ".addrs[i]; "
-				    << "pairs[i * 2 + 1] = __ppu_block_index_" << suf << "(i); } "
-				    << "ppu_web_aot_register(pairs.data(), n); total += n; }\n";
+				reg << "  { const uint32_t n = __ppu_blocks_" << suf << ".count; "
+				    << "for (uint32_t off = 0; off < n; off += 8192u) { "
+				    << "const uint32_t chunk = (n - off) < 8192u ? (n - off) : 8192u; "
+				    << "for (uint32_t i = 0; i < chunk; ++i) { "
+				    << "pairs[i * 2] = __ppu_blocks_" << suf << ".addrs[off + i]; "
+				    << "pairs[i * 2 + 1] = __ppu_block_index_" << suf << "(off + i); } "
+				    << "ppu_web_aot_register(pairs, chunk); total += chunk; } }\n";
 			}
 			reg << "  return total;\n"
 			    << "}\n"
