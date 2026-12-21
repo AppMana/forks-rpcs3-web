@@ -34,7 +34,17 @@ namespace vm
 	extern u8* const g_exec_addr;
 	extern u8* const g_stat_addr;
 	extern u8* const g_free_addr;
+#ifdef RPCS3_WEB
+	// Use a 1 MiB reservation window (8192 slots) in the browser to cut 64 KiB
+	// false-aliasing lock contention across SPU DMA and PPU workers.
+	constexpr u32 rsrv_window_bytes = 1048576;
+	constexpr u32 rsrv_addr_mask = rsrv_window_bytes - 128;
+	extern u8 g_reservations[rsrv_window_bytes / 128 * 64];
+#else
+	constexpr u32 rsrv_window_bytes = 65536;
+	constexpr u32 rsrv_addr_mask = 0xff80;
 	extern u8 g_reservations[65536 / 128 * 64];
+#endif
 
 #ifdef RPCS3_WEB
 	extern std::array<atomic_t<u8>, 0x100000000 / 4096> g_pages;

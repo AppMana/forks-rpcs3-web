@@ -2053,7 +2053,7 @@ static u32 spu_web_find_put_transition(u32 ea, const u8* destination, const u8* 
 
 static std::atomic<u32> g_spu_web_reservation_trace_us{0};
 static std::atomic<u32> g_spu_web_reservation_trace_events{0};
-static std::array<std::atomic<u64>, 512> g_spu_web_dma_reservation_owners{};
+static std::array<std::atomic<u64>, vm::rsrv_window_bytes / 128> g_spu_web_dma_reservation_owners{};
 
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_reservation_trace_us(u32 minimum_us)
 {
@@ -2078,8 +2078,8 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 	{
 		const u32 chunk = FixedSize ? FixedSize : partial_size;
 		constexpr u8 required = IsGet ? vm::page_readable : vm::page_writable;
-		// The reservation table shares a slot between lines 64 KiB apart.
-		auto* owner = trace_us ? &g_spu_web_dma_reservation_owners[(ea & 0xff80) >> 7] : nullptr;
+		// The reservation table shares a slot between lines vm::rsrv_window_bytes apart.
+		auto* owner = trace_us ? &g_spu_web_dma_reservation_owners[(ea & vm::rsrv_addr_mask) >> 7] : nullptr;
 		double started = 0;
 		u64 observed_owner = 0;
 		if constexpr (IsGet)
@@ -5822,7 +5822,7 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 				auto& res = vm::reservation_acquire(eal);
 
 				// Lock each bit corresponding to a byte being written, using some free space in reservation memory
-				auto* bits = utils::bless<atomic_t<u128>>(vm::g_reservations + ((eal & 0xff80) / 2 + 16));
+				auto* bits = utils::bless<atomic_t<u128>>(vm::g_reservations + ((eal & vm::rsrv_addr_mask) / 2 + 16));
 
 				// Get writing mask
 				const u128 wmask = (~u128{} << (eal & 127)) & (~u128{} >> (127 - ((eal + size0 - 1) & 127)));

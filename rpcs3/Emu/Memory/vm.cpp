@@ -293,7 +293,7 @@ namespace vm
 #endif
 
 	// Reservation stats
-	alignas(4096) u8 g_reservations[65536 / 128 * 64]{0};
+	alignas(4096) u8 g_reservations[rsrv_window_bytes / 128 * 64]{0};
 
 	// Pointers to shared memory mirror or zeros for "normal" memory
 	alignas(4096) atomic_t<u64> g_shmem[65536]{0};
