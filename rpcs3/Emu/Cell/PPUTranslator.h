@@ -116,6 +116,7 @@ class PPUTranslator final : public cpu_translator
 #undef DEF_VALUE
 public:
 	void set_wasm_hle_exports(const std::unordered_map<u32, u32>& exports) { m_wasm_hle_exports = exports; }
+	void add_wasm_direct_targets(const std::vector<u32>& addrs) { m_wasm_part_blocks.insert(addrs.begin(), addrs.end()); }
 
 	template <typename T>
 	value_t<T> get_vr(u32 vr)

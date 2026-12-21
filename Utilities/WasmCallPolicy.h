@@ -627,6 +627,18 @@ namespace wasm_codegen
 			llvm::Function* direct_lr_fn = (!is_relocatable_wasm && const_lr)
 				? module.getFunction(llvm::formatv("__0x{0:x}", const_lr).str())
 				: nullptr;
+			if (!direct_lr_fn && !is_relocatable_wasm && const_lr)
+			{
+				const std::string bb_name = llvm::formatv("__bb_0x{0:x}", const_lr).str();
+				for (const auto& bb : function)
+				{
+					if (bb.getName() == bb_name)
+					{
+						direct_lr_fn = &function;
+						break;
+					}
+				}
+			}
 			if (direct_lr_fn && !direct_lr_fn->isDeclaration())
 			{
 				auto* direct_bb = llvm::BasicBlock::Create(ctx, "hle_d", &function);
@@ -2301,7 +2313,8 @@ namespace wasm_codegen
 			for (auto& block : function)
 				for (auto& instruction : block)
 					if (auto* call = llvm::dyn_cast<llvm::CallInst>(&instruction))
-						if (const auto* callee = call->getCalledFunction(); callee && callee->isDeclaration() && !callee->isIntrinsic())
+						if (const auto* callee = call->getCalledFunction();
+							callee && callee->isDeclaration() && !callee->isIntrinsic() && !callee->getName().starts_with("__0x"))
 							call->setTailCallKind(llvm::CallInst::TCK_NoTail);
 	}
 }

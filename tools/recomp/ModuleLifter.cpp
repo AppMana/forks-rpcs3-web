@@ -563,6 +563,7 @@ namespace ps3recomp
 		const std::string& suffix,
 		bool return_to_dispatcher,
 		const std::unordered_map<u32, u32>& hle_exports,
+		const std::vector<u32>& extra_direct_targets,
 		jit_compiler& jit,
 		std::unique_ptr<llvm::Module>& out_mod,
 		std::vector<uint32_t>& out_emitted_addrs,
@@ -640,6 +641,10 @@ namespace ps3recomp
 		PPUTranslator translator(jit.get_context(), mod.get(), part, jit.get_engine(), true, branch_mode);
 #endif
 		translator.set_wasm_hle_exports(hle_exports);
+		if (!extra_direct_targets.empty())
+		{
+			translator.add_wasm_direct_targets(extra_direct_targets);
+		}
 		const auto fn_ty = FunctionType::get(translator.get_type<void>(), {
 			translator.get_type<u8*>(),
 			translator.get_type<u8*>(),
@@ -801,6 +806,25 @@ namespace ps3recomp
 		const std::string gh_home = opts.ghidra_home.empty() ? default_ghidra_home() : opts.ghidra_home;
 		const uint32_t shard_cap = std::max<uint32_t>(64u, opts.max_blocks_per_shard);
 
+		// When lifting for a monolithic static link (RPCS3_PPU_STATIC_CROSS_SHARD=1),
+		// expose all planned function entry addresses across every shard so direct
+		// cross-shard bl/b edges emit direct return_call @__0x<target> instead of
+		// WasmCallThroughTable().
+		std::vector<u32> extra_direct_targets;
+		if (const char* env = std::getenv("RPCS3_PPU_STATIC_CROSS_SHARD"); env && env[0] == '1')
+		{
+			extra_direct_targets.reserve(all_blocks.size() / 4);
+			for (const auto& b : all_blocks)
+			{
+				if (b.size && b.addr == b.function_addr)
+				{
+					extra_direct_targets.push_back(b.function_addr);
+				}
+			}
+			std::sort(extra_direct_targets.begin(), extra_direct_targets.end());
+			extra_direct_targets.erase(std::unique(extra_direct_targets.begin(), extra_direct_targets.end()), extra_direct_targets.end());
+		}
+
 		uint32_t shard_idx = 0;
 		for (size_t pos = 0; pos < all_blocks.size(); ++shard_idx)
 		{
@@ -843,7 +867,7 @@ namespace ps3recomp
 			{
 				jit_compiler jit({}, "");
 				std::unique_ptr<llvm::Module> mod;
-				if (!lift_planned_shard_to_llvm(desc, all_blocks, pos, end_pos, suffix, opts.return_to_dispatcher, hle_exports, jit, mod, shard.block_addrs, err))
+				if (!lift_planned_shard_to_llvm(desc, all_blocks, pos, end_pos, suffix, opts.return_to_dispatcher, hle_exports, extra_direct_targets, jit, mod, shard.block_addrs, err))
 				{
 					return false;
 				}
