@@ -160,4 +160,55 @@ extern "C"
 		return static_cast<u32>(n);
 	}
 #endif
+
+#ifdef RPCS3_STATIC_SPU_LINK
+	// Direct static-link SPU runtime entry points matching the symbols emitted by
+	// SPU LLVM recompiler (zero GOT.mem, zero JS side-module import tables).
+	extern void rpcs3_web_spu_direct_escape(u32 thread);
+	extern void rpcs3_web_spu_direct_dispatch(u32 thread, u32 ls, u64 arg2);
+	extern u32 rpcs3_web_spu_direct_dispatcher_address();
+	extern u32 rpcs3_web_spu_direct_check_state(u32 thread);
+	extern void rpcs3_web_spu_direct_mfc_cmd(u32 thread);
+	extern void rpcs3_web_spu_direct_mfc_cmd_saveable(u32 thread);
+	extern u32 rpcs3_web_spu_direct_read_channel(u32 thread, u32 ch);
+	extern u32 rpcs3_web_spu_direct_read_channel_count(u32 thread, u32 ch);
+	extern u32 rpcs3_web_spu_direct_read_in_mbox(u32 thread);
+	extern u32 rpcs3_web_spu_direct_read_decrementer(u32 thread);
+	extern u32 rpcs3_web_spu_direct_read_events(u32 thread);
+	extern u32 rpcs3_web_spu_direct_get_events(u32 thread, u32 mask);
+	extern void rpcs3_web_spu_direct_write_channel(u32 thread, u32 ch, u32 value);
+	extern void rpcs3_web_spu_direct_list_unstall(u32 thread, u32 tag);
+	extern u32 rpcs3_web_spu_direct_check_interrupts(u32 thread, u32 addr);
+	extern void rpcs3_web_spu_direct_syscall(u32 thread, u32 code);
+	extern void rpcs3_web_spu_direct_unknown(u32 thread, u32 op);
+	extern void rpcs3_web_spu_direct_fatal(u32 thread, u32 code);
+	extern void rpcs3_web_spu_direct_memcpy(u32 dst, u32 src, u32 size);
+	extern u32 rpcs3_web_spu_direct_wait_on_channel(u32 thread, u32 channel, u32 is_read);
+	extern u32 rpcs3_web_spu_direct_wait_inbox(u32 thread, u32 channel);
+	extern u64 rpcs3_web_spu_direct_get_tb();
+
+	void spu_escape(u32 thread) { rpcs3_web_spu_direct_escape(thread); }
+	void spu_dispatch(u32 thread, u32 ls, u64 arg2) { rpcs3_web_spu_direct_dispatch(thread, ls, arg2); }
+	u32 spu_dispatcher() { return rpcs3_web_spu_direct_dispatcher_address(); }
+	u32 spu_exec_check_state(u32 thread) { return rpcs3_web_spu_direct_check_state(thread); }
+	void spu_exec_mfc_cmd(u32 thread) { rpcs3_web_spu_direct_mfc_cmd(thread); }
+	void spu_exec_mfc_cmd_saveable(u32 thread) { rpcs3_web_spu_direct_mfc_cmd_saveable(thread); }
+	u32 spu_read_channel(u32 thread, u32 ch) { return rpcs3_web_spu_direct_read_channel(thread, ch); }
+	u32 spu_read_channel_count(u32 thread, u32 ch) { return rpcs3_web_spu_direct_read_channel_count(thread, ch); }
+	u32 spu_read_in_mbox(u32 thread) { return rpcs3_web_spu_direct_read_in_mbox(thread); }
+	u32 spu_read_decrementer(u32 thread) { return rpcs3_web_spu_direct_read_decrementer(thread); }
+	u32 spu_read_events(u32 thread) { return rpcs3_web_spu_direct_read_events(thread); }
+	u32 spu_read_events_committed(u32 thread) { return rpcs3_web_spu_direct_read_events(thread); }
+	u32 spu_get_events(u32 thread, u32 mask) { return rpcs3_web_spu_direct_get_events(thread, mask); }
+	void spu_write_channel(u32 thread, u32 ch, u32 value) { rpcs3_web_spu_direct_write_channel(thread, ch, value); }
+	void spu_list_unstall(u32 thread, u32 tag) { rpcs3_web_spu_direct_list_unstall(thread, tag); }
+	u32 spu_check_interrupts(u32 thread, u32 addr) { return rpcs3_web_spu_direct_check_interrupts(thread, addr); }
+	void spu_syscall(u32 thread, u32 code) { rpcs3_web_spu_direct_syscall(thread, code); }
+	void spu_unknown(u32 thread, u32 op) { rpcs3_web_spu_direct_unknown(thread, op); }
+	void spu_web_fatal(u32 thread, u32 code) { rpcs3_web_spu_direct_fatal(thread, code); }
+	void spu_memcpy(u32 dst, u32 src, u32 size) { rpcs3_web_spu_direct_memcpy(dst, src, size); }
+	u32 wait_on_spu_channel(u32 thread, u32 channel, u32 is_read) { return rpcs3_web_spu_direct_wait_on_channel(thread, channel, is_read); }
+	u32 wait_spu_inbox(u32 thread, u32 channel) { return rpcs3_web_spu_direct_wait_inbox(thread, channel); }
+	u64 get_timebased_time() { return rpcs3_web_spu_direct_get_tb(); }
+#endif
 }

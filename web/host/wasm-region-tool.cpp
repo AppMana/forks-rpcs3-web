@@ -131,6 +131,37 @@ namespace
 		const auto inlined_reads = opts.inline_reads ? wasm_codegen::inline_vm_reads(*module) : 0;
 		const auto inlined_writes = opts.inline_writes ? wasm_codegen::inline_vm_writes(*module) : 0;
 		const auto swizzles = opts.unary_swizzles ? wasm_codegen::lower_unary_byte_shuffles(*module) : 0;
+		if (!opts.pic)
+		{
+			// In monolithic static SPU links, rpcs3_web_spu_direct_patchpoint is a
+			// no-op. Erase dead __spu-*-pp-* / __spu-*-chunkpp-* calls directly so
+			// static archives have zero dangling patchpoint symbols and zero call overhead.
+			std::vector<llvm::CallInst*> dead_pps;
+			for (auto& fn : *module)
+			{
+				for (auto& bb : fn)
+				{
+					for (auto& inst : bb)
+					{
+						if (auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst))
+						{
+							if (auto* callee = ci->getCalledFunction(); callee && callee->isDeclaration())
+							{
+								const auto name = callee->getName();
+								if (name.starts_with("__spu-0x") && (name.contains("-pp-") || name.contains("-chunkpp-")) && ci->getType()->isVoidTy())
+								{
+									dead_pps.push_back(ci);
+								}
+							}
+						}
+					}
+				}
+			}
+			for (auto* ci : dead_pps)
+			{
+				ci->eraseFromParent();
+			}
+		}
 		if (opts.regions || opts.stubs_only || opts.direct_exits || opts.unary_swizzles || opts.inline_reads || opts.inline_writes)
 		{
 			wasm_codegen::preserve_import_call_frames(*module);
