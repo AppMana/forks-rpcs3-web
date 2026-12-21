@@ -4190,8 +4190,13 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 					{
 						const auto& span = *last_chain_span;
 						candidate_cache.set_direct_target(pc_before, index);
+#ifdef RPCS3_STATIC_SPU_LINK
+						chain.table_begin = 1u;
+						chain.table_end = 0x100000u;
+#else
 						chain.table_begin = span.begin;
 						chain.table_end = span.end;
+#endif
 						chain.target = index;
 						chain.budget = web_slice_enabled ? std::min<u32>(1024, 65536 - web_slice_iterations) : 1024;
 						u32 chain_runner = span.runner;
