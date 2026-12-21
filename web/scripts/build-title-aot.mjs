@@ -53,6 +53,8 @@ const spuBundler = fileURLToPath(new URL("./build-spu-aot-bundle.mjs", import.me
 const output = resolve(outputArg);
 const ppuRegions = args.includes("--no-ppu-regions") ? ["--no-regions"] : [];
 const ppuStores = args.includes("--inline-ppu-writes") ? ["--inline-writes"] : [];
+const ppuReturnDispatch = (args.includes("--return-dispatch") || process.env.RPCS3_RETURN_DISPATCH === "1")
+  ? ["--return-dispatch"] : [];
 const ppuCodegenEnvironment = Object.fromEntries([
   "RPCS3_PPU_BACKEND", "RPCS3_PPU_LLVM_OPT", "RPCS3_PPU_WASM_INLINE_READS",
   "RPCS3_PPU_WASM_INLINE_WRITES", "RPCS3_PPU_WASM_TRACE_WRITE_PC",
@@ -255,7 +257,7 @@ function readCachedPpu(moduleDir, sha1, relocatable, sourceHash) {
     }
     const manifest = JSON.parse(readFileSync(join(moduleDir, "manifest.json"), "utf8"));
     const policy = manifest.codegen;
-    if (manifest.version !== 2 || manifest.sha1 !== sha1 || policy?.returnDispatch !== true ||
+    if (manifest.version !== 2 || manifest.sha1 !== sha1 || policy?.returnDispatch !== Boolean(ppuReturnDispatch.length) ||
       policy.inlineReads !== true || policy.inlineWrites !== Boolean(ppuStores.length) ||
       policy.wasmRegions !== !ppuRegions.length || (policy.inlineWrites && policy.inlineStoreAbi !== 1) ||
       !Array.isArray(manifest.parts) || !manifest.parts.length ||
@@ -541,7 +543,7 @@ function buildTitle(scratch) {
       const manifestPath = hasPpuCode && !spuOnly ? join(moduleDir, "manifest.json") : null;
       if (manifestPath) {
         const hleExports = kind === "firmware" && relocatable ? ["--link-hle-exports"] : [];
-        const codegenArgs = ["--return-dispatch", ...hleExports, ...ppuRegions, ...ppuStores];
+        const codegenArgs = [...ppuReturnDispatch, ...hleExports, ...ppuRegions, ...ppuStores];
         const sourceHash = createHash("sha256").update(JSON.stringify({
           hash, sha1, relocatable, compiler, compilerSize, compilerModified, codegenArgs,
           environment: Object.keys(ppuCodegenEnvironment).length ? ppuCodegenEnvironment : undefined,

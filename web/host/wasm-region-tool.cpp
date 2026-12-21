@@ -2,6 +2,7 @@
 #include "../../Utilities/WasmRegion.h"
 #include "../../Utilities/WasmCallPolicy.h"
 #include "../../Utilities/WasmSimdPolicy.h"
+#include "../../Utilities/LLVMOptimization.h"
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/IRReader/IRReader.h>
@@ -58,6 +59,7 @@ namespace
 		bool unary_swizzles = false;
 		bool inline_reads = false;
 		bool inline_writes = false;
+		bool optimize_ir = true;
 		bool emit_obj = false;
 		bool pic = false;
 		std::vector<wasm_codegen::sce_stub_entry> stubs;
@@ -96,6 +98,12 @@ namespace
 		if (opts.regions || opts.stubs_only || opts.inline_reads || opts.inline_writes)
 		{
 			wasm_codegen::mark_nocapture_helpers(*module);
+		}
+		if (opts.optimize_ir && tm)
+		{
+			module->setTargetTriple(tm->getTargetTriple());
+			module->setDataLayout(tm->createDataLayout());
+			llvm_opt::optimize_module(*module, tm, ppu_llvm_optimization::o3);
 		}
 		wasm_codegen::set_active_sce_stubs(opts.stubs);
 		const auto stub_calls = (opts.regions || opts.stubs_only || opts.inline_reads || opts.inline_writes) ? wasm_codegen::lower_import_stub_calls(*module) : 0;
@@ -171,6 +179,7 @@ int main(int argc, char** argv)
 		else if (arg == "--direct-exits") opts.direct_exits = true;
 		else if (arg == "--inline-reads") opts.inline_reads = true;
 		else if (arg == "--inline-writes") opts.inline_writes = true;
+		else if (arg == "--no-optimize") opts.optimize_ir = false;
 		else if (arg == "--emit-obj") opts.emit_obj = true;
 		else if (arg == "--pic") opts.pic = true;
 		else if (arg == "--stub")

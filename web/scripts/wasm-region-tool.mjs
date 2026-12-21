@@ -13,13 +13,13 @@ export function ensureWasmRegionTool() {
   const flags = execFileSync(llvmConfig, ['--cxxflags', '--ldflags', '--system-libs', '--libs', 'core', 'irreader', 'passes', 'transformutils', 'webassemblycodegen', 'webassemblyasmparser', 'webassemblydesc', 'webassemblyinfo', 'codegen', 'target', 'mc', 'support'], { encoding: 'utf8' }).trim().split(/\s+/);
   const hash = createHash('sha256').update(compiler).update(flags.join('\0'))
     .update(execFileSync(llvmConfig, ['--version']));
-  for (const name of ['web/host/wasm-region-tool.cpp', 'Utilities/WasmRegion.h', 'Utilities/WasmCallPolicy.h', 'Utilities/WasmStubMap.h', 'Utilities/WasmSimdPolicy.h']) hash.update(readFileSync(join(root, name)));
+  for (const name of ['web/host/wasm-region-tool.cpp', 'Utilities/WasmRegion.h', 'Utilities/WasmCallPolicy.h', 'Utilities/WasmStubMap.h', 'Utilities/WasmSimdPolicy.h', 'Utilities/LLVMOptimization.h', 'Utilities/PPUCodegenPolicy.h']) hash.update(readFileSync(join(root, name)));
   const directory = join(homedir(), '.cache/rpcs3-web-tools');
   mkdirSync(directory, { recursive: true });
   const output = join(directory, `wasm-region-${hash.digest('hex')}`);
   if (!existsSync(output)) {
     const temporary = `${output}.${process.pid}`;
-    execFileSync(compiler, [join(root, 'web/host/wasm-region-tool.cpp'), ...flags, '-std=c++20', '-O2', '-o', temporary], { stdio: 'inherit' });
+    execFileSync(compiler, [join(root, 'web/host/wasm-region-tool.cpp'), ...flags, '-DLLVM_AVAILABLE', '-std=c++20', '-O2', '-o', temporary], { stdio: 'inherit' });
     renameSync(temporary, output);
   }
   return output;
