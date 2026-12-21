@@ -1205,6 +1205,16 @@ int main(int argc, char** argv)
 		}
 
 		g_cfg.core.spu_cache.set(false);
+		if (const char* bsz = std::getenv("RPCS3_SPU_BLOCK_SIZE"))
+		{
+			const std::string_view v(bsz);
+			if (v == "mega")
+				g_cfg.core.spu_block_size.set(spu_block_size_type::mega);
+			else if (v == "giga")
+				g_cfg.core.spu_block_size.set(spu_block_size_type::giga);
+			else if (v == "safe")
+				g_cfg.core.spu_block_size.set(spu_block_size_type::safe);
+		}
 		g_fxo->init<spu_runtime>();
 		auto compiler = spu_recompiler_base::make_llvm_recompiler();
 		if (!compiler)
