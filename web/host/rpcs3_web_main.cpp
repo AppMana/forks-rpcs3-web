@@ -174,6 +174,9 @@ extern "C" u32 rpcs3_web_register_static_title_blocks();
 #endif
 #ifdef RPCS3_STATIC_SPU_LINK
 extern "C" u32 rpcs3_web_register_static_spu_blocks();
+extern "C" void rpcs3_spu_run_chain(u32 thread, u32 ls, u64 context);
+extern "C" void rpcs3_spu_run_chain_wgsl(u32 thread, u32 ls, u64 context);
+extern bool spu_web_register_chain_span_wgsl(u32 begin, u32 end, u32 runner, u32 profile_runner, const u32* region_runners, bool region_handoff, u32 wgsl_runner);
 #endif
 // PPU runtime tier (rpcs3/Emu/Cell/PPUWebRecompiler.cpp)
 extern void web_hot_table_set_base(u32 base);
@@ -844,6 +847,17 @@ extern "C"
 		if (const u32 count = rpcs3_web_register_static_spu_blocks())
 		{
 			std::fprintf(stderr, "RPCS3 Web: registered %u statically linked SPU programs\n", count);
+			const u32 runner = static_cast<u32>(reinterpret_cast<uptr>(&rpcs3_spu_run_chain));
+			const u32 wgsl_runner = static_cast<u32>(reinterpret_cast<uptr>(&rpcs3_spu_run_chain_wgsl));
+			const u32 r1 = std::min(runner, wgsl_runner);
+			const u32 r2 = std::max(runner, wgsl_runner);
+			// Cover the static module table while keeping both runners strictly outside every span.
+			constexpr u32 k_max_table_end = 0x100000u;
+			u32 spans = 0;
+			if (r1 > 1u && spu_web_register_chain_span_wgsl(1u, r1, runner, 0u, nullptr, false, wgsl_runner)) ++spans;
+			if (r2 > r1 + 1u && spu_web_register_chain_span_wgsl(r1 + 1u, r2, runner, 0u, nullptr, false, wgsl_runner)) ++spans;
+			if (k_max_table_end > r2 + 1u && spu_web_register_chain_span_wgsl(r2 + 1u, k_max_table_end, runner, 0u, nullptr, false, wgsl_runner)) ++spans;
+			std::fprintf(stderr, "RPCS3 Web: registered %u static SPU chain runner spans (runner=%u wgsl=%u)\n", spans, runner, wgsl_runner);
 		}
 #endif
 
