@@ -149,11 +149,23 @@ export async function loadPpuAotBundle({
   };
 
   // Each side module owns one contiguous element segment. Publish these immutable spans
-  // before guest execution, so portable PPU branches can retain same-instance tail calls.
+  // before guest execution, so portable PPU branches can retain tail calls.
+  // Safari 27 beta requires per-instance spans for return_call_indirect; Chrome/Firefox/Dawn
+  // share one WebAssembly.Table safely across all parts of the same bundle.
   if (module._rpcs3_web_ppu_register_instance_span) {
-    for (const [index, part] of parts.entries()) if (part.tableSize && descriptors[index].localTableOnly === true) {
+    const isSafari = typeof navigator === "object"
+      && /^((?!chrome|android|chromium|crios).)*safari/i.test(navigator.userAgent || "");
+    const anyLocal = parts.some((part, index) => part.tableSize && descriptors[index].localTableOnly === true);
+    const allLocal = parts.length > 1 && parts.every((part, index) => part.tableSize && descriptors[index].localTableOnly === true);
+    if (parts.length > 1 && !isSafari && globalThis.RPCS3_PPU_PER_PART_SPANS !== true && load.tableSize > 0) {
       module.ccall("rpcs3_web_ppu_register_instance_span", null, ["number", "number"],
-        [part.elemBase, part.elemBase + part.tableSize]);
+        [load.tableBase, load.tableBase + load.tableSize]);
+      log(`PPU AOT bundle: registered contiguous cross-shard tail-call span ${load.tableBase}+${load.tableSize} (anyLocal=${anyLocal} allLocal=${allLocal})`);
+    } else {
+      for (const [index, part] of parts.entries()) if (part.tableSize && descriptors[index].localTableOnly === true) {
+        module.ccall("rpcs3_web_ppu_register_instance_span", null, ["number", "number"],
+          [part.elemBase, part.elemBase + part.tableSize]);
+      }
     }
   }
   log(`PPU AOT bundle: layout ${parts.length} parts at table ${tableBase}+${load.tableSize}`);
