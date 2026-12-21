@@ -172,6 +172,9 @@ extern void ppu_web_aot_register(const u32* pairs, u32 count);
 #ifdef RPCS3_STATIC_TITLE_LINK
 extern "C" u32 rpcs3_web_register_static_title_blocks();
 #endif
+#ifdef RPCS3_STATIC_SPU_LINK
+extern "C" u32 rpcs3_web_register_static_spu_blocks();
+#endif
 // PPU runtime tier (rpcs3/Emu/Cell/PPUWebRecompiler.cpp)
 extern void web_hot_table_set_base(u32 base);
 extern u32 web_hot_table_limit();
@@ -835,6 +838,12 @@ extern "C"
 		if (const u32 count = rpcs3_web_register_static_title_blocks())
 		{
 			std::fprintf(stderr, "RPCS3 Web: registered %u statically linked PPU blocks (direct C-ABI HLE active)\n", count);
+		}
+#endif
+#ifdef RPCS3_STATIC_SPU_LINK
+		if (const u32 count = rpcs3_web_register_static_spu_blocks())
+		{
+			std::fprintf(stderr, "RPCS3 Web: registered %u statically linked SPU programs\n", count);
 		}
 #endif
 

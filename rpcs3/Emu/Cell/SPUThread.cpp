@@ -3897,7 +3897,11 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 	const u32 hot_base = registered_hot_base ? registered_hot_base : umax;
 	// Compiled programs come from the offline bundle (placed on this worker) and from the recompilers'
 	// registry (present once the host installed its table base); either makes the dispatch path live
+#ifdef RPCS3_STATIC_SPU_LINK
+	const bool aot_ready = true;
+#else
 	const bool aot_ready = rpcs3_web_spu_aot_worker_ready() != 0 || registered_hot_base != 0;
+#endif
 	// The highest function table index this worker holds; the registry is in index order, so a
 	// published index at or below it is placed here
 	u32 hot_placed = rpcs3_web_spu_hot_sync();

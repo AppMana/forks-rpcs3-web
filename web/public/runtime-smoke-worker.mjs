@@ -1101,7 +1101,8 @@ scope.addEventListener("message", async (event) => {
       return { manifestUrl, bundle: openAotBundle?.(kind, manifestUrl, { eager: true }) };
     };
     let hasStaticPpu = typeof module._rpcs3_web_register_static_title_blocks === "function";
-    const spuBundle = prepareBundle("SPU", event.data.spuAotBundle);
+    let hasStaticSpu = typeof module._rpcs3_web_register_static_spu_blocks === "function";
+    let spuBundle = hasStaticSpu ? undefined : prepareBundle("SPU", event.data.spuAotBundle);
     let ppuBundle = hasStaticPpu ? undefined : prepareBundle("PPU", event.data.ppuAotBundle);
     persistentMainInstance = mainInstance;
     persistentMainMemory = mainMemory;
@@ -1161,6 +1162,10 @@ scope.addEventListener("message", async (event) => {
     if (!hasStaticPpu && logs.some((line) => typeof line === "string" && line.includes("statically linked PPU blocks"))) {
       hasStaticPpu = true;
       ppuBundle = undefined;
+    }
+    if (!hasStaticSpu && logs.some((line) => typeof line === "string" && line.includes("statically linked SPU programs"))) {
+      hasStaticSpu = true;
+      spuBundle = undefined;
     }
     finishPhase("initializeMs");
     if (stagedElf && (event.data.saveState || event.data.saveStatePath)) {
@@ -1362,7 +1367,7 @@ scope.addEventListener("message", async (event) => {
     autoRecomp = !strictAot && event.data.autoRecomp !== false && event.data.ppuAot !== true;
     const linkPrebuiltPrx = strictAot && typeof event.data.prxAotIndex === "string";
     const ppuBackend = strictAot || event.data.ppuBackend === "aot" || event.data.ppuAot === true ? "aot" : "jit";
-    if (strictAot && (!suspendingCore || (!hasStaticPpu && typeof event.data.ppuAotBundle !== "string") || typeof event.data.spuAotBundle !== "string")) {
+    if (strictAot && (!suspendingCore || (!hasStaticPpu && typeof event.data.ppuAotBundle !== "string") || (!hasStaticSpu && typeof event.data.spuAotBundle !== "string"))) {
       throw new Error("Strict AOT requires JSPI and prebuilt PPU and SPU bundles");
     }
     if (hasStaticPpu && module._rpcs3_web_ppu_register_instance_span && mainInstance?.exports?.__indirect_function_table) {
@@ -1419,7 +1424,7 @@ scope.addEventListener("message", async (event) => {
       });
     }
     if (!reuse) {
-      if (strictAot && ((!hasStaticPpu && !ppuAotTable) || !spuAotTable)) {
+      if (strictAot && ((!hasStaticPpu && !ppuAotTable) || (!hasStaticSpu && !spuAotTable))) {
         throw new Error("Strict AOT could not register compatible PPU and SPU bundles");
       }
       if (module._rpcs3_web_set_strict_aot || strictAot) {
