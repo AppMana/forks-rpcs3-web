@@ -559,10 +559,12 @@ namespace wasm_codegen
 					auto* res = ir_hle.CreateCall(callee, args, "direct_hle_r3");
 					auto* r3_gep = ir_hle.CreateInBoundsGEP(context_ty, function.getArg(1), {ir_hle.getInt32(0), ir_hle.getInt32(6)});
 					ir_hle.CreateAlignedStore(res, r3_gep, llvm::Align(8));
-					auto* state_gep = ir_hle.CreateInBoundsGEP(context_ty, function.getArg(1), {ir_hle.getInt32(0), ir_hle.getInt32(1)});
-					auto* st = ir_hle.CreateAlignedLoad(i32_ty, state_gep, llvm::Align(4), true, "direct_hle_state");
 					llvm::Value* cont_pc = const_lr ? static_cast<llvm::Value*>(ir_hle.getInt32(const_lr))
 						: ir_hle.CreateTrunc(load_context_gpr(163, "direct_hle_lr"), i32_ty);
+					auto* cia_gep = ir_hle.CreateInBoundsGEP(context_ty, function.getArg(1), {ir_hle.getInt32(0), ir_hle.getInt32(166)});
+					ir_hle.CreateAlignedStore(cont_pc, cia_gep, llvm::Align(4));
+					auto* state_gep = ir_hle.CreateInBoundsGEP(context_ty, function.getArg(1), {ir_hle.getInt32(0), ir_hle.getInt32(1)});
+					auto* st = ir_hle.CreateAlignedLoad(i32_ty, state_gep, llvm::Align(4), true, "direct_hle_state");
 					return ir_hle.CreateSelect(ir_hle.CreateICmpEQ(st, ir_hle.getInt32(0)), cont_pc, ir_hle.getInt32(0), "hle_ret_pc");
 				};
 

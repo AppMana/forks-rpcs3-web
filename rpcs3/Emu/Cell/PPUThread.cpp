@@ -4684,7 +4684,11 @@ void ppu_thread::exec_task()
 					{
 						web_aot_checked = true;
 						tl_web_aot_checked = true;
+#ifdef RPCS3_STATIC_TITLE_LINK
+						tl_web_aot_ready = true;
+#else
 						tl_web_aot_ready = rpcs3_web_ppu_aot_worker_ready() != 0;
+#endif
 					}
 				}
 				if (!tl_web_aot_ready) aot_index = 0;
@@ -4704,7 +4708,11 @@ void ppu_thread::exec_task()
 						{
 							web_aot_checked = true;
 							tl_web_aot_checked = true;
+#ifdef RPCS3_STATIC_TITLE_LINK
+							tl_web_aot_ready = true;
+#else
 							tl_web_aot_ready = rpcs3_web_ppu_aot_worker_ready() != 0;
+#endif
 						}
 						aot_index = tier;
 						placed = ppu_web_is_hot_placed_here(tier) || ppu_web_ensure_hot_placed_here(tier);

@@ -13,7 +13,7 @@ import { ensureWasmRegionTool } from "./wasm-region-tool.mjs";
 // instance, which is what made a 114-instance bundle exhaust a worker's heap.
 const args = process.argv.slice(2);
 const inputArgs = args.filter((argument) => argument.endsWith(".ll"));
-const outputArg = args.find((argument) => argument.endsWith(".wasm"));
+const outputArg = args.find((argument) => argument.endsWith(".wasm") || argument.endsWith(".a"));
 const options = args.filter((argument) => argument.startsWith("--"));
 if (options.includes("--inputs-from-stdin")) {
   const listed = JSON.parse(readFileSync(0, "utf8"));
@@ -83,9 +83,11 @@ const exports = options.filter((option) => option.startsWith("--export="));
 // Shared (PIC) modules export their visible symbols by default: the per-part block tables. Named
 // block exports are only for the JS dispatcher fixtures (--export-all).
 const exportAll = options.includes("--export-all") || (!options.includes("--pic") && exports.length === 0);
-const pic = options.includes("--pic");
-const wasmLd = findTool("RPCS3_WASM_LD", "wasm-ld");
-const runtimeArchives = findRuntimeArchives();
+const staticLib = options.includes("--static-lib");
+const pic = !staticLib && options.includes("--pic");
+const wasmLd = staticLib ? null : findTool("RPCS3_WASM_LD", "wasm-ld");
+const llvmAr = staticLib ? findTool("RPCS3_LLVM_AR", "llvm-ar") : null;
+const runtimeArchives = staticLib ? [] : findRuntimeArchives();
 const scratch = mkdtempSync(join(tmpdir(), "rpcs3-ppu-aot-"));
 const inlineReads = options.includes("--inline-reads");
 const inlineWrites = options.includes("--inline-writes");
@@ -120,39 +122,57 @@ try {
     }
   }));
 
-  const linkOptions = [
-    pic ? "--shared" : "--no-entry",
-    `--threads=${jobs}`,
-    "--import-memory",
-    "--shared-memory",
-    pic ? undefined : "--initial-memory=16777216",
-    "--max-memory=2147483648",
-    pic ? undefined : "--global-base=12582912",
-    "--allow-undefined",
-    exportAll ? "--export-all" : undefined,
-    ...exports,
-    ...objects,
-    ...runtimeArchives,
-    "-o",
-    output,
-  ].filter(Boolean);
-  const responseFile = join(scratch, "link.rsp");
-  const quote = (argument) => '"' + argument.replaceAll("\\", "\\\\").replaceAll('"', '\\"') + '"';
-  await writeFile(responseFile, linkOptions.map(quote).join("\n"));
-  execFileSync(wasmLd, [`@${responseFile}`], { stdio: "inherit" });
+  if (staticLib) {
+    const arArgs = ["rcs", output, ...objects];
+    const responseFile = join(scratch, "ar.rsp");
+    const quote = (argument) => '"' + argument.replaceAll("\\", "\\\\").replaceAll('"', '\\"') + '"';
+    await writeFile(responseFile, arArgs.map(quote).join("\n"));
+    execFileSync(llvmAr, [`@${responseFile}`], { stdio: "inherit" });
+    const bytes = readFileSync(output);
+    process.stdout.write(`${JSON.stringify({
+      inputs,
+      output,
+      pic: false,
+      staticLib: true,
+      bytes: bytes.byteLength,
+      objectCount: objects.length,
+      ...(useRegionTool ? { regions: regionReports } : {}),
+    })}\n`);
+  } else {
+    const linkOptions = [
+      pic ? "--shared" : "--no-entry",
+      `--threads=${jobs}`,
+      "--import-memory",
+      "--shared-memory",
+      pic ? undefined : "--initial-memory=16777216",
+      "--max-memory=2147483648",
+      pic ? undefined : "--global-base=12582912",
+      "--allow-undefined",
+      exportAll ? "--export-all" : undefined,
+      ...exports,
+      ...objects,
+      ...runtimeArchives,
+      "-o",
+      output,
+    ].filter(Boolean);
+    const responseFile = join(scratch, "link.rsp");
+    const quote = (argument) => '"' + argument.replaceAll("\\", "\\\\").replaceAll('"', '\\"') + '"';
+    await writeFile(responseFile, linkOptions.map(quote).join("\n"));
+    execFileSync(wasmLd, [`@${responseFile}`], { stdio: "inherit" });
 
-  const bytes = readFileSync(output);
-  const module = new WebAssembly.Module(bytes);
-  process.stdout.write(`${JSON.stringify({
-    inputs,
-    output,
-    pic,
-    bytes: bytes.byteLength,
-    runtimeArchives,
-    ...(useRegionTool ? { regions: regionReports } : {}),
-    imports: WebAssembly.Module.imports(module),
-    exports: WebAssembly.Module.exports(module),
-  })}\n`);
+    const bytes = readFileSync(output);
+    const module = new WebAssembly.Module(bytes);
+    process.stdout.write(`${JSON.stringify({
+      inputs,
+      output,
+      pic,
+      bytes: bytes.byteLength,
+      runtimeArchives,
+      ...(useRegionTool ? { regions: regionReports } : {}),
+      imports: WebAssembly.Module.imports(module),
+      exports: WebAssembly.Module.exports(module),
+    })}\n`);
+  }
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

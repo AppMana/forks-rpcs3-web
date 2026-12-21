@@ -1100,9 +1100,9 @@ scope.addEventListener("message", async (event) => {
       const manifestUrl = new URL(url, scope.location.href).href;
       return { manifestUrl, bundle: openAotBundle?.(kind, manifestUrl, { eager: true }) };
     };
-    const hasStaticPpu = typeof module._rpcs3_web_register_static_title_blocks === "function";
+    let hasStaticPpu = typeof module._rpcs3_web_register_static_title_blocks === "function";
     const spuBundle = prepareBundle("SPU", event.data.spuAotBundle);
-    const ppuBundle = hasStaticPpu ? undefined : prepareBundle("PPU", event.data.ppuAotBundle);
+    let ppuBundle = hasStaticPpu ? undefined : prepareBundle("PPU", event.data.ppuAotBundle);
     persistentMainInstance = mainInstance;
     persistentMainMemory = mainMemory;
     frameCounterAddress = module.ccall("rpcs3_webgpu_frame_counter_address", "number", [], []) >>> 0;
@@ -1158,6 +1158,10 @@ scope.addEventListener("message", async (event) => {
     // A suspending core's file-touching entry points return a promise, because the file system they
     // reach suspends the calling stack rather than blocking it.
     initialized = await module.ccall("rpcs3_web_init", "number", [], []);
+    if (!hasStaticPpu && logs.some((line) => typeof line === "string" && line.includes("statically linked PPU blocks"))) {
+      hasStaticPpu = true;
+      ppuBundle = undefined;
+    }
     finishPhase("initializeMs");
     if (stagedElf && (event.data.saveState || event.data.saveStatePath)) {
       try {

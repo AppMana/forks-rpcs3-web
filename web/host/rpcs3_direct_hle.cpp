@@ -23,30 +23,40 @@ extern "C"
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_lock(ppu_thread* ppu, u32 lwmutex, u64 timeout)
 	{
-		return static_cast<u32>(sys_lwmutex_lock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex), timeout));
+		const u64 ret = static_cast<u32>(sys_lwmutex_lock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex), timeout));
+		ppu->cia = static_cast<u32>(ppu->lr);
+		return ret;
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_unlock(ppu_thread* ppu, u32 lwmutex)
 	{
-		return static_cast<u32>(sys_lwmutex_unlock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
+		const u64 ret = static_cast<u32>(sys_lwmutex_unlock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
+		ppu->cia = static_cast<u32>(ppu->lr);
+		return ret;
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_trylock(ppu_thread* ppu, u32 lwmutex)
 	{
-		return static_cast<u32>(sys_lwmutex_trylock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
+		const u64 ret = static_cast<u32>(sys_lwmutex_trylock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
+		ppu->cia = static_cast<u32>(ppu->lr);
+		return ret;
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_create(ppu_thread* ppu, u32 lwmutex, u32 attr)
 	{
-		return static_cast<u32>(sys_lwmutex_create(
+		const u64 ret = static_cast<u32>(sys_lwmutex_create(
 			*ppu,
 			vm::ptr<sys_lwmutex_t>::make(lwmutex),
 			vm::ptr<sys_lwmutex_attribute_t>::make(attr)));
+		ppu->cia = static_cast<u32>(ppu->lr);
+		return ret;
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_destroy(ppu_thread* ppu, u32 lwmutex)
 	{
-		return static_cast<u32>(sys_lwmutex_destroy(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
+		const u64 ret = static_cast<u32>(sys_lwmutex_destroy(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
+		ppu->cia = static_cast<u32>(ppu->lr);
+		return ret;
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_time_get_system_time()
@@ -56,7 +66,9 @@ extern "C"
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_ppu_thread_get_id(ppu_thread* ppu, u32 id_ptr)
 	{
-		return static_cast<u32>(sys_ppu_thread_get_id(*ppu, vm::ptr<u64>::make(id_ptr)));
+		const u64 ret = static_cast<u32>(sys_ppu_thread_get_id(*ppu, vm::ptr<u64>::make(id_ptr)));
+		ppu->cia = static_cast<u32>(ppu->lr);
+		return ret;
 	}
 
 #ifdef RPCS3_STATIC_TITLE_LINK
