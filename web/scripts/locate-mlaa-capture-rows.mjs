@@ -4,6 +4,36 @@ const [framePath, storePath, phaseOption = "blend", rowOption, columnOption] = p
 const width = 1280;
 const height = 720;
 const localStoreBytes = 0x40000;
+if (framePath === "--transpose-output") {
+  const destinationWord = Number(phaseOption);
+  if (!storePath || !Number.isInteger(destinationWord) || destinationWord < 0 ||
+      destinationWord >= localStoreBytes || destinationWord % 4) {
+    throw new Error("usage: locate-mlaa-capture-rows.mjs --transpose-output CAPTURE.ls DESTINATION_ADDRESS");
+  }
+  const [store, registers] = await Promise.all([readFile(storePath), readFile(`${storePath}.gpr`)]);
+  if (store.length !== 2 * localStoreBytes || registers.length !== 4096) {
+    throw new Error("expected paired SPU entry and return snapshots");
+  }
+  const reg = index => registers.readUInt32LE(index * 16 + 12);
+  const [source, destination, size] = [reg(3), reg(4), reg(5)];
+  const bytes = size * size * 4;
+  const offset = destinationWord - destination;
+  if ([source, destination].some(address => address % 4 || address + bytes > localStoreBytes) ||
+      size === 0 || offset < 0 || offset >= bytes) {
+    throw new Error("destination address is outside the captured transpose tile");
+  }
+  const x = (offset / 4) % size;
+  const y = Math.floor(offset / 4 / size);
+  const sourceWord = source + (x * size + y) * 4;
+  const hex = word => `0x${word.toString(16).padStart(8, "0")}`;
+  console.log(JSON.stringify({
+    source: hex(source), destination: hex(destination), returnPc: hex(reg(0)),
+    size, output: [x, y], sourceWord: hex(sourceWord), destinationWord: hex(destinationWord),
+    input: hex(store.readUInt32BE(sourceWord)), outputWord: hex(store.readUInt32BE(destinationWord + localStoreBytes)),
+    destinationBefore: hex(store.readUInt32BE(destinationWord)),
+  }));
+  process.exit(0);
+}
 if (framePath === "--pair-inputs") {
   if (!storePath || phaseOption === "blend") {
     throw new Error("usage: locate-mlaa-capture-rows.mjs --pair-inputs FIRST.ls SECOND.ls [COLUMNS]");
