@@ -23,6 +23,18 @@ const ppuOnly = args.includes("--ppu-only");
 const adoptExistingPpu = args.includes("--adopt-existing-ppu");
 const spuChain = args.includes("--spu-chain");
 const spuStaticLib = args.includes("--spu-static-lib");
+const spuPruneUnused = args.includes("--spu-prune-unused");
+// Firmware SPU modules never used by PS3 game gameplay (Blu-ray players, PS2/PSP
+// emulators, video/audio encoders, and HLE-replaced media decoders).
+const unusedFirmwareSpuModules = new Set([
+  "bdj.self", "bdp_bdmv.self", "bdp_bdvd.self", "pemucorelib.sprx",
+  "libmvcdec.sprx", "libdtshddec.sprx", "libavcdec.sprx", "libavcenc.sprx",
+  "libavcenc_small.sprx", "libsjvtd.sprx", "libm4aacdec.sprx",
+  "libm4aacdec2ch.sprx", "libm2aacdec.sprx", "libddpdec.sprx",
+  "libsmvd4.sprx", "libsmvd2.sprx", "libm4venc.sprx", "libwmadec.sprx",
+  "libtiffdec.sprx", "libtrhddec.sprx", "libat3enc.sprx", "libvpost.sprx",
+  "libapostsrc.sprx", "libapostsrc_eqalc.sprx", "libapostsrc_mini.sprx",
+]);
 const gameRuntimeFirmware = args.includes("--game-runtime-firmware");
 const profileSpuEdges = args.includes("--spu-profile-edges");
 const spuEdgeProfile = option("spu-edge-profile");
@@ -515,7 +527,9 @@ function buildTitle(scratch) {
       const relocation = relocatable ? ["--relocatable"] : [];
       const descriptor = join(inputDir, "module.ps3r");
       const summary = join(inputDir, "input.json");
-      const spuImages = linkReportOnly || ppuOnly ? [] : ["--spu-ls-dir", imageDir];
+      const spuImages = linkReportOnly || ppuOnly ||
+        (spuPruneUnused && kind === "firmware" && unusedFirmwareSpuModules.has(basename(input).toLowerCase()))
+        ? [] : ["--spu-ls-dir", imageDir];
       run(compiler, ["extract", input, "-o", descriptor, "--json", summary, ...spuImages, ...relocation], `Extract ${label}`);
       const { sha1, hasPpuCode, prxBaseAddr, stubs, functionExports, firmwareResources } = JSON.parse(readFileSync(summary, "utf8"));
       const hasFirmwareResources = kind === "firmware" && (firmwareResources?.spursTaskset || firmwareResources?.fiberScheduler);
