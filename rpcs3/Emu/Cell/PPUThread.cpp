@@ -2493,19 +2493,26 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 		vm::try_access(static_cast<u32>(saved_r1) + 128, &frame_lr, sizeof(frame_lr), false);
 		vm::try_access(static_cast<u32>(saved_r1) + 16, &stack_lr, sizeof(stack_lr), false);
 	}
-	ppu.web_hle_target = target_pc;
-	ppu.web_hle_fnid = fnid;
-	ppu.web_hle_return_pc = return_pc;
-	ppu.web_hle_lr_before = saved_lr;
-	ppu.web_hle_stack_lr = stack_lr;
-	ppu.web_hle_expected = expected_ret;
+	const bool preserve_nonvolatile = entry.allow_transfer || entry.writes_thread_pointer || trace_details;
+	if (preserve_nonvolatile) [[unlikely]]
+	{
+		ppu.web_hle_target = target_pc;
+		ppu.web_hle_fnid = fnid;
+		ppu.web_hle_return_pc = return_pc;
+		ppu.web_hle_lr_before = saved_lr;
+		ppu.web_hle_stack_lr = stack_lr;
+		ppu.web_hle_expected = expected_ret;
+	}
 	if (!expected_ret) [[unlikely]]
 	{
 		std::fprintf(stderr, "PPU direct HLE missing continuation: target=0x%08x fnid=0x%08x return_pc=0x%08x lr=0x%08x r1=0x%08x stack_lr=0x%08x\n",
 			target_pc, fnid, return_pc, static_cast<u32>(ppu.lr), static_cast<u32>(saved_r1), stack_lr);
 	}
 	std::array<u64, 19> saved_nonvolatile_gprs;
-	std::memcpy(saved_nonvolatile_gprs.data(), &ppu.gpr[13], sizeof(saved_nonvolatile_gprs));
+	if (preserve_nonvolatile) [[unlikely]]
+	{
+		std::memcpy(saved_nonvolatile_gprs.data(), &ppu.gpr[13], sizeof(saved_nonvolatile_gprs));
+	}
 	const u32 exec_pc = entry.exec_pc;
 	// A callback can invoke another HLE import on this thread. Keep the
 	// detailed snapshot local until this call returns, and skip it in normal play.
@@ -2572,9 +2579,12 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 	}
 	ppu.gpr[1] = saved_r1;
 	ppu.gpr[2] = saved_r2;
-	const u32 preserved_offset = first_restored_gpr - 13;
-	std::memcpy(&ppu.gpr[first_restored_gpr], saved_nonvolatile_gprs.data() + preserved_offset,
-		(32 - first_restored_gpr) * sizeof(u64));
+	if (preserve_nonvolatile) [[unlikely]]
+	{
+		const u32 preserved_offset = first_restored_gpr - 13;
+		std::memcpy(&ppu.gpr[first_restored_gpr], saved_nonvolatile_gprs.data() + preserved_offset,
+			(32 - first_restored_gpr) * sizeof(u64));
+	}
 	ppu.lr = saved_lr;
 	if (trace) [[unlikely]]
 	{
