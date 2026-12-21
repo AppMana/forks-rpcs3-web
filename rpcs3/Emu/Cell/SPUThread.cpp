@@ -2220,6 +2220,51 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 	// recalculating the boundary or branching on the copy size for each line.
 	if (u32 leading = ea & 127; leading && size)
 		copy_line.template operator()<0>(std::min(size, 128u - leading));
+	if constexpr (IsGet && !CaptureTransition)
+	{
+		if (!watch_descriptor && !trace_us)
+		{
+			while (size >= 512)
+			{
+				const u32 page_rem = 0x1000u - (ea & 0xfffu);
+				const u32 batch_lines = std::min<u32>(size >> 7, page_rem >> 7);
+				if (batch_lines < 4)
+					break;
+				u64 stamps[32];
+				bool locked = false;
+				for (u32 i = 0; i < batch_lines; ++i)
+				{
+					const u64 s = vm::reservation_acquire(ea + (i << 7)).load();
+					if (s & vm::rsrv_lock_mask) [[unlikely]]
+					{
+						locked = true;
+						break;
+					}
+					stamps[i] = s;
+				}
+				if (locked) [[unlikely]]
+					break;
+				const u32 batch_bytes = batch_lines << 7;
+				std::memcpy(destination, source, batch_bytes);
+				std::atomic_thread_fence(std::memory_order_acquire);
+				bool valid = true;
+				for (u32 i = 0; i < batch_lines; ++i)
+				{
+					if (vm::reservation_acquire(ea + (i << 7)).load() != stamps[i]) [[unlikely]]
+					{
+						valid = false;
+						break;
+					}
+				}
+				if (!valid) [[unlikely]]
+					break;
+				ea += batch_bytes;
+				destination += batch_bytes;
+				source += batch_bytes;
+				size -= batch_bytes;
+			}
+		}
+	}
 	while (size >= 128)
 		copy_line.template operator()<128>();
 	if (size == 32)

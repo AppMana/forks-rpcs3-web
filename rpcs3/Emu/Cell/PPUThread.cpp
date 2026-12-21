@@ -1020,6 +1020,7 @@ class ppu_web_execution_counters
 	u32 compiled = 0;
 	u32 hle = 0;
 	u32 direct_hle = 0;
+	u32 firmware_hle = 0;
 	u32 last_pc = 0;
 
 public:
@@ -1040,6 +1041,7 @@ public:
 		if (compiled) g_ppu_web_aot_dispatch_count += std::exchange(compiled, 0);
 		if (hle) g_ppu_web_hle_hook_count += std::exchange(hle, 0);
 		if (direct_hle) flush_direct_hle();
+		if (firmware_hle) g_ppu_web_firmware_hle_call_count.fetch_add(std::exchange(firmware_hle, 0), std::memory_order_relaxed);
 		if (entries) g_ppu_web_last_pc = last_pc;
 		entries = 0;
 	}
@@ -1065,6 +1067,13 @@ public:
 	}
 
 	void interpreted_entry() { ++interpreted; }
+
+	bool firmware_hle_entry()
+	{
+		if (!batched) return false;
+		++firmware_hle;
+		return true;
+	}
 
 	bool direct_hle_entry(u32 id)
 	{
@@ -2532,7 +2541,10 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 	if (!tl_ppu_web_counters || !tl_ppu_web_counters->direct_hle_entry(ppu.id))
 		g_ppu_web_direct_hle_calls[ppu.id % g_ppu_web_direct_hle_calls.size()].value.fetch_add(1, std::memory_order_relaxed);
 	if (!is_faddr && fnid)
-		g_ppu_web_firmware_hle_call_count.fetch_add(1, std::memory_order_relaxed);
+	{
+		if (!tl_ppu_web_counters || !tl_ppu_web_counters->firmware_hle_entry())
+			g_ppu_web_firmware_hle_call_count.fetch_add(1, std::memory_order_relaxed);
+	}
 	ppu_web_hle_transfer_scope transfer(entry.allow_transfer ? &ppu : nullptr);
 	ppu_firmware_scope provider(entry.uses_spurs ? entry.opd_addr : 0);
 	// TLS initialization returns the guest thread pointer in R13. Other HLE

@@ -299,10 +299,12 @@ namespace vm
 			res += 127;
 			vm::note_write(addr, sizeof(T));
 
+#ifndef RPCS3_WEB
 			if constexpr (Ack)
 			{
 				res.notify_all();
 			}
+#endif
 		};
 
 		if constexpr (std::is_void_v<std::invoke_result_t<F, T&>>)
