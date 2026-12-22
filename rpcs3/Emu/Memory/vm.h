@@ -116,7 +116,7 @@ namespace vm
 			g_web_page_versions[page].fetch_add(1, std::memory_order_relaxed);
 		}
 	}
-	inline void web_note_write_addr(u32 addr, u32 size = 1) noexcept
+	inline void web_note_write_addr(u32 addr, u32 size = 1, bool notify_waiters = true) noexcept
 	{
 		__atomic_signal_fence(__ATOMIC_ACQ_REL);
 		const u32 page = addr >> 12;
@@ -127,6 +127,10 @@ namespace vm
 		}
 #endif
 		g_web_page_versions[page].fetch_add(1, std::memory_order_relaxed);
+		if (!notify_waiters)
+		{
+			return;
+		}
 		const u32 raddr = addr & -128u;
 		const bool spu_waiting = g_web_spu_waiter_addr[web_spu_waiter_slot(addr)].load(std::memory_order_relaxed) != 0;
 		const bool rsx_waiting = g_web_rsx_wait_raddr.load(std::memory_order_relaxed) == raddr;

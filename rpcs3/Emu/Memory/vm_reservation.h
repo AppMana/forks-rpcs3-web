@@ -261,7 +261,7 @@ namespace vm
 		}
 	}
 
-	template <bool Ack = false, typename T, typename F>
+	template <bool Ack = false, bool WebNotify = true, typename T, typename F>
 	inline SAFE_BUFFERS(auto) light_op(T& data, F op)
 	{
 		// Optimized real ptr -> vm ptr conversion. Wasm32 uses the reverse page
@@ -297,9 +297,18 @@ namespace vm
 		const auto finish_write = [&]()
 		{
 			res += 127;
+#ifdef RPCS3_WEB
+			if constexpr (WebNotify)
+			{
+				vm::note_write(addr, sizeof(T));
+			}
+			else
+			{
+				vm::web_note_write_addr(addr, sizeof(T), false);
+			}
+#else
 			vm::note_write(addr, sizeof(T));
 
-#ifndef RPCS3_WEB
 			if constexpr (Ack)
 			{
 				res.notify_all();

@@ -53,3 +53,15 @@ test("SPU bulk GET DMA coalescing is active in spu_web_copy_dma_lines", () => {
   assert.match(spuCpp, /const u32 batch_lines = std::min<u32>\(size >> 7,\s*page_rem >> 7\);/,
     "must coalesce aligned bulk GET DMAs across up to a 4 KiB page");
 });
+
+test("cellSpursSetPriority batches reservation wake notifications onto final sysSrvMessage write", () => {
+  const spurs = read("rpcs3/Emu/Cell/Modules/cellSpurs.cpp");
+  const res = read("rpcs3/Emu/Memory/vm_reservation.h");
+  assert.match(res, /template <bool Ack = false,\s*bool WebNotify = true/, "vm::light_op must support WebNotify flag");
+  assert.match(spurs, /vm::light_op<false,\s*false>\(spurs->wklInfo\(wid\)\.priority\[spuId\]/,
+    "priority write must defer waiter notification");
+  assert.match(spurs, /vm::light_op<false,\s*false>\(spurs->sysSrvMsgUpdateWorkload/,
+    "sysSrvMsgUpdateWorkload write must defer waiter notification");
+  assert.match(spurs, /vm::light_op<true,\s*true>\(spurs->sysSrvMessage/,
+    "final sysSrvMessage write must fire the single wake notification");
+});
