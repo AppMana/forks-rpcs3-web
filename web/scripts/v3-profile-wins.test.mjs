@@ -18,7 +18,7 @@ test("Flip-3378 fix: exec_task_slice syncs PPU hot table when count grows", () =
   const fnIdx = pre.indexOf("function rpcs3ReserveHotRegion(table)");
   assert.ok(fnIdx >= 0, "rpcs3ReserveHotRegion not found");
   const fnBlock = pre.slice(fnIdx, fnIdx + 500);
-  assert.match(fnBlock, /table\.length\s*>=\s*limit/, "rpcs3ReserveHotRegion must re-grow when limit increases");
+  assert.match(fnBlock, /(?:table\.length|len)\s*>=\s*limit/, "rpcs3ReserveHotRegion must re-grow when limit increases");
 });
 
 test("Win #1: do_list_transfer drops redundant unconditional vm::note_write after spu_web_copy_dma<false>", () => {
