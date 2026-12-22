@@ -74,6 +74,10 @@ namespace vm
 
 	std::array<u8*, 0x100000> g_web_pages{};
 	std::array<u8*, 0x100000> g_web_write_pages{};
+#ifdef RPCS3_WEB_MEMORY64
+	u8* g_web_flat_guest_base = nullptr;
+	extern "C" u8* __rpcs3_guest_flat_base __attribute__((alias("_ZN2vm21g_web_flat_guest_baseE")));
+#endif
 #ifdef RPCS3_STATIC_TITLE_LINK
 	extern "C" std::array<u8*, 0x100000> __rpcs3_guest_pages __attribute__((alias("_ZN2vm11g_web_pagesE")));
 	extern "C" std::array<u8*, 0x100000> __rpcs3_guest_write_pages __attribute__((alias("_ZN2vm17g_web_write_pagesE")));

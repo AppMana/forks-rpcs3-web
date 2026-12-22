@@ -52,6 +52,11 @@ namespace vm
 	// Translate the PS3's u32 address space through 4 KiB forward/reverse page
 	// tables into compact, demand-allocated WebAssembly linear memory.
 	extern std::array<u8*, 0x100000> g_web_pages;
+#ifdef RPCS3_WEB_MEMORY64
+	// Under Memory64 (i64 linear memory, Safari 27.3+ / Chrome), guest reads can
+	// address a flat sparse 4 GiB window directly with zero 4 KiB page-table lookup.
+	extern u8* g_web_flat_guest_base;
+#endif
 	// Soft write-watch page table mirroring g_web_pages. Non-null only for writable,
 	// non-executable pages with no active RSX cache watch or SPU/RSX reservation waiter.
 	extern std::array<u8*, 0x100000> g_web_write_pages;

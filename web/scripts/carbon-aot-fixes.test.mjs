@@ -82,7 +82,14 @@ test("Safari 27.3.1 baseline: opt-in RPCS3_WEB_MEMORY64 and no relaxed-simd in W
   const cmake = read("rpcs3/CMakeLists.txt");
   const compiler = read("tools/recomp/ModuleCompiler.cpp");
   const caps = read("web/public/wasm-caps.html");
+  const vmH = read("rpcs3/Emu/Memory/vm.h");
+  const vmCpp = read("rpcs3/Emu/Memory/vm.cpp");
+  const policy = read("Utilities/WasmCallPolicy.h");
   assert.match(cmake, /option\(RPCS3_WEB_MEMORY64/, "CMake must expose opt-in RPCS3_WEB_MEMORY64");
+  assert.match(cmake, /RPCS3_WEB_MAXIMUM_MEMORY "6442450944"/, "Memory64 must raise ceiling to 6 GiB");
+  assert.match(vmH, /g_web_flat_guest_base/, "vm.h must declare flat Memory64 guest base");
+  assert.match(vmCpp, /__rpcs3_guest_flat_base/, "vm.cpp must alias __rpcs3_guest_flat_base");
+  assert.match(policy, /isArch64Bit\(\)/, "inline_vm_reads must use flat-base fast path on wasm64");
   assert.doesNotMatch(cmake, /-mrelaxed-simd/, "must not require relaxed-simd (unsupported on Safari 27.3.1)");
   assert.doesNotMatch(compiler, /-mrelaxed-simd/, "ModuleCompiler must not emit relaxed-simd (unsupported on Safari 27.3.1)");
   assert.match(caps, /Worker Atomics\.wait\/notify/, "wasm-caps.html must test live multi-worker Atomics");

@@ -52,6 +52,11 @@ if(RPCS3_WEB)
 		add_compile_options("-sMEMORY64=1")
 		add_link_options("-sMEMORY64=1")
 		add_compile_definitions(RPCS3_WEB_MEMORY64=1)
+		set(RPCS3_WEB_MAXIMUM_MEMORY "6442450944" CACHE STRING
+			"Maximum Wasm linear-memory size under Memory64 (6 GiB)" FORCE)
+	else()
+		set(RPCS3_WEB_MAXIMUM_MEMORY "2147483648" CACHE STRING
+			"Maximum Wasm linear-memory size under Wasm32 (2 GiB)" FORCE)
 	endif()
 	set(RPCS3_WEB_MALLOC "mimalloc" CACHE STRING
 		"Emscripten malloc implementation (dlmalloc, emmalloc, mimalloc)")
@@ -117,7 +122,7 @@ if(RPCS3_WEB)
 		"-sENVIRONMENT=web,worker"
 		"-sWASMFS=1"
 		"-sIMPORTED_MEMORY=1"
-		"-sMAXIMUM_MEMORY=2147483648"
+		"-sMAXIMUM_MEMORY=${RPCS3_WEB_MAXIMUM_MEMORY}"
 		"-sINITIAL_MEMORY=${RPCS3_WEB_INITIAL_MEMORY}"
 		"-sSTACK_SIZE=8388608"
 		# Measured stack high-water marks on the homebrew fixtures are under
@@ -288,7 +293,7 @@ if(RPCS3_WEB)
 			"-sDISABLE_EXCEPTION_CATCHING=0"
 			# Whole-module static recompilation lifts commercial EBOOT.BINs (~25 MB -> ~500k blocks)
 			# in-memory on 1 worker before sharding across the pool; 2 GiB gives ample headroom.
-			"-sMAXIMUM_MEMORY=2147483648"
+			"-sMAXIMUM_MEMORY=${RPCS3_WEB_MAXIMUM_MEMORY}"
 			"-sINITIAL_MEMORY=268435456"
 			"-sALLOW_MEMORY_GROWTH=1"
 			"-sSTACK_SIZE=16777216"

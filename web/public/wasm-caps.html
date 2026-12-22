@@ -116,36 +116,30 @@
       }
     }
 
-    // 2b. Live multi-worker Atomics.wait / notify probe (requires crossOriginIsolated)
+    // 2b. Live 2-worker Atomics.wait / notify probe (requires crossOriginIsolated)
     if (globalThis.crossOriginIsolated && typeof Worker === "function") {
       try {
         const sab = new SharedArrayBuffer(4);
-        const view = new Int32Array(sab);
-        const workerCode = `self.onmessage = ({data}) => { const v = new Int32Array(data); for (let i = 0; i < 50; i++) { Atomics.wait(v, 0, i * 2); Atomics.store(v, 0, i * 2 + 2); Atomics.notify(v, 0, 1); } self.postMessage("ok"); };`;
-        const blobUrl = URL.createObjectURL(new Blob([workerCode], { type: "text/javascript" }));
-        const w = new Worker(blobUrl);
-        const done = new Promise((res, rej) => {
-          w.onmessage = (e) => res(e.data);
-          w.onerror = (e) => rej(new Error(e.message || "worker error"));
-        });
+        const mkWorker = (fn) => new Worker(URL.createObjectURL(new Blob([fn], { type: "text/javascript" })));
+        const w1 = mkWorker("self.onmessage=({data})=>{const v=new Int32Array(data);self.postMessage(1);for(let i=0;i<1000;i++){while(Atomics.load(v,0)!==i*2+1){Atomics.wait(v,0,i*2);}Atomics.store(v,0,i*2+2);Atomics.notify(v,0,1);}self.postMessage(2);};");
+        const w2 = mkWorker("self.onmessage=({data})=>{const v=new Int32Array(data);self.postMessage(1);for(let i=0;i<1000;i++){Atomics.store(v,0,i*2+1);Atomics.notify(v,0,1);while(Atomics.load(v,0)!==i*2+2){Atomics.wait(v,0,i*2+1);}}self.postMessage(2);};");
+        const waitMsg = (w, n) => new Promise((r) => { const h = (e) => { if (e.data === n) { w.removeEventListener("message", h); r(); } }; w.addEventListener("message", h); });
+        const r1 = waitMsg(w1, 1), r2 = waitMsg(w2, 1);
+        w1.postMessage(sab);
+        await r1;
+        const d1 = waitMsg(w1, 2), d2 = waitMsg(w2, 2);
         const t0 = performance.now();
-        w.postMessage(sab);
-        for (let i = 0; i < 50; i++) {
-          Atomics.store(view, 0, i * 2 + 1);
-          Atomics.notify(view, 0, 1);
-          let spins = 0;
-          while (Atomics.load(view, 0) !== i * 2 + 2 && ++spins < 500000) {}
-        }
-        await done;
+        w2.postMessage(sab);
+        await r2;
+        await Promise.all([d1, d2]);
         const dt = performance.now() - t0;
-        w.terminate();
-        URL.revokeObjectURL(blobUrl);
-        add("Worker Atomics.wait/notify (50 rt)", true, `${dt.toFixed(1)} ms`);
+        w1.terminate(); w2.terminate();
+        add("Worker Atomics.wait/notify (1000 rt)", true, `${dt.toFixed(2)} ms (${dt.toFixed(2)} us/rt)`);
       } catch (e) {
-        add("Worker Atomics.wait/notify (50 rt)", false, String(e.message || e));
+        add("Worker Atomics.wait/notify (1000 rt)", false, String(e.message || e));
       }
     } else {
-      add("Worker Atomics.wait/notify (50 rt)", false, "requires crossOriginIsolated (HTTPS + COOP/COEP)", "warn");
+      add("Worker Atomics.wait/notify (1000 rt)", false, "requires crossOriginIsolated (HTTPS + COOP/COEP)", "warn");
     }
 
     // 3. WebGPU probe
