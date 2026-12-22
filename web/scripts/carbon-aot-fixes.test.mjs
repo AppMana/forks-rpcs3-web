@@ -65,3 +65,10 @@ test("cellSpursSetPriority batches reservation wake notifications onto final sys
   assert.match(spurs, /vm::light_op<true,\s*true>\(spurs->sysSrvMessage/,
     "final sysSrvMessage write must fire the single wake notification");
 });
+
+test("atomic wait uses hybrid spin + inline Wasm memory.atomic.wait32", () => {
+  const atomic = read("rpcs3/util/atomic.cpp");
+  assert.match(atomic, /woke_by_spin/, "must spin briefly before entering browser futex sleep");
+  assert.match(atomic, /__builtin_wasm_memory_atomic_wait32\(/,
+    "must use inline Wasm memory.atomic.wait32 instead of emscripten_futex_wait wrapper");
+});

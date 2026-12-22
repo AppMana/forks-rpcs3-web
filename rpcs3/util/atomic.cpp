@@ -1204,11 +1204,29 @@ atomic_wait_engine::wait(const void* data, u32 old_value, u64 timeout, atomic_wa
 			// bounded by the guest's own sleep length and any same-atomic state
 			// change wakes them at once); infinite asks are capped at 10 ms so a
 			// cooperative stop stays within a short bound.
-			const bool owed = s_tls_one_time_wait_cb != nullptr
-				|| (s_tls_interruptible_cb ? s_tls_interruptible_cb() : true);
-			const double requested_ms = timeout + 1 ? static_cast<double>(timeout) / 1'000'000.0 : 10.0;
-			const double timeout_ms = owed ? std::min(requested_ms, 1.0) : requested_ms;
-			emscripten_futex_wait(&cond->sync, val, timeout_ms);
+			// Hybrid spin before entering browser futex sleep: catches short
+			// SPURS/mutex handoffs without paying OS/V8 park+wake latency.
+			bool woke_by_spin = false;
+			for (u32 spin = 0; spin < 64; ++spin)
+			{
+				if (__atomic_load_n(&cond->sync, __ATOMIC_RELAXED) != val)
+				{
+					woke_by_spin = true;
+					break;
+				}
+				__asm__ volatile("" ::: "memory");
+			}
+			if (!woke_by_spin)
+			{
+				const bool owed = s_tls_one_time_wait_cb != nullptr
+					|| (s_tls_interruptible_cb ? s_tls_interruptible_cb() : true);
+				const double requested_ms = timeout + 1 ? static_cast<double>(timeout) / 1'000'000.0 : 10.0;
+				const double timeout_ms = owed ? std::min(requested_ms, 1.0) : requested_ms;
+				const s64 timeout_ns = static_cast<s64>(std::max(0.0, timeout_ms) * 1'000'000.0);
+				// Inline Wasm memory.atomic.wait32 avoids Emscripten's C/JS wrapper
+				// on worker threads (matches __builtin_wasm_memory_atomic_notify).
+				__builtin_wasm_memory_atomic_wait32(reinterpret_cast<int*>(&cond->sync), static_cast<int>(val), timeout_ns);
+			}
 		}
 #elif defined(USE_STD)
 		if (cond->sync > 1) [[unlikely]]

@@ -46,6 +46,8 @@ if(RPCS3_WEB)
 		"Initial Wasm linear-memory size for the full browser runtime" FORCE)
 	option(RPCS3_WEB_ALLOW_MEMORY_GROWTH
 		"Allow the full browser runtime to grow its shared Wasm memory" ON)
+	set(RPCS3_WEB_MALLOC "dlmalloc" CACHE STRING
+		"Emscripten malloc implementation (dlmalloc, emmalloc, mimalloc)")
 	# The shipped runtime is what Mobile Safari has to download and compile
 	# without a code cache, so it carries no name section or assertion code.
 	# The profile variant keeps function names for CPU profiles and traces.
@@ -117,6 +119,7 @@ if(RPCS3_WEB)
 		# (about 30 for homebrew, including the lv2 and module service threads).
 		"-sDEFAULT_PTHREAD_STACK_SIZE=1048576"
 		"-sPTHREAD_POOL_SIZE=(Module['pthreadPoolSize']||40)"
+		"-sMALLOC=${RPCS3_WEB_MALLOC}"
 		"-sALLOW_TABLE_GROWTH=1"
 		"-Wl,--export=__stack_pointer"
 		"SHELL:--pre-js ${CMAKE_SOURCE_DIR}/web/host/rpcs3_web_pre.js"
