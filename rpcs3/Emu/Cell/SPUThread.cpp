@@ -1619,6 +1619,10 @@ struct spu_web_reservation_waiter
 		{
 			addr = addr_;
 			slot = vm::web_spu_waiter_slot(addr);
+			if ((addr >> 12) < vm::web_page_rsrv_pages)
+			{
+				vm::g_web_page_rsrv_state[addr >> 12].fetch_add(vm::web_page_rsrv_waiter_inc | vm::web_page_rsrv_epoch_inc, std::memory_order_seq_cst);
+			}
 			vm::web_set_write_page_waiter(addr, true);
 			vm::web_register_spu_active_waiter(addr);
 			vm::g_web_spu_waiter_addr[slot].fetch_add(1, std::memory_order_seq_cst);
@@ -1632,6 +1636,10 @@ struct spu_web_reservation_waiter
 			vm::g_web_spu_waiter_addr[slot].fetch_sub(1, std::memory_order_release);
 			vm::web_unregister_spu_active_waiter(addr);
 			vm::web_set_write_page_waiter(addr, false);
+			if ((addr >> 12) < vm::web_page_rsrv_pages)
+			{
+				vm::g_web_page_rsrv_state[addr >> 12].fetch_add(vm::web_page_rsrv_epoch_inc - vm::web_page_rsrv_waiter_inc, std::memory_order_release);
+			}
 		}
 	}
 };
@@ -2087,9 +2095,9 @@ static bool spu_web_copy_dma_put_batch(u32 ea, u8* destination, const u8* source
 	for (u32 i = 1; i < batch_lines; ++i)
 	{
 		auto& ri = vm::reservation_acquire(ea + (i << 7));
-		u64 expected = ri.load(std::memory_order_relaxed);
+		u64 expected = ri.load();
 		if ((expected & vm::rsrv_lock_mask)
-			|| !ri.compare_exchange_strong(expected, expected | vm::rsrv_unique_lock, std::memory_order_acq_rel, std::memory_order_relaxed))
+			|| !ri.compare_and_swap_test(expected, expected | vm::rsrv_unique_lock))
 		{
 			for (u32 j = locked_count; j > 1; --j)
 				vm::reservation_acquire(ea + ((j - 1) << 7)).release(stamps[j - 1]);
@@ -2147,7 +2155,8 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 				else
 				{
 					const u64 prev = page_state.fetch_add(1, std::memory_order_acq_rel);
-					if ((prev & vm::web_page_rsrv_waiter_mask) == 0) [[likely]]
+					if ((prev & vm::web_page_rsrv_waiter_mask) == 0
+						&& vm::g_web_write_page_watches[first_page].load(std::memory_order_acquire) == 0) [[likely]]
 					{
 						std::memcpy(destination, source, size);
 						page_state.fetch_add(vm::web_page_rsrv_epoch_inc - 1, std::memory_order_release);
