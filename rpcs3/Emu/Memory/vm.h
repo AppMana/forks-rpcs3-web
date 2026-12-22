@@ -92,6 +92,22 @@ namespace vm
 	// path bumps the version of the pages it touches; consumers that cache guest contents
 	// (the RSX texture cache) compare the versions of their pages instead of trapping writes.
 	extern std::array<std::atomic<u32>, 0x100000> g_web_page_versions;
+	// Two-level per-4 KiB page-epoch / active-reservation bypass table covering the hot
+	// 512 MiB guest range (0x00000000..0x20000000). Bit layout:
+	//   [63:24] epoch (40 bits)
+	//   [23:12] active_ll_or_waiter refcount (12 bits)
+	//   [11:0]  active_dma_writers refcount (12 bits)
+	static constexpr u32 web_page_rsrv_pages = 0x20000;
+	static constexpr u64 web_page_rsrv_writer_mask = 0xfffull;
+	static constexpr u64 web_page_rsrv_waiter_inc = 1ull << 12;
+	static constexpr u64 web_page_rsrv_waiter_mask = 0xfffull << 12;
+	static constexpr u64 web_page_rsrv_epoch_inc = 1ull << 24;
+	extern std::array<std::atomic<u64>, web_page_rsrv_pages> g_web_page_rsrv_state;
+	// 8 KiB summary bitmap for Memory64 flat 4 GiB guest DMA fast path:
+	// 1 bit per 64 KiB block across 4 GiB (0x10000 blocks / 64 = 1024 words).
+	// Bit is 1 iff all 16 4 KiB pages are mapped contiguously RW at g_web_flat_guest_base + (p << 12).
+	extern std::array<std::atomic<u64>, 1024> g_web_flat_rw_64k;
+	void web_update_flat_rw_64k(u32 addr, u32 size) noexcept;
 	extern std::array<std::atomic<u32>, 4096> g_web_spu_waiter_addr;
 	// Exact active-waiter table alongside the 4096-slot hash filter so unrelated
 	// writes colliding on a slot skip reservation_notifier_notify in O(1).

@@ -2067,6 +2067,45 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_reservation_trace_us(u32 
 	g_spu_web_reservation_trace_us = minimum_us;
 }
 
+// Single diagnostic mask collapsing all 7 per-DMA watch/profile/trace atomics into 1 relaxed load.
+static std::atomic<u32> g_spu_web_dma_diag_mask{0};
+
+// Rank 2: Deadlock-free batched PUT locking for reserved pages (up to 32 lines / 4 KiB).
+// Acquires line 0 with reservation_lock, then try_locks lines 1..count-1.
+// If any try_lock fails, releases 0..j-1 with unchanged stamps and returns false.
+static bool spu_web_copy_dma_put_batch(u32 ea, u8* destination, const u8* source, u32 batch_lines, u32* slow_paths)
+{
+	if (batch_lines < 2 || batch_lines > 32)
+		return false;
+	const u32 batch_bytes = batch_lines << 7;
+	auto [res0, stamp0] = vm::reservation_lock(ea, vm::page_writable, slow_paths);
+	if (stamp0 == umax) [[unlikely]]
+		return false;
+	std::array<u64, 32> stamps{};
+	stamps[0] = stamp0;
+	u32 locked_count = 1;
+	for (u32 i = 1; i < batch_lines; ++i)
+	{
+		auto& ri = vm::reservation_acquire(ea + (i << 7));
+		u64 expected = ri.load(std::memory_order_relaxed);
+		if ((expected & vm::rsrv_lock_mask)
+			|| !ri.compare_exchange_strong(expected, expected | vm::rsrv_unique_lock, std::memory_order_acq_rel, std::memory_order_relaxed))
+		{
+			for (u32 j = locked_count; j > 1; --j)
+				vm::reservation_acquire(ea + ((j - 1) << 7)).release(stamps[j - 1]);
+			res0.release(stamp0);
+			return false;
+		}
+		stamps[i] = expected;
+		++locked_count;
+	}
+	std::memcpy(destination, source, batch_bytes);
+	for (u32 i = batch_lines; i > 1; --i)
+		vm::reservation_acquire(ea + ((i - 1) << 7)).release(stamps[i - 1] + 128);
+	res0.release(stamp0 + 128);
+	return true;
+}
+
 template <bool IsGet, bool Profile, bool CaptureTransition = false>
 static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* destination, const u8* source, u32 size,
 	bool watch_descriptor, u64 rule = 0)
@@ -2076,10 +2115,51 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 	const u32 transfer_size = size;
 	const u8* const transfer_source = source;
 	const u8* const local_store = IsGet ? destination : source;
-	// Serialize accurate GETs with PUTs and conditional stores at reservation-line granularity.
-	// PUTs advance the reservation stamp and notify waiters omitted by bulk page notifications.
 	const bool notify_waiters = !IsGet && size > 512;
 	const u32 trace_us = Profile && spu ? g_spu_web_reservation_trace_us.load(std::memory_order_relaxed) : 0;
+
+	// Rank 1: Two-level per-4 KiB page-epoch / active-reservation bypass for hot 512 MiB range.
+	// On unreserved pages (active_ll_or_waiter == 0):
+	//   GET: 2 atomic loads + 1 fence + 1 bulk memcpy (64 loads -> 2 on 4 KiB!)
+	//   PUT: 1 fetch_add(1) + 1 bulk memcpy + 1 fetch_add(EPOCH_INC - 1) (96 atomics -> 2 on 4 KiB!)
+	if constexpr (!CaptureTransition)
+	{
+		if (!watch_descriptor && !trace_us && size && ea < (vm::web_page_rsrv_pages << 12))
+		{
+			const u32 first_page = ea >> 12;
+			const u32 last_page = (ea + size - 1) >> 12;
+			if (first_page == last_page && last_page < vm::web_page_rsrv_pages)
+			{
+				auto& page_state = vm::g_web_page_rsrv_state[first_page];
+				if constexpr (IsGet)
+				{
+					const u64 e0 = page_state.load(std::memory_order_acquire);
+					if ((e0 & (vm::web_page_rsrv_waiter_mask | vm::web_page_rsrv_writer_mask)) == 0) [[likely]]
+					{
+						std::memcpy(destination, source, size);
+						std::atomic_thread_fence(std::memory_order_acquire);
+						if (page_state.load(std::memory_order_acquire) == e0) [[likely]]
+						{
+							return 0;
+						}
+					}
+				}
+				else
+				{
+					const u64 prev = page_state.fetch_add(1, std::memory_order_acq_rel);
+					if ((prev & vm::web_page_rsrv_waiter_mask) == 0) [[likely]]
+					{
+						std::memcpy(destination, source, size);
+						page_state.fetch_add(vm::web_page_rsrv_epoch_inc - 1, std::memory_order_release);
+						// Fused note_put_t epilogue: bump RSX page version once per page.
+						vm::web_note_write_page(first_page);
+						return 0;
+					}
+					page_state.fetch_sub(1, std::memory_order_release);
+				}
+			}
+		}
+	}
 	const auto copy_line = [&]<u32 FixedSize>(u32 partial_size = 0)
 	{
 		const u32 chunk = FixedSize ? FixedSize : partial_size;
@@ -2222,15 +2302,34 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 	// recalculating the boundary or branching on the copy size for each line.
 	if (u32 leading = ea & 127; leading && size)
 		copy_line.template operator()<0>(std::min(size, 128u - leading));
+	if constexpr (!IsGet && !CaptureTransition)
+	{
+		if (!watch_descriptor && !trace_us)
+		{
+			while (size >= 256)
+			{
+				const u32 page_rem = 0x1000u - (ea & 0xfffu);
+				const u32 batch_lines = std::min<u32>(size >> 7, page_rem >> 7);
+				if (batch_lines < 2 || !spu_web_copy_dma_put_batch(ea, destination, source, batch_lines, Profile ? &slow_paths : nullptr))
+					break;
+				const u32 batch_bytes = batch_lines << 7;
+				vm::web_note_write_page(ea >> 12);
+				ea += batch_bytes;
+				destination += batch_bytes;
+				source += batch_bytes;
+				size -= batch_bytes;
+			}
+		}
+	}
 	if constexpr (IsGet && !CaptureTransition)
 	{
 		if (!watch_descriptor && !trace_us)
 		{
-			while (size >= 512)
+			while (size >= 256)
 			{
 				const u32 page_rem = 0x1000u - (ea & 0xfffu);
 				const u32 batch_lines = std::min<u32>(size >> 7, page_rem >> 7);
-				if (batch_lines < 4)
+				if (batch_lines < 2)
 					break;
 				u64 stamps[32];
 				bool locked = false;
@@ -2335,6 +2434,19 @@ static inline u8* spu_web_dma_contiguous_ptr(u32 ea, u16 size) noexcept
 	if (!size || ea >= RAW_SPU_BASE_ADDR)
 		return nullptr;
 
+#ifdef RPCS3_WEB_MEMORY64
+	// Rank 3: 8 KiB 64 KiB-block summary bitmap avoids 4 KiB page-table walk & slow splitting.
+	if (vm::g_web_flat_guest_base) [[likely]]
+	{
+		const u32 first_blk = ea >> 16;
+		const u32 last_blk = (ea + size - 1) >> 16;
+		if ((vm::g_web_flat_rw_64k[first_blk >> 6].load(std::memory_order_relaxed) & (1ull << (first_blk & 63)))
+			&& (first_blk == last_blk || (vm::g_web_flat_rw_64k[last_blk >> 6].load(std::memory_order_relaxed) & (1ull << (last_blk & 63))))) [[likely]]
+		{
+			return vm::g_web_flat_guest_base + ea;
+		}
+	}
+#endif
 	const u32 first_page = ea >> 12;
 	u8* const page = vm::g_web_pages[first_page];
 	if (!page) [[unlikely]]
@@ -6516,10 +6628,12 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 				// 2. Equality of transfer size across all 6 elements
 				// 3. Match the 512 MiB address region separately for even and odd entries. Check the first entry of each group for MMIO below.
 #ifdef RPCS3_WEB
-				const auto web_batch_get = [&](u32 element_size) -> bool
+				const auto web_batch_get_fixed = [&](u32 element_size) -> bool
 				{
 					if (!element_size) return true;
 					if (element_size > 512 || (element_size < 16 ? !std::has_single_bit(element_size) : (element_size & 15) != 0))
+						return false;
+					if (g_spu_web_dma_diag_mask.load(std::memory_order_relaxed)) [[unlikely]]
 						return false;
 					// Both batch copy paths bypass per-element diagnostics.
 					if (g_spu_web_capture_mode.load() != spu_web_capture_mode::disabled
@@ -6532,33 +6646,75 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 					const bool accurate = g_cfg.core.spu_accurate_dma.get();
 					std::array<const u8*, fetch_size> sources;
 					std::array<u32, fetch_size> offsets;
-					u32 locked_reads = 0;
+					std::array<u64, fetch_size> epochs{};
+					bool can_single_fence = accurate;
 					for (u32 i = 0; i < fetch_size; ++i)
 					{
 						const u32 ea = items[i].ea;
 						if (ea & (std::min(element_size, 16u) - 1))
 							return false;
-						if (accurate && ea < rsx::constants::local_mem_base)
-							locked_reads |= 1u << i;
 						sources[i] = spu_web_dma_contiguous_ptr(ea, static_cast<u16>(element_size));
 						if (!sources[i]) return false;
 						offsets[i] = ea & 0xf;
+						if (accurate && ea < (vm::web_page_rsrv_pages << 12) && ((ea >> 12) == ((ea + element_size - 1) >> 12)))
+						{
+							const u64 e0 = vm::g_web_page_rsrv_state[ea >> 12].load(std::memory_order_acquire);
+							if (e0 & (vm::web_page_rsrv_waiter_mask | vm::web_page_rsrv_writer_mask))
+								can_single_fence = false;
+							epochs[i] = e0;
+						}
+						else
+						{
+							can_single_fence = false;
+						}
 					}
-
-					if (locked_reads)
+					if (can_single_fence)
 					{
-						last_faddr = 0;
-						if (g_spu_web_dispatch_profile.load()) [[unlikely]]
-							g_spu_web_stats[this->index % g_spu_web_stats.size()].dma_locked_list_batches++;
+						for (u32 i = 0; i < fetch_size; ++i)
+							std::memcpy(ls + arg_lsa + i * stride + offsets[i], sources[i], element_size);
+						std::atomic_thread_fence(std::memory_order_acquire);
+						bool all_ok = true;
+						for (u32 i = 0; i < fetch_size; ++i)
+						{
+							if (vm::g_web_page_rsrv_state[items[i].ea >> 12].load(std::memory_order_acquire) != epochs[i])
+							{
+								all_ok = false;
+								break;
+							}
+						}
+						if (all_ok)
+							return true;
 					}
 					for (u32 i = 0; i < fetch_size; ++i)
 					{
 						const u32 element_lsa = arg_lsa + i * stride + offsets[i];
 						u8* const destination = ls + element_lsa;
-						if (locked_reads & (1u << i))
+						if (accurate && items[i].ea < rsx::constants::local_mem_base)
 							spu_web_copy_dma<true>(this, items[i].ea, element_lsa, destination, sources[i], element_size);
 						else
 							std::memcpy(destination, sources[i], element_size);
+					}
+					return true;
+				};
+				// Rank 4: Symmetric batched PUTL helper (deduplicates page notifications).
+				[[maybe_unused]] const auto web_batch_put = [&](u32 element_size) -> bool
+				{
+					if (!element_size) return true;
+					if (element_size > 512 || (element_size < 16 ? !std::has_single_bit(element_size) : (element_size & 15) != 0))
+						return false;
+					if (g_spu_web_dma_diag_mask.load(std::memory_order_relaxed)) [[unlikely]]
+						return false;
+					const u32 stride = utils::align<u32>(element_size, 16);
+					if (arg_lsa > SPU_LS_SIZE - fetch_size * stride)
+						return false;
+					for (u32 i = 0; i < fetch_size; ++i)
+					{
+						const u32 ea = items[i].ea;
+						if (ea & (std::min(element_size, 16u) - 1))
+							return false;
+						u8* dst = spu_web_dma_contiguous_ptr(ea, static_cast<u16>(element_size));
+						if (!dst) return false;
+						spu_web_copy_dma<false>(this, ea, arg_lsa + i * stride + (ea & 0xf), dst, ls + arg_lsa + i * stride + (ea & 0xf), element_size);
 					}
 					return true;
 				};
@@ -6566,7 +6722,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 
 				if (ored == anded && items[0].ea < RAW_SPU_BASE_ADDR && items[1].ea < RAW_SPU_BASE_ADDR
 #ifdef RPCS3_WEB
-					&& web_batch_get(std::bit_cast<be_t<u32>>(s_size) & ts_mask)
+					&& web_batch_get_fixed(std::bit_cast<be_t<u32>>(s_size) & ts_mask)
 #endif
 				)
 				{
@@ -7296,8 +7452,23 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 			const auto* write64 = reinterpret_cast<const u64*>(&to_write);
 			auto* super64 = reinterpret_cast<u64*>(&super_data);
 
+			// #6: Compute 16-bit diff_mask so modified words skip redundant Pass 1 atomic loads
+			// (the CAS in Pass 2 verifies them directly).
+			const u32 diff_mask = [&]()
+			{
+				u32 mask = 0;
+				for (usz i = 0; i < 16; ++i)
+				{
+					if (write64[i] != rdata64[i])
+						mask |= (1u << i);
+				}
+				return mask;
+			}();
+
 			for (usz i = 0; i < 16; ++i)
 			{
+				if (diff_mask & (1u << i))
+					continue;
 				if (__atomic_load_n(&super64[i], __ATOMIC_ACQUIRE) != rdata64[i])
 				{
 					return false;
@@ -7308,7 +7479,7 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 			bool cas_ok = true;
 			for (usz i = 0; i < 16; ++i)
 			{
-				if (write64[i] == rdata64[i])
+				if (!(diff_mask & (1u << i)))
 				{
 					continue;
 				}
@@ -7325,7 +7496,7 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 			{
 				for (usz i = 0; i < committed; ++i)
 				{
-					if (write64[i] != rdata64[i])
+					if (diff_mask & (1u << i))
 					{
 						u64 cur = write64[i];
 						__atomic_compare_exchange_n(&super64[i], &cur, rdata64[i], false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
@@ -7336,11 +7507,11 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 
 			for (usz i = 0; i < 16; ++i)
 			{
-				if (write64[i] == rdata64[i] && __atomic_load_n(&super64[i], __ATOMIC_SEQ_CST) != rdata64[i])
+				if (!(diff_mask & (1u << i)) && __atomic_load_n(&super64[i], __ATOMIC_SEQ_CST) != rdata64[i])
 				{
 					for (usz j = 0; j < 16; ++j)
 					{
-						if (write64[j] != rdata64[j])
+						if (diff_mask & (1u << j))
 						{
 							u64 cur = write64[j];
 							__atomic_compare_exchange_n(&super64[j], &cur, rdata64[j], false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
@@ -7476,7 +7647,7 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write)
 #else
 		auto& sdata = *vm::get_super_ptr<spu_rdata_t>(addr);
 #endif
-#ifdef ARCH_WASM32
+#if defined(RPCS3_WEB) || defined(ARCH_WASM32)
 		auto& res = vm::reservation_acquire(addr);
 #else
 		auto& res = *utils::bless<atomic_t<u128>>(vm::g_reservations + (addr & 0xff80) / 2);
@@ -8149,6 +8320,36 @@ u32 evaluate_spin_optimization(std::span<u8> stats, u64 evaluate_time, const cfg
 	}
 
 	return busy_waiting_switch;
+}
+
+void spu_thread::web_flush_put_wc(u32 match_ea_line) noexcept
+{
+#ifdef RPCS3_WEB
+	for (auto& slot : web_put_wc)
+	{
+		if (!slot.valid || (match_ea_line && slot.ea_line != match_ea_line))
+			continue;
+		if (u8* dst = spu_web_dma_contiguous_ptr(slot.ea_line, 128))
+		{
+			auto [reservation, stamp] = vm::reservation_lock(slot.ea_line, vm::page_writable, nullptr);
+			if (stamp != umax)
+			{
+				for (u32 b = 0; b < 128; ++b)
+				{
+					if (slot.dirty[b >> 6] & (1ull << (b & 63)))
+						dst[b] = slot.data[b];
+				}
+				reservation.release(stamp + 128);
+				vm::web_note_write_page(slot.ea_line >> 12);
+			}
+		}
+		slot.valid = false;
+		slot.dirty[0] = 0;
+		slot.dirty[1] = 0;
+	}
+#else
+	(void)match_ea_line;
+#endif
 }
 
 bool spu_thread::process_mfc_cmd()

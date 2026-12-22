@@ -86,7 +86,43 @@ namespace vm
 	std::array<u32, 0x100000> g_web_reverse_pages{};
 	// Write version per guest page (web_note_write / web_page_version_sum)
 	std::array<std::atomic<u32>, 0x100000> g_web_page_versions{};
+	std::array<std::atomic<u64>, web_page_rsrv_pages> g_web_page_rsrv_state{};
+	std::array<std::atomic<u64>, 1024> g_web_flat_rw_64k{};
 	std::array<std::atomic<u32>, 4096> g_web_spu_waiter_addr{};
+
+	void web_update_flat_rw_64k(u32 addr, u32 size) noexcept
+	{
+#ifdef RPCS3_WEB_MEMORY64
+		if (!size || !g_web_flat_guest_base) return;
+		const u32 first_blk = addr >> 16;
+		const u32 last_blk = static_cast<u32>((static_cast<u64>(addr) + size - 1) >> 16);
+		for (u32 blk = first_blk; blk <= last_blk && blk < 0x10000u; ++blk)
+		{
+			bool ok = true;
+			const u32 base_page = blk << 4;
+			for (u32 i = 0; i < 16; ++i)
+			{
+				const u32 p = base_page + i;
+				const u8 flags = g_pages[p].load(std::memory_order_relaxed);
+				if (g_web_pages[p] != g_web_flat_guest_base + (static_cast<usize>(p) << 12)
+					|| (flags & (page_readable | page_writable)) != (page_readable | page_writable)
+					|| (flags & page_executable))
+				{
+					ok = false;
+					break;
+				}
+			}
+			const u64 bit = 1ull << (blk & 63);
+			if (ok)
+				g_web_flat_rw_64k[blk >> 6].fetch_or(bit, std::memory_order_release);
+			else
+				g_web_flat_rw_64k[blk >> 6].fetch_and(~bit, std::memory_order_seq_cst);
+		}
+#else
+		(void)addr;
+		(void)size;
+#endif
+	}
 	std::array<std::atomic<u32>, web_spu_active_waiter_cap> g_web_spu_active_waiters{};
 	std::atomic<u32> g_web_spu_active_waiter_overflow{0};
 	std::atomic<u32> g_web_rsx_wait_raddr{0xffff'ffffu};
@@ -127,7 +163,7 @@ namespace vm
 
 	[[gnu::noinline]] void web_notify_rsx_waiter() noexcept
 	{
-#ifdef ARCH_WASM32
+#if defined(__wasm__) || defined(RPCS3_WEB)
 		if (s32* rsx_wait_ptr = g_web_rsx_wait_ptr.load(std::memory_order_acquire))
 		{
 			__builtin_wasm_memory_atomic_notify(rsx_wait_ptr, 1);

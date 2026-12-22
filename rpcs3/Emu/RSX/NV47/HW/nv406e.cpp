@@ -63,16 +63,19 @@ namespace rsx
 #ifdef RPCS3_WEB
 			const u32 wait_raddr = addr & -128u;
 			auto* const wait_word = reinterpret_cast<s32*>(const_cast<RsxSemaphore*>(&atomic_sema.raw()));
+			vm::web_set_write_page_waiter(wait_raddr, true);
 			vm::g_web_rsx_wait_ptr.store(wait_word, std::memory_order_release);
 			vm::g_web_rsx_wait_raddr.store(wait_raddr, std::memory_order_release);
 			struct rsx_wait_guard_t
 			{
+				u32 raddr;
 				~rsx_wait_guard_t()
 				{
 					vm::g_web_rsx_wait_raddr.store(0xffff'ffffu, std::memory_order_relaxed);
 					vm::g_web_rsx_wait_ptr.store(nullptr, std::memory_order_relaxed);
+					vm::web_set_write_page_waiter(raddr, false);
 				}
-			} rsx_wait_guard{};
+			} rsx_wait_guard{wait_raddr};
 #endif
 #if defined(RPCS3_WEB) && defined(ARCH_WASM32)
 			const bool measure_wait = utils::frame_timing::detailed_enabled() && !emscripten_is_main_runtime_thread();
