@@ -48,6 +48,9 @@ if(RPCS3_WEB)
 		"Allow the full browser runtime to grow its shared Wasm memory" ON)
 	set(RPCS3_WEB_MALLOC "mimalloc" CACHE STRING
 		"Emscripten malloc implementation (dlmalloc, emmalloc, mimalloc)")
+	if(RPCS3_WEB_MALLOC STREQUAL "mimalloc")
+		add_compile_definitions(RPCS3_WEB_MALLOC_MIMALLOC=1)
+	endif()
 	# The shipped runtime is what Mobile Safari has to download and compile
 	# without a code cache, so it carries no name section or assertion code.
 	# The profile variant keeps function names for CPU profiles and traces.

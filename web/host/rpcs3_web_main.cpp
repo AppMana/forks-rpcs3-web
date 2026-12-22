@@ -1,4 +1,7 @@
 #include <cmath>
+#ifdef RPCS3_WEB_MALLOC_MIMALLOC
+#include <emscripten/heap.h>
+#endif
 #include "Utilities/FrameTiming.h"
 #include <cstring>
 #include "Emu/System.h"
@@ -2876,14 +2879,22 @@ extern "C"
 
 	EMSCRIPTEN_KEEPALIVE u64 rpcs3_web_malloc_bytes()
 	{
+#ifdef RPCS3_WEB_MALLOC_MIMALLOC
+		return 0;
+#else
 		const struct mallinfo info = mallinfo();
 		return static_cast<u64>(static_cast<unsigned>(info.uordblks));
+#endif
 	}
 
 	EMSCRIPTEN_KEEPALIVE u64 rpcs3_web_malloc_arena_bytes()
 	{
+#ifdef RPCS3_WEB_MALLOC_MIMALLOC
+		return static_cast<u64>(emscripten_get_heap_size());
+#else
 		const struct mallinfo info = mallinfo();
 		return static_cast<u64>(static_cast<unsigned>(info.arena));
+#endif
 	}
 
 	EMSCRIPTEN_KEEPALIVE const char* rpcs3_web_thread_snapshot()
