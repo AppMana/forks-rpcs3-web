@@ -22,7 +22,16 @@
 
 namespace
 {
-	constexpr const char* k_triple = "wasm32-unknown-unknown";
+	bool is_wasm64_mode()
+	{
+#ifdef ARCH_WASM64
+		return true;
+#else
+		const char* env = std::getenv("RPCS3_WASM64");
+		return env && env[0] == '1';
+#endif
+	}
+	const char* get_triple() { return is_wasm64_mode() ? "wasm64-unknown-unknown" : "wasm32-unknown-unknown"; }
 	constexpr const char* k_features = "+atomics,+bulk-memory,+mutable-globals,+sign-ext,+simd128,+tail-call";
 
 	std::unique_ptr<llvm::TargetMachine> make_target_machine(bool pic)
@@ -39,7 +48,7 @@ namespace
 		(void)initialized;
 
 		std::string error;
-		const llvm::Target* target = llvm::TargetRegistry::lookupTarget(k_triple, error);
+		const llvm::Target* target = llvm::TargetRegistry::lookupTarget(get_triple(), error);
 		if (!target)
 		{
 			llvm::errs() << error << "\n";
@@ -48,7 +57,7 @@ namespace
 		llvm::TargetOptions options;
 		const auto reloc = pic ? std::optional<llvm::Reloc::Model>(llvm::Reloc::PIC_) : std::optional<llvm::Reloc::Model>{};
 		return std::unique_ptr<llvm::TargetMachine>(target->createTargetMachine(
-			llvm::Triple(k_triple), "generic", k_features, options, reloc, std::nullopt, llvm::CodeGenOptLevel::Aggressive));
+			llvm::Triple(get_triple()), "generic", k_features, options, reloc, std::nullopt, llvm::CodeGenOptLevel::Aggressive));
 	}
 
 	struct process_options

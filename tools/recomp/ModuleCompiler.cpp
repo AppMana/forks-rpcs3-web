@@ -48,24 +48,18 @@ namespace ps3recomp
 {
 	namespace
 	{
-		constexpr const char* k_wasm_triple =
+		bool is_wasm64_mode()
+		{
 #ifdef ARCH_WASM64
-			"wasm64-unknown-unknown";
+			return true;
 #else
-			"wasm32-unknown-unknown";
+			const char* env = std::getenv("RPCS3_WASM64");
+			return env && env[0] == '1';
 #endif
-		constexpr const char* k_wasm_sysroot_arch =
-#ifdef ARCH_WASM64
-			"wasm64-emscripten";
-#else
-			"wasm32-emscripten";
-#endif
-		constexpr const char* k_wasm_max_memory =
-#ifdef ARCH_WASM64
-			"--max-memory=6442450944";
-#else
-			"--max-memory=2147483648";
-#endif
+		}
+		const char* wasm_triple() { return is_wasm64_mode() ? "wasm64-unknown-unknown" : "wasm32-unknown-unknown"; }
+		const char* wasm_sysroot_arch() { return is_wasm64_mode() ? "wasm64-emscripten" : "wasm32-emscripten"; }
+		const char* wasm_max_memory() { return is_wasm64_mode() ? "--max-memory=6442450944" : "--max-memory=2147483648"; }
 		constexpr const char* k_wasm_features = "+atomics,+bulk-memory,+mutable-globals,+sign-ext,+simd128,+tail-call";
 		std::atomic<uint64_t> s_serial{1};
 
@@ -85,7 +79,7 @@ namespace ps3recomp
 		std::unique_ptr<llvm::TargetMachine> make_wasm_target_machine(bool pic, std::string& err)
 		{
 			ensure_wasm_target_init();
-			const llvm::Triple triple(k_wasm_triple);
+			const llvm::Triple triple(wasm_triple());
 			const llvm::Target* target = llvm::TargetRegistry::lookupTarget(triple, err);
 			if (!target) return nullptr;
 			llvm::TargetOptions topts;
@@ -132,12 +126,12 @@ namespace ps3recomp
 			std::vector<std::string> dirs;
 			if (emsdk && *emsdk)
 			{
-				dirs.push_back(std::string(emsdk) + "/upstream/emscripten/cache/sysroot/lib/" + k_wasm_sysroot_arch);
+				dirs.push_back(std::string(emsdk) + "/upstream/emscripten/cache/sysroot/lib/" + wasm_sysroot_arch());
 			}
 			if (home && *home)
 			{
-				dirs.push_back(std::string(home) + "/.cache/emsdk-6.0.8/upstream/emscripten/cache/sysroot/lib/" + k_wasm_sysroot_arch);
-				dirs.push_back(std::string(home) + "/emsdk/upstream/emscripten/cache/sysroot/lib/" + k_wasm_sysroot_arch);
+				dirs.push_back(std::string(home) + "/.cache/emsdk-6.0.8/upstream/emscripten/cache/sysroot/lib/" + wasm_sysroot_arch());
+				dirs.push_back(std::string(home) + "/emsdk/upstream/emscripten/cache/sysroot/lib/" + wasm_sysroot_arch());
 			}
 			for (const auto& dir : dirs)
 			{
@@ -464,7 +458,7 @@ namespace ps3recomp
 					"--shared",
 					"--import-memory",
 					"--shared-memory",
-					k_wasm_max_memory,
+					wasm_max_memory(),
 					"--allow-undefined"
 				};
 				for (const auto& p : obj_paths) args.push_back(p.c_str());
@@ -496,7 +490,7 @@ namespace ps3recomp
 					"--shared",
 					"--import-memory",
 					"--shared-memory",
-					k_wasm_max_memory,
+					wasm_max_memory(),
 					"--allow-undefined"
 				};
 				for (const auto& p : obj_paths) ld_args.push_back(p);

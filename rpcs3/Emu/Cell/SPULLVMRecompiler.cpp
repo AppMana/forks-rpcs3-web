@@ -1845,9 +1845,13 @@ public:
 
 		// Create LLVM module
 		std::unique_ptr<Module> _module = std::make_unique<Module>(m_hash + ".obj", m_context);
-		_module->setTargetTriple(Triple(m_wasm_aot ? "wasm32-unknown-unknown" : jit_compiler::triple2()));
+		const char* env_m64 = std::getenv("RPCS3_WASM64");
+		const bool use_m64 = m_wasm_aot && env_m64 && env_m64[0] == '1';
+		_module->setTargetTriple(Triple(m_wasm_aot ? (use_m64 ? "wasm64-unknown-unknown" : "wasm32-unknown-unknown") : jit_compiler::triple2()));
 		_module->setDataLayout(m_wasm_aot
-			? DataLayout("e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128")
+			? DataLayout(use_m64
+				? "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128"
+				: "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128")
 #ifdef RPCS3_WEB
 			: DataLayout(""));
 #else

@@ -632,13 +632,22 @@ namespace ps3recomp
 			: ppu_wasm_branch_mode::tail_call;
 
 		auto mod = std::make_unique<Module>(suffix, jit.get_context());
+		const char* env_m64 = std::getenv("RPCS3_WASM64");
 #ifdef ARCH_WASM64
-		mod->setTargetTriple(Triple("wasm64-unknown-unknown"));
-		mod->setDataLayout(DataLayout("e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128"));
+		const bool use_m64 = true;
 #else
-		mod->setTargetTriple(Triple("wasm32-unknown-unknown"));
-		mod->setDataLayout(DataLayout("e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128"));
+		const bool use_m64 = env_m64 && env_m64[0] == '1';
 #endif
+		if (use_m64)
+		{
+			mod->setTargetTriple(Triple("wasm64-unknown-unknown"));
+			mod->setDataLayout(DataLayout("e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128"));
+		}
+		else
+		{
+			mod->setTargetTriple(Triple("wasm32-unknown-unknown"));
+			mod->setDataLayout(DataLayout("e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128"));
+		}
 
 #ifdef RPCS3_WEB
 		PPUTranslator translator(jit.get_context(), mod.get(), part, jit.get_target_machine(), true, branch_mode);
