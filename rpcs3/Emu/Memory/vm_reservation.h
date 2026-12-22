@@ -332,7 +332,7 @@ namespace vm
 	template <bool Ack = false, typename T, typename F>
 	inline SAFE_BUFFERS(auto) atomic_op(T& data, F op)
 	{
-		return light_op<Ack, T>(data, [&](T& data)
+		return light_op<Ack, true, T>(data, [&](T& data)
 		{
 			return data.atomic_op(op);
 		});
@@ -341,7 +341,7 @@ namespace vm
 	template <bool Ack = false, typename T, typename F>
 	inline SAFE_BUFFERS(auto) fetch_op(T& data, F op)
 	{
-		return light_op<Ack, T>(data, [&](T& data)
+		return light_op<Ack, true, T>(data, [&](T& data)
 		{
 			return data.fetch_op(op);
 		});
