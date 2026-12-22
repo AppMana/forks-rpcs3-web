@@ -271,7 +271,7 @@ const runOptions = {
   spuAotBundle: process.env.RPCS3_SPU_AOT_BUNDLE || undefined,
   spuWgsl: env.RPCS3_SPU_WGSL === "1",
   spuMlaaMode: env.RPCS3_SPU_MLAA_MODE,
-  gpuMlaa: env.RPCS3_GPU_MLAA === "1",
+  gpuMlaa: true,
   spursJobChainHle: env.RPCS3_SPURS_JOB_CHAIN_HLE === "0" ? false : undefined,
   spursHandlerHle: env.RPCS3_SPURS_HANDLER_HLE === "1",
   spursFirmwareAot: env.RPCS3_SPURS_FIRMWARE_AOT === "1",

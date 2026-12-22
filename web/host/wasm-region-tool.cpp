@@ -132,9 +132,16 @@ namespace
 		const auto inlined_writes = opts.inline_writes ? wasm_codegen::inline_vm_writes(*module) : 0;
 		if (opts.optimize_ir && tm && (inlined_reads || inlined_writes))
 		{
+			llvm::LoopAnalysisManager lam;
 			llvm::FunctionAnalysisManager fam;
+			llvm::CGSCCAnalysisManager cgam;
+			llvm::ModuleAnalysisManager mam;
 			llvm::PassBuilder pb(tm);
+			pb.registerModuleAnalyses(mam);
+			pb.registerCGSCCAnalyses(cgam);
 			pb.registerFunctionAnalyses(fam);
+			pb.registerLoopAnalyses(lam);
+			pb.crossRegisterProxies(lam, fam, cgam, mam);
 			llvm::FunctionPassManager fpm;
 			fpm.addPass(llvm::EarlyCSEPass(true));
 			fpm.addPass(llvm::SimplifyCFGPass());

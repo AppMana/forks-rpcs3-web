@@ -1313,7 +1313,7 @@ scope.addEventListener("message", async (event) => {
     spuMlaaMode = module._rpcs3_web_set_spu_mlaa_mode && mlaaModes.has(event.data.spuMlaaMode)
       ? event.data.spuMlaaMode : "off";
     module._rpcs3_web_set_spu_mlaa_mode?.(mlaaModes.get(spuMlaaMode) ?? 0);
-    module._rpcs3_web_set_gpu_mlaa?.(event.data.gpuMlaa === true ? 1 : 0);
+    module._rpcs3_web_set_gpu_mlaa?.(1);
     if (event.data.spursJobChainHle === false && !module._rpcs3_web_set_spurs_job_chain_hle) {
       throw new Error("This core does not support the SPURS job-chain AOT control");
     }

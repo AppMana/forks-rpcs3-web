@@ -415,7 +415,7 @@ namespace
 	constexpr u32 mlaa_capture_bytes = mlaa_capture_width * mlaa_capture_height * 4;
 	std::string mlaa_verify_bundle;
 	std::array<char, 256> mlaa_comparison_json{};
-	std::atomic<bool> g_gpu_mlaa_enabled{false};
+	std::atomic<bool> g_gpu_mlaa_enabled{true};
 	WGPUTexture g_gpu_mlaa_pending_surface = nullptr;
 	u64 g_gpu_mlaa_pending_seq = 0;
 	u32 g_gpu_mlaa_pending_host_base = 0;

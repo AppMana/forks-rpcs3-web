@@ -274,9 +274,16 @@ namespace ps3recomp
 			// interprocedurally mutating @__0x... musttail signatures or mis-aliasing.
 			if (opts.optimize_ir && (opts.inline_reads || opts.inline_writes))
 			{
+				llvm::LoopAnalysisManager lam;
 				llvm::FunctionAnalysisManager fam;
+				llvm::CGSCCAnalysisManager cgam;
+				llvm::ModuleAnalysisManager mam;
 				llvm::PassBuilder pb(tm.get());
+				pb.registerModuleAnalyses(mam);
+				pb.registerCGSCCAnalyses(cgam);
 				pb.registerFunctionAnalyses(fam);
+				pb.registerLoopAnalyses(lam);
+				pb.crossRegisterProxies(lam, fam, cgam, mam);
 				llvm::FunctionPassManager fpm;
 				fpm.addPass(llvm::EarlyCSEPass(true));
 				fpm.addPass(llvm::SimplifyCFGPass());
