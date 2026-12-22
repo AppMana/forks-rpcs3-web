@@ -384,11 +384,11 @@ function rpcs3InstantiatePpuSide(module, elemBase, memoryBase, importsTable, tab
 // reserved here and every free slot answers with the stub that hands the block back to the
 // interpreter, which then places what the registry has grown by.
 function rpcs3ReserveHotRegion(table) {
-  if (self.__rpcs3HotRegionReserved) return;
-  self.__rpcs3HotRegionReserved = true;
   const base = wasmExports["rpcs3_web_hot_table_base"]() >>> 0;
   const limit = wasmExports["rpcs3_web_hot_table_limit"]() >>> 0;
   if (!base) { self.__rpcs3HotRegionReserved = false; return; }
+  if (self.__rpcs3HotRegionReserved && table.length >= limit) return;
+  self.__rpcs3HotRegionReserved = true;
   const unplaced = wasmExports["rpcs3_web_ppu_direct_unplaced"];
   if (table.length < base) table.grow(base - table.length);
   const existingLimit = Math.min(table.length, limit);

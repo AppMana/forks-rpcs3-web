@@ -4324,7 +4324,7 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 						chain.budget = web_slice_enabled ? std::min<u32>(1024, 65536 - web_slice_iterations) : 1024;
 						u32 chain_runner = span.runner;
 #ifdef RPCS3_WEB_JSPI
-						if (span.wgsl_runner && (mlaa_mode != spu_web_mlaa_mode::disabled || !g_spu_web_wgsl_entries.empty()))
+						if (span.wgsl_runner && ((mlaa_mode != spu_web_mlaa_mode::disabled && !rpcs3_web_gpu_mlaa_active()) || !g_spu_web_wgsl_entries.empty()))
 						{
 							chain_runner = span.wgsl_runner;
 							chain.wgsl_entries = reinterpret_cast<uptr>(g_spu_web_dispatch_boundaries.data());
@@ -6630,6 +6630,53 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 			// We need to verify matching between odd and even elements (vector test is position independent)
 			// 0-5 is the most unlikely couple match for many reasons so it skips the entire check very efficiently in most cases
 			// Assumes padding bits should match
+#ifdef RPCS3_WEB
+			// Rank 4: Symmetric batched PUTL fast path (6 uniform-size elements, zero redundant note_write).
+			if (optimization_compatible == MFC_PUT_CMD && s_size == data0._u32[2] && arg_size >= fetch_size * 8)
+			{
+				const v128 ored = (data0 | data1 | data2) & v128::from64p(std::bit_cast<be_t<u64>>(1ull << 63 | (u64{ts_mask} << 32) | 0xe000'0000));
+				const v128 anded = (data0 & data1 & data2) & v128::from64p(std::bit_cast<be_t<u64>>(0xe000'0000 | (u64{ts_mask} << 32)));
+				const auto web_batch_put = [&](u32 element_size) -> bool
+				{
+					if (!element_size) return true;
+					if (element_size > 512 || (element_size < 16 ? !std::has_single_bit(element_size) : (element_size & 15) != 0))
+						return false;
+					if (g_spu_web_dma_diag_mask.load(std::memory_order_relaxed)) [[unlikely]]
+						return false;
+					const u32 stride = utils::align<u32>(element_size, 16);
+					if (arg_lsa > SPU_LS_SIZE - fetch_size * stride)
+						return false;
+					std::array<u8*, fetch_size> dsts{};
+					for (u32 i = 0; i < fetch_size; ++i)
+					{
+						const u32 ea = items[i].ea;
+						if (ea >= RAW_SPU_BASE_ADDR || (ea & (std::min(element_size, 16u) - 1)))
+							return false;
+						u8* dst = spu_web_dma_contiguous_ptr(ea, static_cast<u16>(element_size));
+						if (!dst) return false;
+						dsts[i] = dst;
+					}
+					for (u32 i = 0; i < fetch_size; ++i)
+					{
+						const u32 ea = items[i].ea;
+						const u32 lsa = arg_lsa + i * stride + (ea & 0xf);
+						spu_web_copy_dma<false>(this, ea, lsa, dsts[i], ls + lsa, element_size);
+					}
+					return true;
+				};
+				const u32 elem_size = std::bit_cast<be_t<u32>>(s_size) & ts_mask;
+				if (ored == anded && web_batch_put(elem_size))
+				{
+					const u32 stride = utils::align<u32>(elem_size, 16);
+					arg_lsa += fetch_size * stride;
+					list_offset += fetch_size * sizeof(list_element);
+					arg_size -= fetch_size * 8;
+					if (!arg_size)
+						return true;
+					continue;
+				}
+			}
+#endif
 			if (optimization_compatible == MFC_GET_CMD && s_size == data0._u32[2] && arg_size >= fetch_size * 8)
 			{
 				const v128 ored = (data0 | data1 | data2) & v128::from64p(std::bit_cast<be_t<u64>>(1ull << 63 | (u64{ts_mask} << 32) | 0xe000'0000));
@@ -6705,28 +6752,6 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 							spu_web_copy_dma<true>(this, items[i].ea, element_lsa, destination, sources[i], element_size);
 						else
 							std::memcpy(destination, sources[i], element_size);
-					}
-					return true;
-				};
-				// Rank 4: Symmetric batched PUTL helper (deduplicates page notifications).
-				[[maybe_unused]] const auto web_batch_put = [&](u32 element_size) -> bool
-				{
-					if (!element_size) return true;
-					if (element_size > 512 || (element_size < 16 ? !std::has_single_bit(element_size) : (element_size & 15) != 0))
-						return false;
-					if (g_spu_web_dma_diag_mask.load(std::memory_order_relaxed)) [[unlikely]]
-						return false;
-					const u32 stride = utils::align<u32>(element_size, 16);
-					if (arg_lsa > SPU_LS_SIZE - fetch_size * stride)
-						return false;
-					for (u32 i = 0; i < fetch_size; ++i)
-					{
-						const u32 ea = items[i].ea;
-						if (ea & (std::min(element_size, 16u) - 1))
-							return false;
-						u8* dst = spu_web_dma_contiguous_ptr(ea, static_cast<u16>(element_size));
-						if (!dst) return false;
-						spu_web_copy_dma<false>(this, ea, arg_lsa + i * stride + (ea & 0xf), dst, ls + arg_lsa + i * stride + (ea & 0xf), element_size);
 					}
 					return true;
 				};
@@ -7162,7 +7187,10 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 			spu_web_note_ls_boundary(lsa, size);
 #endif
 			spu_web_copy_dma<false>(this, addr, lsa, host_ptr, ls + lsa, size);
-			vm::note_write(addr, size);
+			if (addr >= (vm::web_page_rsrv_pages << 12))
+			{
+				vm::note_write(addr, size);
+			}
 			spu_web_trace_dma_watch(this, addr, lsa, size, ls + lsa, false,
 				/*record_history=*/true, /*descriptors_recorded=*/true);
 			arg_lsa += utils::align<u32>(size, 16);

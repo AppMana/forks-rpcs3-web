@@ -175,6 +175,7 @@ extern const ppu_decoder<ppu_iname> g_ppu_iname{};
 atomic_t<u64> g_ppu_web_instruction_count{0};
 extern "C" int rpcs3_web_ppu_aot_worker_ready();
 extern "C" u32 rpcs3_web_ppu_hot_sync();
+extern "C" u32 rpcs3_web_ppu_hot_count();
 extern "C" u32 rpcs3_web_ppu_hot_ensure(u32 target_index, u32* out_span);
 extern u32 web_hot_table_base();
 atomic_t<u32> g_ppu_web_last_pc{0};
@@ -2487,7 +2488,7 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 	const u32 saved_lr = static_cast<u32>(ppu.lr);
 	const u64 saved_r2 = ppu.gpr[2];
 	const u64 saved_r1 = ppu.gpr[1];
-	const bool trace_details = g_ppu_web_trace_pc.load() || g_ppu_web_watch_address.load() || !expected_ret;
+	const bool trace_details = (__atomic_load_n(&g_ppu_web_trace_pc.raw(), __ATOMIC_RELAXED) | __atomic_load_n(&g_ppu_web_watch_address.raw(), __ATOMIC_RELAXED)) != 0 || !expected_ret;
 	const bool trace_stack = trace_details && saved_r1 <= u32{umax} - 128;
 	u64 frame_lr = 0;
 	u32 stack_lr = 0;
@@ -4488,6 +4489,14 @@ NEVER_INLINE bool ppu_thread::exec_task_slice()
 void ppu_thread::exec_task()
 #endif
 {
+#ifdef RPCS3_WEB
+	static thread_local u32 tl_ppu_web_hot_count = 0;
+	if (const u32 hot_count = rpcs3_web_ppu_hot_count(); hot_count != tl_ppu_web_hot_count) [[unlikely]]
+	{
+		rpcs3_web_ppu_hot_sync();
+		tl_ppu_web_hot_count = hot_count;
+	}
+#endif
 #ifdef __APPLE__
 	// Ensure correct state before executing JIT code
 	pthread_jit_write_protect_np(true);
