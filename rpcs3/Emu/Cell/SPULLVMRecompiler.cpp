@@ -8947,28 +8947,10 @@ public:
 
 		if (m_wasm_aot)
 		{
-			// Split into two <2 x float> halves so LLVM emits f64x2.promote_low_f32x4 +
-			// f32x4.demote_f64x2_zero with a unary upper-half shuffle instead of scalarizing.
-			auto* f32x2_ty = llvm::FixedVectorType::get(get_type<f32>(), 2);
-			auto* f64x2_ty = llvm::FixedVectorType::get(get_type<f64>(), 2);
-			auto* fma_fn = llvm::Intrinsic::getOrInsertDeclaration(m_module, llvm::Intrinsic::fmuladd, {f64x2_ty});
-			auto* zero_f32x2 = llvm::UndefValue::get(f32x2_ty);
-			const auto split_lo = [&](llvm::Value* v) { return m_ir->CreateShuffleVector(v, v, {0, 1}); };
-			const auto split_hi = [&](llvm::Value* v) { return m_ir->CreateShuffleVector(v, v, {2, 3}); };
-			const auto half_fma = [&](llvm::Value* va, llvm::Value* vb, llvm::Value* vc)
-			{
-				auto* pa = m_ir->CreateFPExt(va, f64x2_ty);
-				auto* pb = m_ir->CreateFPExt(vb, f64x2_ty);
-				auto* pc = m_ir->CreateFPExt(vc, f64x2_ty);
-				auto* pr = m_ir->CreateCall(fma_fn, {pa, pb, pc});
-				return m_ir->CreateFPTrunc(pr, f32x2_ty);
-			};
-			(void)zero_f32x2;
-			auto* lo = half_fma(split_lo(a.value), split_lo(b.value), split_lo(c.value));
-			auto* hi = half_fma(split_hi(a.value), split_hi(b.value), split_hi(c.value));
-			value_t<f32[4]> res;
-			res.value = m_ir->CreateShuffleVector(lo, hi, {0, 1, 2, 3});
-			return res;
+			// Baseline Wasm SIMD128 (zero relaxed-simd, safe on iPad Safari 27.3.1):
+			// LLVM 22 scalarizes fptrunc <2 x double> to <2 x float>, so emit native
+			// f32x4.mul + f32x4.add (2 ops vs ~35-50 FP64/scalar ops).
+			return eval(a * b + c);
 		}
 
 		// Convert to doubles
@@ -9440,7 +9422,9 @@ public:
 			// For approximate, create a pattern but do not optimize yet
 			register_intrinsic("spu_re", [&](llvm::CallInst* ci)
 			{
-				const auto a = bitcast<u32[4]>(value<f32[4]>(ci->getOperand(0)));
+				const auto a_f32 = value<f32[4]>(ci->getOperand(0));
+				if (m_wasm_aot) return eval(fsplat<f32[4]>(1.0f) / a_f32);
+				const auto a = bitcast<u32[4]>(a_f32);
 				const auto a_fraction = (a >> splat<u32[4]>(18)) & splat<u32[4]>(0x1F);
 				const auto a_exponent = (a & splat<u32[4]>(0x7F800000u));
 				const auto r_exponent = sub_sat(build<u16[8]>(0000, 0x7E80, 0000, 0x7E80, 0000, 0x7E80, 0000, 0x7E80), bitcast<u16[8]>(a_exponent));
@@ -9477,12 +9461,14 @@ public:
 				const auto bnew = (base - ymul) >> (comparison + 9); // Shift one less bit if exponent is adjusted
 				const auto adjust_expo = (fix_exponent | a_sign) - (comparison & (1 << 23)); // exponent adjustement for negative bnew
 				const auto result_expo = clamp_smax(eval(bitcast<f32[4]>(adjust_expo)));
-				return bitcast<f32[4]>(bitcast<u32[4]>(result_expo) | (bnew & 0x007fffffu)); // clamped overwrites mantissa
+				return eval(bitcast<f32[4]>(bitcast<u32[4]>(result_expo) | (bnew & 0x007fffffu))); // clamped overwrites mantissa
 			});
 
 			register_intrinsic("spu_rsqrte", [&](llvm::CallInst* ci)
 			{
-				const auto a = bitcast<u32[4]>(value<f32[4]>(ci->getOperand(0)));
+				const auto a_f32 = value<f32[4]>(ci->getOperand(0));
+				if (m_wasm_aot) return eval(fsplat<f32[4]>(1.0f) / fsqrt(a_f32));
+				const auto a = bitcast<u32[4]>(a_f32);
 
 				// (exponent==0)? 0xFF : 190 - (exponent + 1) / 2
 				const auto a_exponent = a & splat<u32[4]>(0xFF << 23);
@@ -9508,7 +9494,7 @@ public:
 				const auto bnew = (base - ymul) >> (comparison + 9); // Shift one less bit if exponent is adjusted
 				const auto adjust_expo = final_exponent - (comparison & (1 << 23)); // exponent adjustement for negative bnew
 				const auto result_expo = clamp_positive_smax(eval(bitcast<f32[4]>(adjust_expo)));
-				return bitcast<f32[4]>(bitcast<u32[4]>(result_expo) | (bnew & 0x007fffffu)); // clamped overwrites mantissa
+				return eval(bitcast<f32[4]>(bitcast<u32[4]>(result_expo) | (bnew & 0x007fffffu))); // clamped overwrites mantissa
 			});
 			break;
 		}

@@ -101,11 +101,14 @@ static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uin
 		}
 		// The dispatcher already offered the initial entry to WGSL. Only
 		// return to it for candidates discovered inside this invocation.
-		const uint32_t pc_word = (pc & 0x3fffc) >> 2;
-		if (wgsl_entries && n && (wgsl_entries[pc_word >> 5] & (1u << (pc_word & 31))))
+		if (wgsl_entries && n)
 		{
-			reason = SPU_CHAIN_WGSL;
-			break;
+			const uint32_t pc_word = (pc & 0x3fffc) >> 2;
+			if (wgsl_entries[pc_word >> 5] & (1u << (pc_word & 31)))
+			{
+				reason = SPU_CHAIN_WGSL;
+				break;
+			}
 		}
 		if (!n && (target - table_begin) >= table_span)
 		{

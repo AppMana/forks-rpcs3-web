@@ -48,7 +48,24 @@ namespace ps3recomp
 {
 	namespace
 	{
-		constexpr const char* k_wasm_triple = "wasm32-unknown-unknown";
+		constexpr const char* k_wasm_triple =
+#ifdef ARCH_WASM64
+			"wasm64-unknown-unknown";
+#else
+			"wasm32-unknown-unknown";
+#endif
+		constexpr const char* k_wasm_sysroot_arch =
+#ifdef ARCH_WASM64
+			"wasm64-emscripten";
+#else
+			"wasm32-emscripten";
+#endif
+		constexpr const char* k_wasm_max_memory =
+#ifdef ARCH_WASM64
+			"--max-memory=6442450944";
+#else
+			"--max-memory=2147483648";
+#endif
 		constexpr const char* k_wasm_features = "+atomics,+bulk-memory,+mutable-globals,+sign-ext,+simd128,+tail-call";
 		std::atomic<uint64_t> s_serial{1};
 
@@ -115,12 +132,12 @@ namespace ps3recomp
 			std::vector<std::string> dirs;
 			if (emsdk && *emsdk)
 			{
-				dirs.push_back(std::string(emsdk) + "/upstream/emscripten/cache/sysroot/lib/wasm32-emscripten");
+				dirs.push_back(std::string(emsdk) + "/upstream/emscripten/cache/sysroot/lib/" + k_wasm_sysroot_arch);
 			}
 			if (home && *home)
 			{
-				dirs.push_back(std::string(home) + "/.cache/emsdk-6.0.8/upstream/emscripten/cache/sysroot/lib/wasm32-emscripten");
-				dirs.push_back(std::string(home) + "/emsdk/upstream/emscripten/cache/sysroot/lib/wasm32-emscripten");
+				dirs.push_back(std::string(home) + "/.cache/emsdk-6.0.8/upstream/emscripten/cache/sysroot/lib/" + k_wasm_sysroot_arch);
+				dirs.push_back(std::string(home) + "/emsdk/upstream/emscripten/cache/sysroot/lib/" + k_wasm_sysroot_arch);
 			}
 			for (const auto& dir : dirs)
 			{
@@ -447,7 +464,7 @@ namespace ps3recomp
 					"--shared",
 					"--import-memory",
 					"--shared-memory",
-					"--max-memory=2147483648",
+					k_wasm_max_memory,
 					"--allow-undefined"
 				};
 				for (const auto& p : obj_paths) args.push_back(p.c_str());
@@ -479,7 +496,7 @@ namespace ps3recomp
 					"--shared",
 					"--import-memory",
 					"--shared-memory",
-					"--max-memory=2147483648",
+					k_wasm_max_memory,
 					"--allow-undefined"
 				};
 				for (const auto& p : obj_paths) ld_args.push_back(p);

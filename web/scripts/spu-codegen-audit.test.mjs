@@ -6,14 +6,13 @@ import path from "node:path";
 const root = path.resolve(import.meta.dirname, "..", "..");
 const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
 
-test("Win #1A: fma32x4 splits to <2 x double> on Wasm AOT for f64x2.promote_low/demote_zero", () => {
+test("Win #1A: fma32x4 emits baseline Wasm SIMD128 f32x4 mul+add on m_wasm_aot", () => {
   const src = read("rpcs3/Emu/Cell/SPULLVMRecompiler.cpp");
   const start = src.indexOf("value_t<f32[4]> fma32x4(");
   assert.ok(start >= 0, "fma32x4 not found");
-  const block = src.slice(start, start + 2600);
+  const block = src.slice(start, start + 1400);
   assert.match(block, /if\s*\(\s*m_wasm_aot\s*\)/, "fma32x4 must have an m_wasm_aot fast path");
-  assert.match(block, /CreateFPTrunc\(/, "fma32x4 must use <2 x double> -> <2 x float> CreateFPTrunc");
-  assert.match(block, /CreateShuffleVector\([^,]+,\s*[^,]+,\s*\{2,\s*3\}\)/, "fma32x4 must use unary <2, 3> shuffle for upper half");
+  assert.match(block, /return\s+eval\(\s*a\s*\*\s*b\s*\+\s*c\s*\);/, "fma32x4 must emit f32x4.mul + f32x4.add on m_wasm_aot");
 });
 
 test("Win #2: dynamic insert() in spu_emit_insertion_shuffle_mask and SHUFB avoids stack spills on Wasm", () => {

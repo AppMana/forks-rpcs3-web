@@ -104,8 +104,13 @@ extern "C"
 		info.local_bounds = {addr, addr + size};
 
 		auto _module = std::make_unique<Module>(info.name, s_ppu_jit->get_context());
+#ifdef ARCH_WASM64
+		_module->setTargetTriple(Triple("wasm64-unknown-unknown"));
+		_module->setDataLayout(DataLayout("e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128"));
+#else
 		_module->setTargetTriple(Triple("wasm32-unknown-unknown"));
 		_module->setDataLayout(DataLayout("e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128"));
+#endif
 
 		PPUTranslator translator(s_ppu_jit->get_context(), _module.get(), info, s_ppu_jit->get_target_machine(), true, s_branch_mode);
 

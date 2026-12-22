@@ -258,13 +258,18 @@ if(RPCS3_WEB)
 		# Compiler-rt's builtins, embedded so wasm-ld can resolve what the WebAssembly backend lowers
 		# to a library call inside the browser, exactly as the offline bundles resolve it
 		# (web/scripts/compile-ppu-ir-to-wasm.mjs links the same archive).
+		if(RPCS3_WEB_MEMORY64)
+			set(RPCS3_WEB_SYSROOT_ARCH "wasm64-emscripten")
+		else()
+			set(RPCS3_WEB_SYSROOT_ARCH "wasm32-emscripten")
+		endif()
 		find_file(RPCS3_WEB_BUILTINS_ARCHIVE
 			NAMES libclang_rt.builtins-mt.a libclang_rt.builtins.a
-			PATHS "$ENV{EMSDK}/upstream/emscripten/cache/sysroot/lib/wasm32-emscripten"
-				"$ENV{HOME}/.cache/emsdk-6.0.8/upstream/emscripten/cache/sysroot/lib/wasm32-emscripten"
+			PATHS "$ENV{EMSDK}/upstream/emscripten/cache/sysroot/lib/${RPCS3_WEB_SYSROOT_ARCH}"
+				"$ENV{HOME}/.cache/emsdk-6.0.8/upstream/emscripten/cache/sysroot/lib/${RPCS3_WEB_SYSROOT_ARCH}"
 			NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
 		if(NOT RPCS3_WEB_BUILTINS_ARCHIVE)
-			message(FATAL_ERROR "compiler-rt builtins for wasm32-emscripten were not found; set EMSDK")
+			message(FATAL_ERROR "compiler-rt builtins for ${RPCS3_WEB_SYSROOT_ARCH} were not found; set EMSDK")
 		endif()
 		target_compile_definitions(rpcs3_web_spu_llvm PRIVATE LLVM_AVAILABLE)
 		target_include_directories(rpcs3_web_spu_llvm SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
