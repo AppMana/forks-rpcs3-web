@@ -103,8 +103,8 @@ namespace vm
 			for (u32 i = 0; i < 16; ++i)
 			{
 				const u32 p = base_page + i;
-				const u8 flags = g_pages[p].load(std::memory_order_relaxed);
-				if (g_web_pages[p] != g_web_flat_guest_base + (static_cast<usize>(p) << 12)
+				const u8 flags = g_pages[p].load();
+				if (g_web_pages[p] != g_web_flat_guest_base + (static_cast<usz>(p) << 12)
 					|| (flags & (page_readable | page_writable)) != (page_readable | page_writable)
 					|| (flags & page_executable))
 				{

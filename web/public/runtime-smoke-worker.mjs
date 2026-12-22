@@ -125,11 +125,11 @@ function frameTimings() {
 }
 
 function readSpuDmaCapture() {
-  const capture = module?._rpcs3_web_spu_dma_capture_address?.() >>> 0;
+  const capture = Number(module?._rpcs3_web_spu_dma_capture_address?.() ?? 0);
   if (!capture) return undefined;
   const heap = module.HEAPU8;
   const [lsa, size, ea, watchedPc] = new Uint32Array(heap.buffer, capture, 4);
-  const gprs = module._rpcs3_web_spu_dma_capture_gpr_address?.() >>> 0;
+  const gprs = Number(module._rpcs3_web_spu_dma_capture_gpr_address?.() ?? 0);
   return {
     lsa, ea, watchedPc, bytes: heap.slice(capture + 16, capture + 16 + size),
     threadId: module._rpcs3_web_spu_dma_capture_thread?.() >>> 0,
@@ -260,7 +260,8 @@ async function captureDispatch(expectedVerdict = "", timeoutMs = 30_000) {
 // matter never rides along in a per-frame record.
 function ppuUsedBase64() {
   const max = 1 << 19;
-  const pointer = module._malloc(max * 4) >>> 0;
+  const rawPointer = module._malloc(max * 4);
+  const pointer = Number(rawPointer);
   try {
     const count = Math.min(module.ccall("rpcs3_web_ppu_used_blocks", "number", ["number", "number"], [pointer, max]) >>> 0, max);
     const bytes = new Uint8Array(module.HEAPU8.buffer, pointer, count * 4);
@@ -271,7 +272,7 @@ function ppuUsedBase64() {
     recordLog(`PPU profile: ${count} entered blocks`);
     return btoa(binary);
   } finally {
-    module._free(pointer);
+    module._free(rawPointer);
   }
 }
 
@@ -803,10 +804,11 @@ scope.addEventListener("message", async (event) => {
     let report = "";
     try {
       const bytes = Uint8Array.from(atob(String(event.data.base64 || "")), (c) => c.charCodeAt(0));
-      const pointer = module._malloc(bytes.length + 16) >>> 0;
+      const rawPointer = module._malloc(bytes.length + 16);
+      const pointer = Number(rawPointer);
       module.HEAPU8.set(bytes, pointer);
       report = module.ccall("rpcs3_web_spu_wasm_selftest", "string", ["number", "number"], [pointer, bytes.length]);
-      module._free(pointer);
+      module._free(rawPointer);
     } catch (error) {
       report = JSON.stringify({ error: String(error && error.message ? error.message : error) });
     }
@@ -843,7 +845,7 @@ scope.addEventListener("message", async (event) => {
       }
       const stopStartedAt = performance.now();
       const spuDmaCapture = readSpuDmaCapture();
-      const mlaaCaptureAddress = module?._rpcs3_web_mlaa_capture_address?.() >>> 0;
+      const mlaaCaptureAddress = Number(module?._rpcs3_web_mlaa_capture_address?.() ?? 0);
       const mlaaFramebufferCapture = mlaaCaptureAddress
         ? module.HEAPU8.slice(mlaaCaptureAddress, mlaaCaptureAddress + 2 * 1280 * 720 * 4) : undefined;
       const mlaaFramebufferGuestAddress = mlaaCaptureAddress ? module._rpcs3_web_mlaa_capture_guest_address?.() >>> 0 : undefined;
@@ -1106,7 +1108,7 @@ scope.addEventListener("message", async (event) => {
     let ppuBundle = hasStaticPpu ? undefined : prepareBundle("PPU", event.data.ppuAotBundle);
     persistentMainInstance = mainInstance;
     persistentMainMemory = mainMemory;
-    frameCounterAddress = module.ccall("rpcs3_webgpu_frame_counter_address", "number", [], []) >>> 0;
+    frameCounterAddress = Number(module.ccall("rpcs3_webgpu_frame_counter_address", "number", [], []));
     atomicNotifyReentry = module.ccall("rpcs3_web_atomic_notify_reentry_probe", "number", [], []);
     let path = event.data.path;
     let stagedElf;
@@ -1136,7 +1138,7 @@ scope.addEventListener("message", async (event) => {
         throw new Error("This core does not support guest color-buffer loading");
       }
       module._rpcs3_web_set_direct_read_color_buffers?.(event.data.readColorBuffers ? 1 : 0);
-      const flagAddress = module.ccall("rpcs3_web_rsx_spawn_flag_address", "number", [], []) >>> 0;
+      const flagAddress = Number(module.ccall("rpcs3_web_rsx_spawn_flag_address", "number", [], []));
       module.rpcs3OnPresent = (data) => scope.postMessage({ type: "runtime-present", frame: data.frame, bitmap: data.rpcs3Present }, [data.rpcs3Present]);
       module.rpcs3OnCapture = (data) => scope.postMessage({ type: "runtime-capture", frame: data.frame, bitmap: data.rpcs3Capture }, [data.rpcs3Capture]);
       module.rpcs3OnFrameHash = (hash) => scope.postMessage({ type: "runtime-frame-hash", hash });
@@ -1371,7 +1373,7 @@ scope.addEventListener("message", async (event) => {
       throw new Error("Strict AOT requires JSPI and prebuilt PPU and SPU bundles");
     }
     if (hasStaticPpu && module._rpcs3_web_ppu_register_instance_span && mainInstance?.exports?.__indirect_function_table) {
-      const staticEnd = mainInstance.exports.__indirect_function_table.length;
+      const staticEnd = Number(mainInstance.exports.__indirect_function_table.length);
       if (staticEnd > 1) {
         module.ccall("rpcs3_web_ppu_register_instance_span", null, ["number", "number"], [1, staticEnd]);
         recordLog(`Static title PPU: registered monolithic tail-call span 1+${staticEnd - 1} (direct C-ABI HLE active)`);
@@ -1405,9 +1407,9 @@ scope.addEventListener("message", async (event) => {
       // claims 575k slots, so SPU workers never grow their WebAssembly.Table across the PPU AOT span.
       const table = mainInstance?.exports?.__indirect_function_table;
       if (!strictAot && table && module._rpcs3_web_spu_set_hot_table_base) {
-        const spuHotBase = Math.max(table.length, (spuAotTable.tableBase >>> 0) + (spuAotTable.tableSize >>> 0));
+        const spuHotBase = Math.max(Number(table.length), (spuAotTable.tableBase >>> 0) + (spuAotTable.tableSize >>> 0));
         const spuHotEnd = spuHotBase + 16384;
-        if (table.length < spuHotEnd) table.grow(spuHotEnd - table.length);
+        if (Number(table.length) < spuHotEnd) table.grow(spuHotEnd - Number(table.length));
         module.ccall("rpcs3_web_spu_set_hot_table_base", null, ["number"], [spuHotBase]);
       }
     }
@@ -1536,15 +1538,16 @@ scope.addEventListener("message", async (event) => {
       if (debugAddresses.length > 64 || debugAddresses.some(address => !Number.isInteger(address) || address < 0 || address > 0xfffffffc || address % 4)) {
         throw new Error("Expected up to 64 aligned guest word addresses for the flip-time state probe");
       }
-      const addressList = module._malloc(debugAddresses.length * 4) >>> 0;
+      const rawAddressList = module._malloc(debugAddresses.length * 4);
+      const addressList = Number(rawAddressList);
       if (!addressList) throw new Error("Could not allocate the flip-time state probe");
       try {
-        module.HEAPU32.set(debugAddresses, addressList >>> 2);
-        if (!module._rpcs3_web_state_probe_configure(probeFrame, addressList, debugAddresses.length)) {
+        module.HEAPU32.set(debugAddresses, addressList / 4);
+        if (!module._rpcs3_web_state_probe_configure(probeFrame, rawAddressList, debugAddresses.length)) {
           throw new Error("The core rejected the flip-time state probe");
         }
       } finally {
-        module._free(addressList);
+        module._free(rawAddressList);
       }
     }
     if (benchmark || spuProfileStartFlip === 0) {
@@ -1578,7 +1581,7 @@ scope.addEventListener("message", async (event) => {
         mainExports: mainInstance.exports,
         mainMemory,
         aotModule: aotWasm,
-        entryReadyAddress: mainInstance.exports.rpcs3_web_ppu_aot_entry_ready_address() >>> 0,
+        entryReadyAddress: Number(mainInstance.exports.rpcs3_web_ppu_aot_entry_ready_address()),
       });
     }
     if (spuAotWasm) {

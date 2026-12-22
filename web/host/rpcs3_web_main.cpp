@@ -255,7 +255,7 @@ extern bool ppu_stwcx(ppu_thread& ppu, u32 addr, u32 reg_value);
 extern bool ppu_stdcx(ppu_thread& ppu, u32 addr, u64 reg_value);
 #endif
 
-#ifdef RPCS3_WEB
+#if defined(RPCS3_WEB) && defined(__wasm32__)
 #define RPCS3_SPU_WASM_ABI_ASSERT(name, offset) static_assert(__builtin_offsetof(spu_thread, name) == offset);
 RPCS3_SPU_WASM_ABI_FIELDS(RPCS3_SPU_WASM_ABI_ASSERT)
 #undef RPCS3_SPU_WASM_ABI_ASSERT
@@ -478,7 +478,7 @@ namespace
 	}
 
 	EM_JS(void, notify_host_event, (const char* event, u32 value), {
-		const message = { type: UTF8ToString(event), value };
+		const message = { type: UTF8ToString(Number(event)), value };
 		if (typeof postMessage === 'function') {
 			postMessage(message);
 		} else if (typeof globalThis.dispatchEvent === 'function') {
@@ -1414,52 +1414,52 @@ extern "C"
 	}
 
 	// __check: ppu_check
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_direct_check(u32 thread, u64 addr)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_direct_check(uintptr_t thread, u64 addr)
 	{
-		auto& ppu = *reinterpret_cast<ppu_thread*>(static_cast<uptr>(thread));
+		auto& ppu = *reinterpret_cast<ppu_thread*>(thread);
 		ppu.cia = ::narrow<u32>(addr);
 		static_cast<void>(ppu.test_stopped());
 	}
 
 	// __error: ppu_error sets cia and falls back to the interpreter, which the thread loop does on return
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_direct_error(u32 thread, u64 addr, u32 /*op*/)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_direct_error(uintptr_t thread, u64 addr, u32 /*op*/)
 	{
-		auto& ppu = *reinterpret_cast<ppu_thread*>(static_cast<uptr>(thread));
+		auto& ppu = *reinterpret_cast<ppu_thread*>(thread);
 		ppu.cia = ::narrow<u32>(addr);
 	}
 
 	// __ppu_trap: ppu_trap (renamed from __trap to avoid colliding with compiler-rt's __trap())
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_direct_trap(u32 thread, u64 addr)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_direct_trap(uintptr_t thread, u64 addr)
 	{
-		ppu_trap(*reinterpret_cast<ppu_thread*>(static_cast<uptr>(thread)), addr);
+		ppu_trap(*reinterpret_cast<ppu_thread*>(thread), addr);
 	}
 
 	// __syscall: ppu_execute_syscall (cia already stored by the compiled block)
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_direct_syscall(u32 thread, u64 code)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_direct_syscall(uintptr_t thread, u64 code)
 	{
-		ppu_execute_syscall(*reinterpret_cast<ppu_thread*>(static_cast<uptr>(thread)), code);
+		ppu_execute_syscall(*reinterpret_cast<ppu_thread*>(thread), code);
 	}
 
 	// __hle_bridge: executes hook/HLE/PRX step(s) at ppu.cia and returns the next AOT table index in-instance (or 0 to unwind)
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_direct_hle_bridge(u32 thread, u32 base)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_direct_hle_bridge(uintptr_t thread, uintptr_t base)
 	{
 		return ppu_web_direct_hle_bridge(
-			*reinterpret_cast<ppu_thread*>(static_cast<uptr>(thread)),
-			reinterpret_cast<const void*>(static_cast<uptr>(base)));
+			*reinterpret_cast<ppu_thread*>(thread),
+			reinterpret_cast<const void*>(base));
 	}
 
 	// __hle_call_fnid: executes a .sceStub.text import call directly by .lib.stub faddr and returns 0 when continuing at return_pc
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_direct_hle_fnid(u32 thread, u32 faddr, u32 fnid, u32 return_pc)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_direct_hle_fnid(uintptr_t thread, u32 faddr, u32 fnid, u32 return_pc)
 	{
 		return ppu_web_direct_hle_fnid(
-			*reinterpret_cast<ppu_thread*>(static_cast<uptr>(thread)),
+			*reinterpret_cast<ppu_thread*>(thread),
 			faddr,
 			fnid,
 			return_pc);
 	}
 
 	// __lv1call has no native binding; the interpreter executes the SC instruction at the stored cia
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_direct_lv1call(u32 /*thread*/, u64 /*code*/)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_direct_lv1call(uintptr_t /*thread*/, u64 /*code*/)
 	{
 	}
 
@@ -1468,34 +1468,34 @@ extern "C"
 		return get_timebased_time();
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_direct_lwarx(u32 thread, u64 addr)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_direct_lwarx(uintptr_t thread, u64 addr)
 	{
-		return ppu_lwarx(*reinterpret_cast<ppu_thread*>(static_cast<uptr>(thread)), static_cast<u32>(addr));
+		return ppu_lwarx(*reinterpret_cast<ppu_thread*>(thread), static_cast<u32>(addr));
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_direct_lwarx_at(u32 thread, u64 addr, u64 source_pc)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_direct_lwarx_at(uintptr_t thread, u64 addr, u64 source_pc)
 	{
-		return ppu_lwarx_at(*reinterpret_cast<ppu_thread*>(static_cast<uptr>(thread)), static_cast<u32>(addr), static_cast<u32>(source_pc));
+		return ppu_lwarx_at(*reinterpret_cast<ppu_thread*>(thread), static_cast<u32>(addr), static_cast<u32>(source_pc));
 	}
 
-	EMSCRIPTEN_KEEPALIVE u64 rpcs3_web_ppu_direct_ldarx(u32 thread, u64 addr)
+	EMSCRIPTEN_KEEPALIVE u64 rpcs3_web_ppu_direct_ldarx(uintptr_t thread, u64 addr)
 	{
-		return ppu_ldarx(*reinterpret_cast<ppu_thread*>(static_cast<uptr>(thread)), static_cast<u32>(addr));
+		return ppu_ldarx(*reinterpret_cast<ppu_thread*>(thread), static_cast<u32>(addr));
 	}
 
-	EMSCRIPTEN_KEEPALIVE u64 rpcs3_web_ppu_direct_ldarx_at(u32 thread, u64 addr, u64 source_pc)
+	EMSCRIPTEN_KEEPALIVE u64 rpcs3_web_ppu_direct_ldarx_at(uintptr_t thread, u64 addr, u64 source_pc)
 	{
-		return ppu_ldarx_at(*reinterpret_cast<ppu_thread*>(static_cast<uptr>(thread)), static_cast<u32>(addr), static_cast<u32>(source_pc));
+		return ppu_ldarx_at(*reinterpret_cast<ppu_thread*>(thread), static_cast<u32>(addr), static_cast<u32>(source_pc));
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_direct_stwcx(u32 thread, u64 addr, u32 value)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_direct_stwcx(uintptr_t thread, u64 addr, u32 value)
 	{
-		return ppu_stwcx(*reinterpret_cast<ppu_thread*>(static_cast<uptr>(thread)), static_cast<u32>(addr), value);
+		return ppu_stwcx(*reinterpret_cast<ppu_thread*>(thread), static_cast<u32>(addr), value);
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_direct_stdcx(u32 thread, u64 addr, u64 value)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_direct_stdcx(uintptr_t thread, u64 addr, u64 value)
 	{
-		return ppu_stdcx(*reinterpret_cast<ppu_thread*>(static_cast<uptr>(thread)), static_cast<u32>(addr), value);
+		return ppu_stdcx(*reinterpret_cast<ppu_thread*>(thread), static_cast<u32>(addr), value);
 	}
 
 	// Direct SPU dispatch: the imports of compiled SPU blocks, mirroring the helpers the native
@@ -2105,7 +2105,7 @@ extern "C"
 
 	// spu_dispatcher is declared as a pointer-returning function by the translator (the address of the
 	// native ubertrampoline); nothing on the table path calls through it
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_dispatcher_address()
+	EMSCRIPTEN_KEEPALIVE uintptr_t rpcs3_web_spu_direct_dispatcher_address()
 	{
 		return 0;
 	}
@@ -2277,10 +2277,10 @@ extern "C"
 		std::memcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), size);
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_wait_on_channel(uintptr_t thread, u32 channel, u32 is_read)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_wait_on_channel(uintptr_t thread, uintptr_t channel, u32 is_read)
 	{
 		auto& spu = spu_direct(thread);
-		const auto ch = reinterpret_cast<spu_channel*>(static_cast<uptr>(channel));
+		const auto ch = reinterpret_cast<spu_channel*>(channel);
 
 		if (is_read)
 		{

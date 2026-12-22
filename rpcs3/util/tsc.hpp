@@ -10,7 +10,7 @@ extern "C" u64 __rdtsc();
 #endif
 #endif
 
-#ifdef ARCH_WASM32
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 #include <emscripten.h>
 #endif
 
@@ -26,7 +26,7 @@ namespace utils
 		return __rdtsc();
 #elif defined(ARCH_X64)
 		return __builtin_ia32_rdtsc();
-#elif defined(ARCH_WASM32)
+#elif defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		return static_cast<u64>(emscripten_get_now() * 1'000'000.0);
 #else
 #error "Missing utils::get_tsc() implementation"

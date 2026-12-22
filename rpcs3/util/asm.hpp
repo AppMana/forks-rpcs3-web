@@ -17,7 +17,7 @@
 #endif
 #endif
 
-#ifdef ARCH_WASM32
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 #include <emscripten/threading.h>
 #endif
 
@@ -75,7 +75,7 @@ namespace utils
 	{
 #if defined(_MSC_VER)
 		return std::popcount(v.lo) + std::popcount(v.hi);
-#elif defined(ARCH_WASM32)
+#elif defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		return std::popcount(static_cast<u64>(v)) + std::popcount(static_cast<u64>(v >> 64));
 #else
 		return std::popcount(v);
@@ -164,7 +164,7 @@ namespace utils
 			return std::countr_zero(arg.hi) + 64u;
 		else
 			return std::countr_zero(arg.lo);
-#elif defined(ARCH_WASM32)
+#elif defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		if (const u64 low = static_cast<u64>(arg))
 			return std::countr_zero(low);
 		return std::countr_zero(static_cast<u64>(arg >> 64)) + 64u;
@@ -180,7 +180,7 @@ namespace utils
 			return std::countl_zero(arg.hi);
 		else
 			return std::countl_zero(arg.lo) + 64;
-#elif defined(ARCH_WASM32)
+#elif defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		if (const u64 high = static_cast<u64>(arg >> 64))
 			return std::countl_zero(high);
 		return std::countl_zero(static_cast<u64>(arg)) + 64u;
@@ -195,7 +195,7 @@ namespace utils
 		__asm__ volatile("isb" ::: "memory");
 #elif defined(ARCH_X64)
 		_mm_pause();
-#elif defined(ARCH_WASM32)
+#elif defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		std::atomic_signal_fence(std::memory_order_seq_cst);
 #else
 #error "Missing utils::pause() implementation"
@@ -226,7 +226,7 @@ namespace utils
 		
 	inline void busy_wait(u64 cycles = 3000)
 	{
-#if defined(ARCH_WASM32)
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		// Reading this platform's clock is a call out of the module, so polling one would spend more
 		// time asking the time than waiting. Spin a bounded number of iterations instead: callers use
 		// this as a backoff hint before re-reading an atomic, and its real duration already varies by
@@ -356,7 +356,7 @@ namespace utils
 		{
 			std::this_thread::yield();
 		}
-#elif defined(ARCH_WASM32)
+#elif defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		// wasm's own form of UMWAIT and WFE: block on the address until the value changes or the
 		// timeout expires. A worker may block; the main runtime thread traps on memory.atomic.wait,
 		// and only a four-byte atomic maps onto wait32, so both fall back to the spin. The waiting
@@ -545,7 +545,7 @@ namespace utils
 		__asm__ volatile("int3");
 #elif defined(ARCH_ARM64)
 		__asm__ volatile("brk 0x42");
-#elif defined(ARCH_WASM32)
+#elif defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		__builtin_trap();
 #else
 #error "Missing utils::trap() implementation"

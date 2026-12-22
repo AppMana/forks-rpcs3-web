@@ -79,13 +79,14 @@ test("inline_vm_writes lowers rpcs3_web_vm_write128_parts through __rpcs3_guest_
 });
 
 test("Safari 27.3.1 baseline: opt-in RPCS3_WEB_MEMORY64 and no relaxed-simd in Wasm codegen", () => {
+  const rootCmake = read("CMakeLists.txt");
   const cmake = read("rpcs3/CMakeLists.txt");
   const compiler = read("tools/recomp/ModuleCompiler.cpp");
   const caps = read("web/public/wasm-caps.html");
   const vmH = read("rpcs3/Emu/Memory/vm.h");
   const vmCpp = read("rpcs3/Emu/Memory/vm.cpp");
   const policy = read("Utilities/WasmCallPolicy.h");
-  assert.match(cmake, /option\(RPCS3_WEB_MEMORY64/, "CMake must expose opt-in RPCS3_WEB_MEMORY64");
+  assert.match(rootCmake, /option\(RPCS3_WEB_MEMORY64/, "CMake must expose RPCS3_WEB_MEMORY64 at root scope");
   assert.match(cmake, /RPCS3_WEB_MAXIMUM_MEMORY "6442450944"/, "Memory64 must raise ceiling to 6 GiB");
   assert.match(vmH, /g_web_flat_guest_base/, "vm.h must declare flat Memory64 guest base");
   assert.match(vmCpp, /__rpcs3_guest_flat_base/, "vm.cpp must alias __rpcs3_guest_flat_base");

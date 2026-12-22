@@ -58,7 +58,7 @@ static bool has_waitv()
 #include <climits>
 #include <mutex>
 
-#ifdef ARCH_WASM32
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 namespace utils
 {
 	static std::mutex& atomic16_mutex(const void* ptr) noexcept
@@ -791,7 +791,7 @@ namespace
 
 u64 utils::get_unique_tsc()
 {
-#ifdef ARCH_WASM32
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 	return s_min_tsc.add_fetch(1);
 #else
 	const u64 stamp0 = utils::get_tsc();

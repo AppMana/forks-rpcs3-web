@@ -399,7 +399,7 @@ namespace vm
 
 		if (page)
 		{
-			return {vm::addr_t{((page - 1) << 12) | (ptr & 0xfff)}, true};
+			return {vm::addr_t{static_cast<u32>(((page - 1) << 12) | (ptr & 0xfff))}, true};
 		}
 
 		return {};

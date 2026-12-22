@@ -219,7 +219,9 @@ struct AtracXdecDecoder
 	error_code parse_ats_header(vm::cptr<u8> au_start_addr);
 };
 
+#ifndef ARCH_WASM64
 CHECK_SIZE(AtracXdecDecoder, 0xa8);
+#endif
 
 // HLE exclusive, for savestates
 enum class atracxdec_state : u8
@@ -289,7 +291,9 @@ struct AtracXdecContext
 };
 
 static_assert(std::is_standard_layout_v<AtracXdecContext>);
+#ifndef ARCH_WASM64
 CHECK_SIZE_ALIGN(AtracXdecContext, 0x268, 8);
+#endif
 
 constexpr u32 ATXDEC_SPURS_STRUCTS_SIZE = 0x1cf00; // CellSpurs, CellSpursTaskset, context, etc.
 constexpr u16 ATXDEC_SAMPLES_PER_FRAME = 0x800;

@@ -110,6 +110,14 @@ if(RPCS3_WEB)
     # for shared Wasm memory.
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-pthread>")
     add_link_options(-pthread)
+
+    option(RPCS3_WEB_MEMORY64
+        "Memory64 (i64 memory index) targeting Safari 27.3+ / Chrome" ON)
+    if(RPCS3_WEB_MEMORY64)
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-sMEMORY64=1>")
+        add_link_options(-sMEMORY64=1)
+        add_compile_definitions(RPCS3_WEB_MEMORY64=1)
+    endif()
 endif()
 
 set(CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/buildfiles/cmake")

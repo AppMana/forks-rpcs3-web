@@ -49,3 +49,28 @@ test("Win #6: ppu_web_direct_hle_fnid uses relaxed atomic loads for diagnostic f
   const line = ppu.slice(idx, idx + 180);
   assert.match(line, /memory_order_relaxed|__ATOMIC_RELAXED/, "trace_details should use relaxed atomic loads");
 });
+
+test("Win #1/#4/#5: page-coalesced PUTL/GETL, multi-page Rank 1, and single-fence do_putllc", () => {
+  const spu = read("rpcs3/Emu/Cell/SPUThread.cpp");
+
+  const putlIdx = spu.indexOf("const auto web_batch_put =");
+  assert.ok(putlIdx >= 0, "web_batch_put not found");
+  const putlBlock = spu.slice(putlIdx, putlIdx + 2000);
+  assert.match(putlBlock, /g_web_page_rsrv_state\[page\]/, "web_batch_put must coalesce same-page PUTL elements");
+
+  const getlIdx = spu.indexOf("const auto web_batch_get_fixed =");
+  assert.ok(getlIdx >= 0, "web_batch_get_fixed not found");
+  const getlBlock = spu.slice(getlIdx, getlIdx + 2500);
+  assert.match(getlBlock, /unique_pages/, "web_batch_get_fixed must deduplicate 4 KiB page epochs");
+
+  const rank1Idx = spu.indexOf("else if (last_page < vm::web_page_rsrv_pages)");
+  assert.ok(rank1Idx >= 0, "multi-page Rank 1 branch not found");
+  const rank1Block = spu.slice(rank1Idx, rank1Idx + 1800);
+  assert.match(rank1Block, /page_count <= 16/, "multi-page Rank 1 GET must support up to 16 pages");
+
+  const putllcIdx = spu.indexOf("Single SEQ_CST fence orders all Pass 2 CASes");
+  assert.ok(putllcIdx >= 0, "do_putllc single-fence optimization not found");
+  const putllcBlock = spu.slice(putllcIdx, putllcIdx + 400);
+  assert.match(putllcBlock, /__atomic_thread_fence\(__ATOMIC_SEQ_CST\)/, "do_putllc must use single SEQ_CST fence");
+  assert.match(putllcBlock, /__ATOMIC_ACQUIRE/, "do_putllc Pass 3 must use ACQUIRE loads after SEQ_CST fence");
+});

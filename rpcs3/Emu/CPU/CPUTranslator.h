@@ -4627,7 +4627,7 @@ public:
 		return llvm_calli<f32[4], T>{"llvm.x86.sse.rcp.ps", {std::forward<T>(a)}};
 #elif defined(ARCH_ARM64)
 		return llvm_calli<f32[4], T>{"llvm.aarch64.neon.frecpe.v4f32", {std::forward<T>(a)}};
-#elif defined(ARCH_WASM32)
+#elif defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		// wasm has no reciprocal estimate; the exact quotient is within the relaxed accuracy contract
 		return fsplat<f32[4]>(1.0f) / std::forward<T>(a);
 #endif
@@ -4641,7 +4641,7 @@ public:
 		return llvm_calli<f32[4], T>{"llvm.x86.sse.rsqrt.ps", {std::forward<T>(a)}};
 #elif defined(ARCH_ARM64)
 		return llvm_calli<f32[4], T>{"llvm.aarch64.neon.frsqrte.v4f32", {std::forward<T>(a)}};
-#elif defined(ARCH_WASM32)
+#elif defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		return fsplat<f32[4]>(1.0f) / fsqrt(std::forward<T>(a));
 #endif
 	}
@@ -4654,7 +4654,7 @@ public:
 		return llvm_calli<f32[4], T, U>{"llvm.x86.sse.max.ps", {std::forward<T>(a), std::forward<U>(b)}};
 #elif defined(ARCH_ARM64)
 		return llvm_calli<f32[4], T, U>{"llvm.aarch64.neon.fmax.v4f32", {std::forward<T>(a), std::forward<U>(b)}};
-#elif defined(ARCH_WASM32)
+#elif defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		// maxps semantics (second operand when either is NaN or both compare equal): f32x4.pmax
 		return select(b < a, a, b);
 #endif
@@ -4668,7 +4668,7 @@ public:
 		return llvm_calli<f32[4], T, U>{"llvm.x86.sse.min.ps", {std::forward<T>(a), std::forward<U>(b)}};
 #elif defined(ARCH_ARM64)
 		return llvm_calli<f32[4], T, U>{"llvm.aarch64.neon.fmin.v4f32", {std::forward<T>(a), std::forward<U>(b)}};
-#elif defined(ARCH_WASM32)
+#elif defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		// minps semantics: f32x4.pmin
 		return select(a < b, a, b);
 #endif

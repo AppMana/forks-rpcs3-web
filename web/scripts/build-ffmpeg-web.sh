@@ -3,6 +3,14 @@ set -euo pipefail
 
 build_root="$1"
 cc="$2"
+memory64="${3:-0}"
+
+ffmpeg_arch="wasm32"
+mem64_flag=""
+if [[ "${memory64}" == "1" ]]; then
+	ffmpeg_arch="wasm64"
+	mem64_flag=" -sMEMORY64=1"
+fi
 
 version="8.1.1"
 sha256="b6863adde98898f42602017462871b5f6333e65aec803fdd7a6308639c52edf3"
@@ -21,9 +29,12 @@ if [[ ! -x "${source_dir}/configure" ]]; then
 	tar -xf "${archive}" -C "${deps_dir}"
 fi
 
-if [[ ! -f "${build_dir}/Makefile" ]]; then
+if [[ ! -f "${build_dir}/Makefile" ]] || ! grep -q "ARCH_${ffmpeg_arch^^}=yes" "${build_dir}/ffbuild/config.mak" 2>/dev/null; then
 	(
 		cd "${build_dir}"
+		if [[ -f "${build_dir}/Makefile" ]]; then
+			make -C "${build_dir}" distclean || true
+		fi
 		"${source_dir}/configure" \
 			--prefix="${install_dir}" \
 			--cc="${cc}" \
@@ -31,7 +42,7 @@ if [[ ! -f "${build_dir}/Makefile" ]]; then
 			--ar="${tool_dir}/emar" \
 			--ranlib="${tool_dir}/emranlib" \
 			--nm="${tool_dir}/emnm" \
-			--arch=wasm32 \
+			--arch="${ffmpeg_arch}" \
 			--target-os=none \
 			--enable-cross-compile \
 			--enable-static \
@@ -54,9 +65,9 @@ if [[ ! -f "${build_dir}/Makefile" ]]; then
 			--enable-parser=aac,aac_latm,ac3,h264,mjpeg,mpegaudio,mpeg4video,mpegvideo,vc1 \
 			--enable-swresample \
 			--enable-swscale \
-			--extra-cflags='-O3 -pthread -msimd128' \
-			--extra-cxxflags='-O3 -pthread -msimd128' \
-			--extra-ldflags='-pthread'
+			--extra-cflags="-O3 -pthread -msimd128${mem64_flag}" \
+			--extra-cxxflags="-O3 -pthread -msimd128${mem64_flag}" \
+			--extra-ldflags="-pthread${mem64_flag}"
 	)
 fi
 

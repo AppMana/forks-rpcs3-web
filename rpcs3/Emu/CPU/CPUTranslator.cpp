@@ -46,7 +46,7 @@ cpu_translator::cpu_translator(llvm::Module* _module, bool is_be)
 			auto vec_len = llvm::ConstantInt::get(get_type<u32>(), 16);
 			auto index_masked = m_ir->CreateCall(get_intrinsic<u8[16]>(llvm::Intrinsic::vp_and), {index, mask, and_mask, vec_len});
 			return m_ir->CreateCall(get_intrinsic<u8[16]>(llvm::Intrinsic::aarch64_neon_tbl1), {data0, index_masked});
-#elif defined(ARCH_WASM32)
+#elif defined(ARCH_WASM32) || defined(ARCH_WASM64)
 			// i8x16.swizzle zeroes lanes whose index is out of range, so masking to pshufb's 0x8f keeps
 			// bit 7 as the zeroing bit and bits 0-3 as the lane
 			auto mask = llvm::ConstantInt::get(get_type<u8[16]>(), 0x8F);

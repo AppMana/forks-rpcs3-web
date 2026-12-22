@@ -46,12 +46,7 @@ if(RPCS3_WEB)
 		"Initial Wasm linear-memory size for the full browser runtime" FORCE)
 	option(RPCS3_WEB_ALLOW_MEMORY_GROWTH
 		"Allow the full browser runtime to grow its shared Wasm memory" ON)
-	option(RPCS3_WEB_MEMORY64
-		"Memory64 (i64 memory index) targeting Safari 27.3+ / Chrome" ON)
 	if(RPCS3_WEB_MEMORY64)
-		add_compile_options("-sMEMORY64=1")
-		add_link_options("-sMEMORY64=1")
-		add_compile_definitions(RPCS3_WEB_MEMORY64=1)
 		set(RPCS3_WEB_MAXIMUM_MEMORY "6442450944" CACHE STRING
 			"Maximum Wasm linear-memory size under Memory64 (6 GiB)" FORCE)
 	else()

@@ -476,7 +476,7 @@ EM_JS(void, rpcs3_web_direct_gpu_mlaa_release, (), {
 
 EM_JS(void, rpcs3_web_direct_mlaa_prepare, (WGPUDevice device, const char* bundle, u32 width, u32 height), {
 	const gpu = WebGPU.getJsObject(device);
-	const url = UTF8ToString(bundle);
+	const url = UTF8ToString(Number(bundle));
 	self.__rpcs3MlaaProgram = import(new URL("/rpcs3-mlaa-wgsl.mjs", location.origin).href).then(async module => {
 		const kernels = await module.loadMlaaFramebufferKernels(url);
 		const program = await module.createMlaaFramebufferProgram(gpu, { width, height, bundle: kernels });
@@ -519,12 +519,12 @@ EM_ASYNC_JS(void, rpcs3_web_direct_mlaa_compare, (const u8* input, const u8* gue
 	self.__rpcs3MlaaVerification = null;
 	const gpu = verification.pixels;
 	let rgbMismatches = 0;
-	const start = guest >>> 2;
+	const start = Number(guest) / 4;
 	for (let i = 0; i < gpu.length; i++) rgbMismatches += Number(((gpu[i] ^ HEAPU32[start + i]) & 0xffffff) !== 0);
 	// Copy out of the shared Wasm heap before passing bytes to SubtleCrypto.
-	const inputDigest = await crypto.subtle.digest("SHA-256", HEAPU8.slice(input >>> 0, guest >>> 0));
+	const inputDigest = await crypto.subtle.digest("SHA-256", HEAPU8.slice(Number(input), Number(guest)));
 	const inputSha256 = Array.from(new Uint8Array(inputDigest), byte => byte.toString(16).padStart(2, "0")).join("");
-	stringToUTF8(JSON.stringify({ rgbMismatches, pixels: gpu.length, inputSha256, sha256: verification.sha256, waitMs }), output, output_size);
+	stringToUTF8(JSON.stringify({ rgbMismatches, pixels: gpu.length, inputSha256, sha256: verification.sha256, waitMs }), Number(output), output_size);
 	console.log("RPCS3 MLAA GPU verification", rgbMismatches, "RGB pixel mismatches out of", gpu.length, verification.sha256, waitMs);
 });
 
@@ -548,7 +548,7 @@ EM_ASYNC_JS(int, rpcs3_web_direct_map_readback, (WGPUBuffer buffer, double bytes
 	}
 	if (probe) {
 		const ended = performance.now();
-		const slot = probe_us >>> 3;
+		const slot = Number(probe_us) / 8;
 		HEAPF64[slot] = probe.completedMs === undefined ? -1 : Math.max(0, probe.completedMs - started) * 1000;
 		HEAPF64[slot + 1] = (ended - started) * 1000;
 	}
@@ -559,9 +559,10 @@ EM_ASYNC_JS(int, rpcs3_web_direct_map_readback, (WGPUBuffer buffer, double bytes
 EM_JS(void, rpcs3_web_direct_copy_readback, (u8* dst, u32 width, u32 height, u32 src_pitch, u32 dst_pitch, u32 src_offset), {
 	const pixels = self.__rpcs3MappedReadback;
 	const memory = HEAPU32;
+	const dstAddr = Number(dst);
 	for (let y = 0; y < height; ++y) {
 		const inRow = (src_offset + y * src_pitch) >>> 2;
-		const outRow = ((dst >>> 0) + y * dst_pitch) >>> 2;
+		const outRow = (dstAddr + y * dst_pitch) / 4;
 		memory.set(pixels.subarray(inRow, inRow + width), outRow);
 	}
 });
@@ -574,9 +575,10 @@ EM_JS(void, rpcs3_web_direct_unmap_readback, (WGPUBuffer buffer), {
 EM_JS(void, rpcs3_web_direct_copy_color_snapshot, (u8* dst, u32 row_bytes, u32 rows, u32 src_pitch), {
 	const words = self.__rpcs3MappedReadback;
 	const pixels = new Uint8Array(words.buffer, words.byteOffset, words.byteLength);
+	const dstAddr = Number(dst);
 	for (let y = 0; y < rows; ++y) {
 		const input = y * src_pitch;
-		HEAPU8.set(pixels.subarray(input, input + row_bytes), (dst >>> 0) + y * row_bytes);
+		HEAPU8.set(pixels.subarray(input, input + row_bytes), dstAddr + y * row_bytes);
 	}
 });
 
@@ -645,22 +647,22 @@ EM_JS(char*, rpcs3_web_direct_translate, (const u8* vp, u32 vp_len, u32 vp_entry
 	try {
 		const textures = [];
 		for (let slot = 0; slot < 16; slot += 1) {
-			const dimension = new Uint32Array(wasmMemory.buffer, tex_dims, 16)[slot];
+			const dimension = new Uint32Array(wasmMemory.buffer, Number(tex_dims), 16)[slot];
 			if (dimension !== 0xff) textures.push({ stage: 0, slot: slot, dimension: dimension });
 		}
 		const textureSwizzles = {};
-		for (const part of UTF8ToString(swizzles).split(";")) {
+		for (const part of UTF8ToString(Number(swizzles)).split(";")) {
 			if (!part) continue;
 			const [slot, swizzle] = part.split("=");
 			textureSwizzles[slot] = swizzle;
 		}
 		const result = translator.translateRsxProgram({
 			drawBufferGroup: self.__rpcs3BindGroupCache ? 1 : 0,
-			vertexProgram: new Uint8Array(wasmMemory.buffer, vp, vp_len).slice(),
+			vertexProgram: new Uint8Array(wasmMemory.buffer, Number(vp), vp_len).slice(),
 			vertexProgramEntry: vp_entry,
 			vertexProgramControl: vp_ctrl,
 			vertexProgramOutputMask: vp_mask,
-			fragmentProgram: new Uint8Array(wasmMemory.buffer, fp, fp_len).slice(),
+			fragmentProgram: new Uint8Array(wasmMemory.buffer, Number(fp), fp_len).slice(),
 			fragmentProgramControl: fp_ctrl,
 			colorOutputIndices: Array.from({ length: target_count }, (_, i) => (color_output_map >>> (i * 2)) & 3),
 			textures: textures,
@@ -677,7 +679,7 @@ EM_JS(char*, rpcs3_web_direct_translate, (const u8* vp, u32 vp_len, u32 vp_entry
 });
 
 EM_JS(void, rpcs3_web_direct_log_shader, (const char* label, const char* code), {
-	console.log("[rpcs3 direct] " + UTF8ToString(label) + "\n" + UTF8ToString(code));
+	console.log("[rpcs3 direct] " + UTF8ToString(Number(label)) + "\n" + UTF8ToString(Number(code)));
 });
 
 static std::atomic<bool> g_web_direct_read_color_buffers{false};

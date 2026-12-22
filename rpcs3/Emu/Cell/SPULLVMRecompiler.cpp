@@ -6810,7 +6810,7 @@ public:
 		alignas(32) const __m128i buf[2]{a, a};
 		return _mm_loadu_si128(reinterpret_cast<const __m128i*>(reinterpret_cast<const u8*>(buf) + (16 - (b & 0xf))));
 	}
-#elif defined(ARCH_ARM64) || defined(ARCH_WASM32)
+#elif defined(ARCH_ARM64) || defined(ARCH_WASM32) || defined(ARCH_WASM64)
 #else
 #error "Unimplemented"
 #endif

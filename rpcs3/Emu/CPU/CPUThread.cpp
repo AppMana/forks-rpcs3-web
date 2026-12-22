@@ -514,7 +514,7 @@ static atomic_t<cpu_thread::suspend_work*> s_pushed{};
 // Lock for suspend_all operations
 static shared_mutex s_cpu_lock;
 
-#ifdef ARCH_WASM32
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 using cpu_bits_t = u64;
 static constexpr usz s_max_cpu_threads = 64;
 static FORCE_INLINE u32 ctz_cpu_bits(u64 bits) noexcept { return std::countr_zero(bits); }

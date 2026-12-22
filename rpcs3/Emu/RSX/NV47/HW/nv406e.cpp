@@ -77,7 +77,7 @@ namespace rsx
 				}
 			} rsx_wait_guard{wait_raddr};
 #endif
-#if defined(RPCS3_WEB) && defined(ARCH_WASM32)
+#if defined(RPCS3_WEB) && (defined(ARCH_WASM32) || defined(ARCH_WASM64))
 			const bool measure_wait = utils::frame_timing::detailed_enabled() && !emscripten_is_main_runtime_thread();
 			double last_timeout_us = 0;
 #endif
@@ -87,7 +87,7 @@ namespace rsx
 				const auto observed = atomic_sema.load();
 				if (observed == arg)
 				{
-#if defined(RPCS3_WEB) && defined(ARCH_WASM32)
+#if defined(RPCS3_WEB) && (defined(ARCH_WASM32) || defined(ARCH_WASM64))
 					if (last_timeout_us > 0)
 					{
 						utils::frame_timing::add_phase_us(utils::frame_timing::phase::semaphore_ready_after_timeout, last_timeout_us);
@@ -135,7 +135,7 @@ namespace rsx
 				RSX(ctx)->on_semaphore_acquire_wait();
 
 				// Use the same snapshot for the readiness check and the wait.
-#if defined(RPCS3_WEB) && defined(ARCH_WASM32)
+#if defined(RPCS3_WEB) && (defined(ARCH_WASM32) || defined(ARCH_WASM64))
 				if (measure_wait)
 				{
 					last_timeout_us = 0;

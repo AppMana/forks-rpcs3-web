@@ -653,8 +653,16 @@ static inline ppu_intrp_func_t ppu_read(u32 addr, u32 opcode)
 	}
 
 	const auto function = g_fxo->get<ppu_interpreter_rt>().decode(opcode);
+#ifdef __wasm32__
 	static_assert(sizeof(function) <= sizeof(u32));
 	page->decoded[index].store(u64{opcode} << 32 | static_cast<u32>(reinterpret_cast<uptr>(function)), std::memory_order_release);
+#else
+	const uptr fn_bits = reinterpret_cast<uptr>(function);
+	if (fn_bits <= u32{umax})
+	{
+		page->decoded[index].store(u64{opcode} << 32 | static_cast<u32>(fn_bits), std::memory_order_release);
+	}
+#endif
 	return function;
 }
 

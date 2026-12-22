@@ -27,7 +27,7 @@ namespace utils
 	static inline
 		void stream_vector(void* dst, u32 x, u32 y, u32 z, u32 w)
 	{
-#if defined(ARCH_WASM32)
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		// WebAssembly has no non-temporal store hint.  A fixed-size copy retains
 		// the exact RSX payload layout and Clang lowers it to v128 load/store
 		// when SIMD is enabled.
@@ -51,7 +51,7 @@ namespace utils
 	template <int Count = 1>
 	void stream_vector_from_memory(void* dst, void* src)
 	{
-#if defined(ARCH_WASM32)
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		std::memcpy(dst, src, Count * 16);
 #else
 		auto _src = reinterpret_cast<__m128i*>(src);

@@ -62,10 +62,14 @@ if(RPCS3_WEB)
 		"${FFMPEG_WEB_LIB_DIR}/libswresample.a"
 		"${FFMPEG_WEB_LIB_DIR}/libswscale.a"
 		"${FFMPEG_WEB_LIB_DIR}/libavutil.a")
+	set(FFMPEG_WEB_MEMORY64 "0")
+	if(RPCS3_WEB_MEMORY64)
+		set(FFMPEG_WEB_MEMORY64 "1")
+	endif()
 	add_custom_command(
 		OUTPUT ${FFMPEG_WEB_LIBS}
 		COMMAND bash "${CMAKE_SOURCE_DIR}/web/scripts/build-ffmpeg-web.sh"
-			"${CMAKE_BINARY_DIR}" "${CMAKE_C_COMPILER}"
+			"${CMAKE_BINARY_DIR}" "${CMAKE_C_COMPILER}" "${FFMPEG_WEB_MEMORY64}"
 		DEPENDS "${CMAKE_SOURCE_DIR}/web/scripts/build-ffmpeg-web.sh"
 		COMMENT "Building FFmpeg 8.1.1 for WebAssembly"
 		VERBATIM)

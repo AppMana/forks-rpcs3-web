@@ -238,7 +238,7 @@ namespace atomic_wait
 
 namespace utils
 {
-#ifdef ARCH_WASM32
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 	void atomic_load16_web(void* out, const void* src) noexcept;
 	void atomic_store16_web(void* dest, const void* value) noexcept;
 	bool atomic_compare_exchange16_web(void* dest, void* expected, const void* desired) noexcept;
@@ -913,7 +913,7 @@ struct atomic_storage<T, 8> : atomic_storage<T, 0>
 template <typename T>
 struct atomic_storage<T, 16> : atomic_storage<T, 0>
 {
-#if defined(ARCH_WASM32)
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 	// WebAssembly threads expose atomic operations only up to 64 bits. RPCS3
 	// also needs a small number of 128-bit atomics, so serialize those through
 	// a hashed mutex pool instead of relying on missing libatomic helpers.

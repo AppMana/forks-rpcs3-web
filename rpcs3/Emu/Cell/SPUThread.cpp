@@ -2126,10 +2126,10 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 	const bool notify_waiters = !IsGet && size > 512;
 	const u32 trace_us = Profile && spu ? g_spu_web_reservation_trace_us.load(std::memory_order_relaxed) : 0;
 
-	// Rank 1: Two-level per-4 KiB page-epoch / active-reservation bypass for hot 512 MiB range.
+	// Rank 1: Two-level per-4 KiB page-epoch / active-reservation bypass for hot 1 GiB range.
 	// On unreserved pages (active_ll_or_waiter == 0):
-	//   GET: 2 atomic loads + 1 fence + 1 bulk memcpy (64 loads -> 2 on 4 KiB!)
-	//   PUT: 1 fetch_add(1) + 1 bulk memcpy + 1 fetch_add(EPOCH_INC - 1) (96 atomics -> 2 on 4 KiB!)
+	//   GET: 1 acquire load/page + 1 fence + 1 bulk memcpy + 1 re-verify load/page (up to 16 pages / 64 KiB)
+	//   PUT: 1 fetch_add(1) + bulk memcpy + 1 fetch_add(EPOCH_INC - 1) + 1 web_note_write_page per page
 	if constexpr (!CaptureTransition)
 	{
 		if (!watch_descriptor && !trace_us && size && ea < (vm::web_page_rsrv_pages << 12))
@@ -2165,6 +2165,73 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 						return 0;
 					}
 					page_state.fetch_sub(1, std::memory_order_release);
+				}
+			}
+			else if (last_page < vm::web_page_rsrv_pages)
+			{
+				if constexpr (IsGet)
+				{
+					const u32 page_count = last_page - first_page + 1;
+					if (page_count <= 16)
+					{
+						std::array<u64, 16> epochs{};
+						bool all_unreserved = true;
+						for (u32 i = 0; i < page_count; ++i)
+						{
+							const u64 e0 = vm::g_web_page_rsrv_state[first_page + i].load(std::memory_order_acquire);
+							if (e0 & (vm::web_page_rsrv_waiter_mask | vm::web_page_rsrv_writer_mask))
+							{
+								all_unreserved = false;
+								break;
+							}
+							epochs[i] = e0;
+						}
+						if (all_unreserved) [[likely]]
+						{
+							std::memcpy(destination, source, size);
+							std::atomic_thread_fence(std::memory_order_acquire);
+							bool all_ok = true;
+							for (u32 i = 0; i < page_count; ++i)
+							{
+								if (vm::g_web_page_rsrv_state[first_page + i].load(std::memory_order_acquire) != epochs[i])
+								{
+									all_ok = false;
+									break;
+								}
+							}
+							if (all_ok) [[likely]]
+							{
+								return 0;
+							}
+						}
+					}
+				}
+				else
+				{
+					while (size)
+					{
+						const u32 page = ea >> 12;
+						const u32 chunk = std::min<u32>(size, 0x1000u - (ea & 0xfffu));
+						auto& page_state = vm::g_web_page_rsrv_state[page];
+						const u64 prev = page_state.fetch_add(1, std::memory_order_acq_rel);
+						if ((prev & vm::web_page_rsrv_waiter_mask) != 0
+							|| vm::g_web_write_page_watches[page].load(std::memory_order_acquire) != 0) [[unlikely]]
+						{
+							page_state.fetch_sub(1, std::memory_order_release);
+							break;
+						}
+						std::memcpy(destination, source, chunk);
+						page_state.fetch_add(vm::web_page_rsrv_epoch_inc - 1, std::memory_order_release);
+						vm::web_note_write_page(page);
+						ea += chunk;
+						destination += chunk;
+						source += chunk;
+						size -= chunk;
+					}
+					if (!size) [[likely]]
+					{
+						return 0;
+					}
 				}
 			}
 		}
@@ -3975,10 +4042,14 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 	};
 	const spu_web_chain_span* last_chain_span = nullptr;
 	const spu_web_chain_span* last_peer_chain_span = nullptr;
+#ifdef __wasm32__
 	static_assert(sizeof(spu.state) == 4 && sizeof(g_spu_web_aot_lists[0]) == 4);
 	static_assert(sizeof(spu_chain_context) == 64 && offsetof(spu_chain_context, edge_slots) == 44 &&
 		offsetof(spu_chain_context, fused_blocks) == 52 && offsetof(spu_chain_context, region_runners) == 56 &&
 		offsetof(spu_chain_context, wgsl_entries) == 60);
+#else
+	static_assert(sizeof(spu.state) == 4 && sizeof(g_spu_web_aot_lists[0]) == sizeof(uptr));
+#endif
 	static_assert(sizeof(spu_web_dispatch_stats::edge) == sizeof(spu_chain_edge));
 	chain.pc = reinterpret_cast<uptr>(&spu.pc);
 	chain.failure = reinterpret_cast<uptr>(&spu.block_failure);
@@ -6656,11 +6727,43 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 						if (!dst) return false;
 						dsts[i] = dst;
 					}
-					for (u32 i = 0; i < fetch_size; ++i)
+					// Coalesce contiguous elements targeting the same unreserved 4 KiB page
+					// so a 6-element PUTL pays 1 fetch_add pair + 1 note_write_page per page instead of 6.
+					u32 i = 0;
+					while (i < fetch_size)
 					{
-						const u32 ea = items[i].ea;
-						const u32 lsa = arg_lsa + i * stride + (ea & 0xf);
-						spu_web_copy_dma<false>(this, ea, lsa, dsts[i], ls + lsa, element_size);
+						const u32 ea0 = items[i].ea;
+						const u32 page = ea0 >> 12;
+						if (ea0 < (vm::web_page_rsrv_pages << 12) && ((ea0 + element_size - 1) >> 12) == page)
+						{
+							u32 end = i + 1;
+							while (end < fetch_size)
+							{
+								const u32 ean = items[end].ea;
+								if ((ean >> 12) != page || ((ean + element_size - 1) >> 12) != page)
+									break;
+								++end;
+							}
+							auto& page_state = vm::g_web_page_rsrv_state[page];
+							const u64 prev = page_state.fetch_add(1, std::memory_order_acq_rel);
+							if ((prev & vm::web_page_rsrv_waiter_mask) == 0
+								&& vm::g_web_write_page_watches[page].load(std::memory_order_acquire) == 0) [[likely]]
+							{
+								for (u32 k = i; k < end; ++k)
+								{
+									const u32 lsa = arg_lsa + k * stride + (items[k].ea & 0xf);
+									std::memcpy(dsts[k], ls + lsa, element_size);
+								}
+								page_state.fetch_add(vm::web_page_rsrv_epoch_inc - 1, std::memory_order_release);
+								vm::web_note_write_page(page);
+								i = end;
+								continue;
+							}
+							page_state.fetch_sub(1, std::memory_order_release);
+						}
+						const u32 lsa = arg_lsa + i * stride + (ea0 & 0xf);
+						spu_web_copy_dma<false>(this, ea0, lsa, dsts[i], ls + lsa, element_size);
+						++i;
 					}
 					return true;
 				};
@@ -6705,7 +6808,9 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 					const bool accurate = g_cfg.core.spu_accurate_dma.get();
 					std::array<const u8*, fetch_size> sources;
 					std::array<u32, fetch_size> offsets;
-					std::array<u64, fetch_size> epochs{};
+					std::array<u32, fetch_size> unique_pages{};
+					std::array<u64, fetch_size> unique_epochs{};
+					u32 unique_count = 0;
 					bool can_single_fence = accurate;
 					for (u32 i = 0; i < fetch_size; ++i)
 					{
@@ -6715,12 +6820,32 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 						sources[i] = spu_web_dma_contiguous_ptr(ea, static_cast<u16>(element_size));
 						if (!sources[i]) return false;
 						offsets[i] = ea & 0xf;
-						if (accurate && ea < (vm::web_page_rsrv_pages << 12) && ((ea >> 12) == ((ea + element_size - 1) >> 12)))
+						if (can_single_fence && ea < (vm::web_page_rsrv_pages << 12) && ((ea >> 12) == ((ea + element_size - 1) >> 12)))
 						{
-							const u64 e0 = vm::g_web_page_rsrv_state[ea >> 12].load(std::memory_order_acquire);
-							if (e0 & (vm::web_page_rsrv_waiter_mask | vm::web_page_rsrv_writer_mask))
-								can_single_fence = false;
-							epochs[i] = e0;
+							const u32 page = ea >> 12;
+							bool seen = false;
+							for (u32 u = 0; u < unique_count; ++u)
+							{
+								if (unique_pages[u] == page)
+								{
+									seen = true;
+									break;
+								}
+							}
+							if (!seen)
+							{
+								const u64 e0 = vm::g_web_page_rsrv_state[page].load(std::memory_order_acquire);
+								if (e0 & (vm::web_page_rsrv_waiter_mask | vm::web_page_rsrv_writer_mask))
+								{
+									can_single_fence = false;
+								}
+								else
+								{
+									unique_pages[unique_count] = page;
+									unique_epochs[unique_count] = e0;
+									++unique_count;
+								}
+							}
 						}
 						else
 						{
@@ -6733,9 +6858,9 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 							std::memcpy(ls + arg_lsa + i * stride + offsets[i], sources[i], element_size);
 						std::atomic_thread_fence(std::memory_order_acquire);
 						bool all_ok = true;
-						for (u32 i = 0; i < fetch_size; ++i)
+						for (u32 u = 0; u < unique_count; ++u)
 						{
-							if (vm::g_web_page_rsrv_state[items[i].ea >> 12].load(std::memory_order_acquire) != epochs[i])
+							if (vm::g_web_page_rsrv_state[unique_pages[u]].load(std::memory_order_acquire) != unique_epochs[u])
 							{
 								all_ok = false;
 								break;
@@ -7505,49 +7630,56 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 				return mask;
 			}();
 
+			// Pass 1: fast relaxed pre-check on unchanged words (Pass 3 re-verifies after SEQ_CST fence).
 			for (usz i = 0; i < 16; ++i)
 			{
 				if (diff_mask & (1u << i))
 					continue;
-				if (__atomic_load_n(&super64[i], __ATOMIC_ACQUIRE) != rdata64[i])
+				if (__atomic_load_n(&super64[i], __ATOMIC_RELAXED) != rdata64[i])
 				{
 					return false;
 				}
 			}
 
-			usz committed = 0;
-			bool cas_ok = true;
-			for (usz i = 0; i < 16; ++i)
+			if (diff_mask != 0)
 			{
-				if (!(diff_mask & (1u << i)))
+				usz committed = 0;
+				bool cas_ok = true;
+				for (usz i = 0; i < 16; ++i)
 				{
-					continue;
-				}
-				u64 expected = rdata64[i];
-				if (!__atomic_compare_exchange_n(&super64[i], &expected, write64[i], false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
-				{
-					cas_ok = false;
-					break;
-				}
-				committed = i + 1;
-			}
-
-			if (!cas_ok)
-			{
-				for (usz i = 0; i < committed; ++i)
-				{
-					if (diff_mask & (1u << i))
+					if (!(diff_mask & (1u << i)))
 					{
-						u64 cur = write64[i];
-						__atomic_compare_exchange_n(&super64[i], &cur, rdata64[i], false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+						continue;
 					}
+					u64 expected = rdata64[i];
+					if (!__atomic_compare_exchange_n(&super64[i], &expected, write64[i], false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+					{
+						cas_ok = false;
+						break;
+					}
+					committed = i + 1;
 				}
-				return false;
+
+				if (!cas_ok)
+				{
+					for (usz i = 0; i < committed; ++i)
+					{
+						if (diff_mask & (1u << i))
+						{
+							u64 cur = write64[i];
+							__atomic_compare_exchange_n(&super64[i], &cur, rdata64[i], false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+						}
+					}
+					return false;
+				}
 			}
 
+			// Single SEQ_CST fence orders all Pass 2 CASes before Pass 3 unchanged-word verification,
+			// avoiding up to 14 redundant SEQ_CST barriers on every do_putllc.
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
 			for (usz i = 0; i < 16; ++i)
 			{
-				if (!(diff_mask & (1u << i)) && __atomic_load_n(&super64[i], __ATOMIC_SEQ_CST) != rdata64[i])
+				if (!(diff_mask & (1u << i)) && __atomic_load_n(&super64[i], __ATOMIC_ACQUIRE) != rdata64[i])
 				{
 					for (usz j = 0; j < 16; ++j)
 					{
@@ -7672,7 +7804,7 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write)
 	const auto cpu = get_current_cpu_thread();
 	rsx::reservation_lock rsx_lock(addr, 128);
 
-#ifndef ARCH_WASM32
+#if !defined(ARCH_WASM32) && !defined(ARCH_WASM64)
 	u64 shared_mem = vm::g_shmem[addr >> 16];
 
 	if (!shared_mem)
@@ -7687,7 +7819,7 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write)
 #else
 		auto& sdata = *vm::get_super_ptr<spu_rdata_t>(addr);
 #endif
-#if defined(RPCS3_WEB) || defined(ARCH_WASM32)
+#if defined(RPCS3_WEB) || defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		auto& res = vm::reservation_acquire(addr);
 #else
 		auto& res = *utils::bless<atomic_t<u128>>(vm::g_reservations + (addr & 0xff80) / 2);
@@ -7711,7 +7843,7 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write)
 
 		for (u64 j = 0;; j++)
 		{
-#ifdef ARCH_WASM32
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 			auto [_oldd, _ok] = res.fetch_op([&](u64& r)
 			{
 				if (r & 127)

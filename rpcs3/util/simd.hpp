@@ -10,7 +10,7 @@
 // operand overloads are never selected in the browser build.  Reuse that
 // mature intrinsic implementation without pretending that the Wasm host is
 // an x86 machine outside this header.
-#if defined(ARCH_WASM32)
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 #define RPCS3_SIMD_WASM_X86_COMPAT 1
 #define ARCH_X64 1
 #endif

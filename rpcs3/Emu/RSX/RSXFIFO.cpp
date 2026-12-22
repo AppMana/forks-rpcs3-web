@@ -363,7 +363,7 @@ namespace rsx
 			// The expected word comes from the FIFO check. If it has since
 			// changed, the atomic wait returns immediately even without a wake.
 			constexpr u64 timeout_us = 50;
-#ifdef ARCH_WASM32
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 			if (utils::frame_timing::detailed_enabled() && !emscripten_is_main_runtime_thread())
 			{
 				using namespace utils::frame_timing;

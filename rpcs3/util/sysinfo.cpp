@@ -928,7 +928,7 @@ static const bool s_tsc_freq_evaluated = []() -> bool
 		return r;
 #endif
 
-#ifdef ARCH_WASM32
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 		// utils::get_tsc() is the monotonic clock in nanoseconds (util/tsc.hpp). Reporting its
 		// tick rate keeps get_system_time() on the counter instead of a second clock_gettime.
 		return 1'000'000'000;
