@@ -613,7 +613,14 @@ class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 		{ \
 			if (member == &spu_thread::name) return offset; \
 		}
-		RPCS3_SPU_WASM_ABI_FIELDS(RPCS3_SPU_WASM_ABI_MATCH)
+		if (m_module && m_module->getTargetTriple().isArch64Bit())
+		{
+			RPCS3_SPU_WASM64_ABI_FIELDS(RPCS3_SPU_WASM_ABI_MATCH)
+		}
+		else
+		{
+			RPCS3_SPU_WASM_ABI_FIELDS(RPCS3_SPU_WASM_ABI_MATCH)
+		}
 #undef RPCS3_SPU_WASM_ABI_MATCH
 		fmt::throw_exception("Missing SPU Wasm ABI field mapping");
 	}

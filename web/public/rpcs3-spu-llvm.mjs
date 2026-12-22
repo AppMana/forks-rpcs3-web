@@ -17,24 +17,88 @@ function ppuExports(wasm) {
   return WebAssembly.Module.exports(wasm).filter((entry) => entry.kind === "function" && ppuBlockExport.test(entry.name));
 }
 
-function extractShardGuestRelPairs(wasm, info) {
+function isWasm64ModuleBytes(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 8) return false;
+  let pos = 8;
+  const readUleb = () => {
+    let val = 0;
+    let shift = 0;
+    while (pos < bytes.length) {
+      const b = bytes[pos++];
+      val |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return val >>> 0;
+      shift += 7;
+    }
+    return 0;
+  };
+  const readStr = () => {
+    const len = readUleb();
+    const s = new TextDecoder().decode(bytes.subarray(pos, pos + len));
+    pos += len;
+    return s;
+  };
+  while (pos < bytes.length) {
+    const id = bytes[pos++];
+    const size = readUleb();
+    const end = pos + size;
+    if (id === 2) {
+      const count = readUleb();
+      for (let i = 0; i < count && pos < end; i++) {
+        const mod = readStr();
+        const name = readStr();
+        const kind = bytes[pos++];
+        if (kind === 0) { readUleb(); }
+        else if (kind === 1) {
+          pos++; // reftype
+          const flags = readUleb();
+          if (mod === "env" && name === "__indirect_function_table" && (flags & 0x04)) return true;
+          readUleb();
+          if (flags & 0x01) readUleb();
+        } else if (kind === 2) {
+          const flags = readUleb();
+          if (mod === "env" && name === "memory" && (flags & 0x04)) return true;
+          readUleb();
+          if (flags & 0x01) readUleb();
+        } else if (kind === 3) {
+          const valType = bytes[pos++];
+          pos++; // mut
+          if (mod === "env" && name === "__memory_base" && valType === 0x7e) return true;
+        } else if (kind === 4) {
+          pos++; readUleb();
+        }
+      }
+      return false;
+    }
+    pos = end;
+  }
+  return false;
+}
+
+function extractShardGuestRelPairs(wasm, info, bytes = null) {
   if (!info.tableSize) return new Uint32Array(0);
+  const is64 = isWasm64ModuleBytes(bytes);
+  const globalValType = is64 ? "i64" : "i32";
+  const g0 = is64 ? 0n : 0;
   const memPages = Math.max(1, Math.ceil(((info.memorySize >>> 0) + 4096) / 65536));
-  const scratchMem = new WebAssembly.Memory({
-    initial: memPages,
-    maximum: Math.max(memPages, 32768),
+  const memOpts = {
+    initial: is64 ? BigInt(memPages) : memPages,
+    maximum: is64 ? BigInt(Math.max(memPages, 32768)) : Math.max(memPages, 32768),
     shared: true,
-  });
+    ...(is64 ? { address: "i64" } : {}),
+  };
+  const scratchMem = new WebAssembly.Memory(memOpts);
+  const tableInit = Math.max(1, (info.tableSize >>> 0) + 1);
   const scratchTable = new WebAssembly.Table({
     element: "anyfunc",
-    initial: Math.max(1, (info.tableSize >>> 0) + 1),
+    initial: is64 ? BigInt(tableInit) : tableInit,
+    ...(is64 ? { address: "i64" } : {}),
   });
   const envImports = {
     memory: scratchMem,
     __indirect_function_table: scratchTable,
-    __memory_base: new WebAssembly.Global({ value: "i32", mutable: false }, 1024),
-    __table_base: new WebAssembly.Global({ value: "i32", mutable: false }, 0),
-    __stack_pointer: new WebAssembly.Global({ value: "i32", mutable: true }, memPages * 65536),
+    __memory_base: new WebAssembly.Global({ value: globalValType, mutable: false }, is64 ? 1024n : 1024),
+    __table_base: new WebAssembly.Global({ value: globalValType, mutable: false }, g0),
+    __stack_pointer: new WebAssembly.Global({ value: globalValType, mutable: true }, is64 ? BigInt(memPages * 65536) : memPages * 65536),
   };
   const gotMem = {};
   const gotFunc = {};
@@ -42,9 +106,9 @@ function extractShardGuestRelPairs(wasm, info) {
     if (imp.module === "env" && imp.kind === "function" && !(imp.name in envImports)) {
       envImports[imp.name] = () => 0;
     } else if (imp.module === "GOT.mem" && imp.kind === "global") {
-      gotMem[imp.name] = new WebAssembly.Global({ value: "i32", mutable: true }, 0);
+      gotMem[imp.name] = new WebAssembly.Global({ value: globalValType, mutable: true }, g0);
     } else if (imp.module === "GOT.func" && imp.kind === "global") {
-      gotFunc[imp.name] = new WebAssembly.Global({ value: "i32", mutable: true }, 0);
+      gotFunc[imp.name] = new WebAssembly.Global({ value: globalValType, mutable: true }, g0);
     }
   }
   const inst = new WebAssembly.Instance(wasm, { env: envImports, "GOT.mem": gotMem, "GOT.func": gotFunc });
@@ -57,11 +121,11 @@ function extractShardGuestRelPairs(wasm, info) {
     if (!name.startsWith("__ppu_blocks_") || !(value instanceof WebAssembly.Global)) continue;
     const indexOf = inst.exports[`__ppu_block_index_${name.slice("__ppu_blocks_".length)}`];
     if (typeof indexOf !== "function") continue;
-    const addr = (1024 + (value.value >>> 0)) >>> 0;
+    const addr = (1024 + Number(value.value)) >>> 0;
     const count = heapWords[addr >>> 2] >>> 0;
     for (let i = 0; i < count; i++) {
       const guestPc = heapWords[(addr >>> 2) + 1 + i] >>> 0;
-      const relIdx = indexOf(i) >>> 0;
+      const relIdx = Number(indexOf(i)) >>> 0;
       if (relIdx < (info.tableSize >>> 0)) {
         pairs.push(guestPc, relIdx);
       }
@@ -245,11 +309,17 @@ export async function createLlvmCompilerPool({
     return `${job.tier}:0x${(job.key >>> 0).toString(16)}:${(job.attr >>> 0).toString(16)}:${policyTag}:${hashPayloadHex(bytes)}${compatSuffix}`;
   };
 
+  const isMemory64 = Boolean(module._rpcs3_web_is_memory64?.());
+  const ptrArg = isMemory64 ? "bigint" : "number";
+  const toPtr = (v) => isMemory64 ? BigInt(v) : (Number(v) >>> 0);
+  const allocBytes = (n) => Number(module._malloc(isMemory64 ? BigInt(n) : n));
+  const freePtr = (p) => { if (p) module._free(toPtr(p)); };
+
   const registerRecompShard = (part, shardSeg0 = 0) => {
     if (!part.bytes?.byteLength || !part.info?.tableSize) return 0;
-    const wasmPtr = module._malloc(part.bytes.byteLength) >>> 0;
+    const wasmPtr = allocBytes(part.bytes.byteLength);
     const pairsBytes = part.pairs.byteLength >>> 0;
-    const pairsPtr = pairsBytes ? (module._malloc(pairsBytes) >>> 0) : 0;
+    const pairsPtr = pairsBytes ? allocBytes(pairsBytes) : 0;
     try {
       heap().set(part.bytes, wasmPtr);
       if (pairsBytes) {
@@ -258,23 +328,23 @@ export async function createLlvmCompilerPool({
       const regCount = module.ccall(
         "rpcs3_web_recomp_register_shard",
         "number",
-        ["number", "number", "number", "number", "number", "number", "number", "number", "number"],
+        [ptrArg, "number", "number", "number", "number", "number", ptrArg, "number", "number"],
         [
-          wasmPtr,
+          toPtr(wasmPtr),
           part.bytes.byteLength,
           part.info.memorySize >>> 0,
           part.info.memoryAlign >>> 0,
           part.info.tableSize >>> 0,
           part.importsTable ? 1 : 0,
-          pairsPtr,
+          toPtr(pairsPtr),
           part.pairs.length >>> 1,
           shardSeg0 >>> 0,
         ],
       ) >>> 0;
       return regCount;
     } finally {
-      if (pairsPtr) module._free(pairsPtr);
-      if (wasmPtr) module._free(wasmPtr);
+      freePtr(pairsPtr);
+      freePtr(wasmPtr);
     }
   };
 
@@ -369,7 +439,7 @@ export async function createLlvmCompilerPool({
         const wasm = new WebAssembly.Module(reply.bytes);
         const info = dylinkInfo(wasm);
         const importsTable = WebAssembly.Module.imports(wasm).some((imp) => imp.kind === "table");
-        const pairs = extractShardGuestRelPairs(wasm, info);
+        const pairs = extractShardGuestRelPairs(wasm, info, reply.bytes);
         parent.completed[job.shardIndex] = {
           bytes: reply.bytes.slice(),
           info,
@@ -446,7 +516,7 @@ export async function createLlvmCompilerPool({
         if (names.length !== 1) throw new Error(`side module exports ${names.length} programs`);
         importsTable = WebAssembly.Module.imports(wasm).some((imported) => imported.kind === "table");
       }
-      const pointer = module._malloc(reply.bytes.length) >>> 0;
+      const pointer = allocBytes(reply.bytes.length);
       heap().set(reply.bytes, pointer);
       finish(job, pointer, reply.bytes.length, info, importsTable);
       tier.compiled += 1;
@@ -605,7 +675,7 @@ export async function createLlvmCompilerPool({
     const wasm = new WebAssembly.Module(bytes);
     const info = dylinkInfo(wasm);
     const importsTable = WebAssembly.Module.imports(wasm).some((imp) => imp.kind === "table");
-    const relPairs = extractShardGuestRelPairs(wasm, info);
+    const relPairs = extractShardGuestRelPairs(wasm, info, bytes);
     entry = { wasm, bytes, info, importsTable, relPairs };
     firmwarePartCache.set(partFile, entry);
     return entry;
@@ -744,7 +814,7 @@ export async function createLlvmCompilerPool({
       if (!spursLink) module.ccall("rpcs3_web_recomp_slot_finish", null, ["number"], [1]);
     } catch (err) {
       if (prebuiltOnly) {
-        failPrebuilt(`PPU prebuilt link failed for '${name}': ${err}`);
+        failPrebuilt(`PPU prebuilt link failed for '${name}': ${err?.stack || err}`);
         return;
       }
       log(`FIRMWARE-WASM link fallback to live recomp for '${name}': ${err}`);
@@ -766,13 +836,13 @@ export async function createLlvmCompilerPool({
   const pump = () => {
     if ((autoRecomp || prebuiltOnly) && typeof module._rpcs3_web_recomp_poll === "function") {
       if (module._rpcs3_web_recomp_poll() >= 0) {
-        const ptr = module._rpcs3_web_recomp_slot_data() >>> 0;
-        const sz = module._rpcs3_web_recomp_slot_size() >>> 0;
+        const ptr = Number(module._rpcs3_web_recomp_slot_data());
+        const sz = Number(module._rpcs3_web_recomp_slot_size());
         const name = module.ccall("rpcs3_web_recomp_slot_name", "string", [], []) || "module";
         const sha1 = module.ccall("rpcs3_web_recomp_slot_sha1", "string", [], []) || "0";
-        const seg0 = module._rpcs3_web_recomp_slot_seg0() >>> 0;
+        const seg0 = Number(module._rpcs3_web_recomp_slot_seg0()) >>> 0;
         const isFirmware = typeof module._rpcs3_web_recomp_slot_is_firmware === "function"
-          ? (module._rpcs3_web_recomp_slot_is_firmware() >>> 0)
+          ? (Number(module._rpcs3_web_recomp_slot_is_firmware()) >>> 0)
           : 0;
       // Bump the namespace when the compiler artifact format or lowering changes
       // independently of the runtime policy exposed through ppuPolicyTag.
@@ -861,8 +931,8 @@ export async function createLlvmCompilerPool({
       for (;;) {
         const slot = module._rpcs3_web_spu_llvm_poll();
         if (slot < 0) break;
-        const pointer = module._rpcs3_web_spu_llvm_slot_ls(slot) >>> 0;
-        const pc = module._rpcs3_web_spu_llvm_slot_pc(slot) >>> 0;
+        const pointer = Number(module._rpcs3_web_spu_llvm_slot_ls(slot));
+        const pc = Number(module._rpcs3_web_spu_llvm_slot_pc(slot)) >>> 0;
         const lsSlice = heap().slice(pointer, pointer + 262144);
         const payload = lsSlice.buffer;
         try {
@@ -881,10 +951,10 @@ export async function createLlvmCompilerPool({
       for (;;) {
         const slot = module._rpcs3_web_ppu_llvm_poll();
         if (slot < 0) break;
-        const pointer = module._rpcs3_web_ppu_llvm_slot_code(slot) >>> 0;
-        const size = module._rpcs3_web_ppu_llvm_slot_size(slot) >>> 0;
-        const addr = module._rpcs3_web_ppu_llvm_slot_addr(slot) >>> 0;
-        const attr = module._rpcs3_web_ppu_llvm_slot_attr(slot) >>> 0;
+        const pointer = Number(module._rpcs3_web_ppu_llvm_slot_code(slot));
+        const size = Number(module._rpcs3_web_ppu_llvm_slot_size(slot)) >>> 0;
+        const addr = Number(module._rpcs3_web_ppu_llvm_slot_addr(slot)) >>> 0;
+        const attr = Number(module._rpcs3_web_ppu_llvm_slot_attr(slot)) >>> 0;
         const payload = heap().slice(pointer, pointer + size).buffer;
         state.ppu.requested += 1;
         state.queue.push({ id: state.ppu.requested, tier: "ppu", slot, key: addr, attr, payload });

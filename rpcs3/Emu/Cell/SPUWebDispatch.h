@@ -97,6 +97,13 @@ namespace spu_web
 			static_assert(offsetof(verified_dispatch_cache, entry_sigs) - offsetof(verified_dispatch_cache, direct_targets) == 0xc0000);
 			static_assert(offsetof(verified_dispatch_cache, ls_cache) - offsetof(verified_dispatch_cache, direct_targets) == 0x140000);
 			static_assert(offsetof(verified_dispatch_cache, fallback_candidates) - offsetof(verified_dispatch_cache, direct_targets) == 0x160000);
+#elif defined(__wasm64__)
+			static_assert(sizeof(entry) == 16 && offsetof(entry, candidate) == 8);
+			static_assert(sizeof(ls_entry) == 24 && offsetof(ls_entry, generation) == 8 && offsetof(ls_entry, candidate) == 16 && offsetof(ls_entry, word) == 18);
+			static_assert(offsetof(verified_dispatch_cache, entries) - offsetof(verified_dispatch_cache, direct_targets) == 0x40000);
+			static_assert(offsetof(verified_dispatch_cache, entry_sigs) - offsetof(verified_dispatch_cache, direct_targets) == 0x140000);
+			static_assert(offsetof(verified_dispatch_cache, ls_cache) - offsetof(verified_dispatch_cache, direct_targets) == 0x1c0000);
+			static_assert(offsetof(verified_dispatch_cache, fallback_candidates) - offsetof(verified_dispatch_cache, direct_targets) == 0x1f0000);
 #endif
 			return entries.data();
 		}

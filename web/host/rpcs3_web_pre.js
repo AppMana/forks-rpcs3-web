@@ -10,12 +10,29 @@
 // A worker may populate layouts out of order (an SPU thread can run on a worker that never ran a
 // PPU thread), so the gap below a layout is grown with null entries and filled if its own load
 // is populated later.
+function rpcs3TableLen(table) {
+  return Number(table.length);
+}
+
+function rpcs3TableIdx(table, index) {
+  return typeof table.length === "bigint" ? BigInt(index) : index;
+}
+
+function rpcs3TableGrow(table, delta, value) {
+  const n = typeof table.length === "bigint" ? BigInt(delta) : delta;
+  return value === undefined ? table.grow(n) : table.grow(n, value);
+}
+
 function rpcs3ReserveAotTable(table, load) {
-  if (table.length < load.tableBase) table.grow(load.tableBase - table.length);
-  if (table.length === load.tableBase) {
-    table.grow(load.tableSize);
-  } else if (table.length < load.tableBase + load.tableSize) {
-    throw new Error(`function table has ${table.length} entries; the layout expects ${load.tableBase}+${load.tableSize}`);
+  let len = rpcs3TableLen(table);
+  if (len < load.tableBase) {
+    rpcs3TableGrow(table, load.tableBase - len);
+    len = rpcs3TableLen(table);
+  }
+  if (len === load.tableBase) {
+    rpcs3TableGrow(table, load.tableSize);
+  } else if (len < load.tableBase + load.tableSize) {
+    throw new Error(`function table has ${len} entries; the layout expects ${load.tableBase}+${load.tableSize}`);
   }
 }
 
@@ -23,18 +40,24 @@ Module["rpcs3PopulatePpuAot"] = (load) => {
   const table = wasmExports["__indirect_function_table"];
   if (!(table instanceof WebAssembly.Table)) throw new Error("the runtime did not export its function table");
   rpcs3ReserveAotTable(table, load);
+  const ptrType = wasmExports["rpcs3_web_is_memory64"]?.() ? "i64" : "i32";
+  const toPtr = (v) => ptrType === "i64" ? BigInt(v) : (v >>> 0);
   const result = { parts: [] };
   for (const part of load.parts) {
     const guestPages = {};
     const env = {
       memory: wasmMemory,
       __indirect_function_table: table,
-      __memory_base: new WebAssembly.Global({ value: "i32", mutable: false }, part.memoryBase),
-      __table_base: new WebAssembly.Global({ value: "i32", mutable: false }, part.elemBase),
+      __memory_base: new WebAssembly.Global({ value: ptrType, mutable: false }, toPtr(part.memoryBase)),
+      __table_base: new WebAssembly.Global({ value: ptrType, mutable: false }, toPtr(part.elemBase)),
     };
-    const ptrType = wasmExports["rpcs3_web_is_memory64"]?.() ? "i64" : "i32";
-    const toPtr = (v) => ptrType === "i64" ? BigInt(v) : (v >>> 0);
     for (const imported of WebAssembly.Module.imports(part.module)) {
+      if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_guest_flat_base") {
+        const address = wasmExports["rpcs3_web_guest_flat_base_address"]?.();
+        if (!address) throw new Error("PPU module requires __rpcs3_guest_flat_base from the runtime");
+        guestPages.__rpcs3_guest_flat_base = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(address));
+        continue;
+      }
       if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_store_metadata") {
         const address = wasmExports["rpcs3_web_vm_store_metadata_address"]?.();
         if (!address) throw new Error("PPU module requires inline guest-store metadata from the runtime");
@@ -56,7 +79,7 @@ Module["rpcs3PopulatePpuAot"] = (load) => {
       if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_page_versions") {
         const address = wasmExports["rpcs3_web_versions_address"]?.();
         if (!address) throw new Error("PPU module requires a page version table from the runtime");
-        guestPages.__rpcs3_web_page_versions = new WebAssembly.Global({ value: "i32", mutable: true }, address);
+        guestPages.__rpcs3_web_page_versions = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(address));
         continue;
       }
       if (imported.module !== "env") throw new Error(`unsupported import ${imported.module}.${imported.name}`);
@@ -251,16 +274,19 @@ function rpcs3SpuHotSyncImpl() {
   let placed = self.__rpcs3SpuHotPlaced >>> 0;
   if (placed >= count) return self.__rpcs3SpuHotMaxIndex >>> 0;
   const table = wasmExports["__indirect_function_table"];
-  const info = self.__rpcs3SpuHotInfo ??= wasmExports["malloc"](32) >>> 0;
+  const is64 = Boolean(wasmExports["rpcs3_web_is_memory64"]?.());
+  const info = self.__rpcs3SpuHotInfo ??= Number(wasmExports["malloc"](is64 ? 32n : 32));
+  const infoArg = is64 ? BigInt(info) : (info >>> 0);
   let maxIndex = self.__rpcs3SpuHotMaxIndex >>> 0;
   for (; placed < count; placed++) {
-    wasmExports["rpcs3_web_spu_hot_info"](placed, info);
+    wasmExports["rpcs3_web_spu_hot_info"](placed, infoArg);
     const [kind, index, pointer, size, elemBase, tableSize, memoryBase, importsTable] = new Uint32Array(wasmMemory.buffer, info, 8);
     const bytes = new Uint8Array(wasmMemory.buffer, pointer, size).slice();
     const module = new WebAssembly.Module(bytes);
     const need = kind === 1 ? Math.max(index + 1, elemBase + tableSize) : index + 1;
-    if (table.length < need) table.grow(Math.max(need - table.length, 256));
-    table.set(index, kind === 1 ? rpcs3InstantiateSpuSide(module, elemBase, memoryBase, importsTable, table) : rpcs3InstantiateSpuHot(module));
+    const curLen = rpcs3TableLen(table);
+    if (curLen < need) rpcs3TableGrow(table, Math.max(need - curLen, 256));
+    table.set(rpcs3TableIdx(table, index), kind === 1 ? rpcs3InstantiateSpuSide(module, elemBase, memoryBase, importsTable, table) : rpcs3InstantiateSpuHot(module));
     if (index > maxIndex) maxIndex = index;
     if ((self.__rpcs3SpuHotLogged = (self.__rpcs3SpuHotLogged | 0) + 1) <= 40) console.log(`[rpcs3 spu hot] worker placed entry ${placed} at table index ${index} (table length ${table.length}, ${size} bytes)`);
   }
@@ -306,15 +332,21 @@ const rpcs3PpuMathFallbacks = Object.freeze({
 function rpcs3InstantiatePpuSide(module, elemBase, memoryBase, importsTable, table) {
   const guestPages = {};
   const gotFunc = {};
-  const env = {
-    memory: wasmMemory,
-    __memory_base: new WebAssembly.Global({ value: "i32", mutable: false }, memoryBase),
-    __table_base: new WebAssembly.Global({ value: "i32", mutable: false }, elemBase),
-  };
-  if (importsTable) env.__indirect_function_table = table;
   const ptrType = wasmExports["rpcs3_web_is_memory64"]?.() ? "i64" : "i32";
   const toPtr = (v) => ptrType === "i64" ? BigInt(v) : (v >>> 0);
+  const env = {
+    memory: wasmMemory,
+    __memory_base: new WebAssembly.Global({ value: ptrType, mutable: false }, toPtr(memoryBase)),
+    __table_base: new WebAssembly.Global({ value: ptrType, mutable: false }, toPtr(elemBase)),
+  };
+  if (importsTable) env.__indirect_function_table = table;
   for (const imported of WebAssembly.Module.imports(module)) {
+    if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_guest_flat_base") {
+      const address = wasmExports["rpcs3_web_guest_flat_base_address"]?.();
+      if (!address) throw new Error("PPU module requires __rpcs3_guest_flat_base from the runtime");
+      guestPages.__rpcs3_guest_flat_base = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(address));
+      continue;
+    }
     if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_store_metadata") {
       const address = wasmExports["rpcs3_web_vm_store_metadata_address"]?.();
       if (!address) throw new Error("PPU module requires inline guest-store metadata from the runtime");
@@ -344,7 +376,7 @@ function rpcs3InstantiatePpuSide(module, elemBase, memoryBase, importsTable, tab
       continue;
     }
     if (imported.module === "GOT.func" && imported.kind === "global") {
-      gotFunc[imported.name] = new WebAssembly.Global({ value: "i32", mutable: true }, 0);
+      gotFunc[imported.name] = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(0));
       continue;
     }
     if (imported.module !== "env") throw new Error(`unsupported PPU side-module import ${imported.module}.${imported.name}`);
@@ -391,14 +423,19 @@ function rpcs3ReserveHotRegion(table) {
   const base = wasmExports["rpcs3_web_hot_table_base"]() >>> 0;
   const limit = wasmExports["rpcs3_web_hot_table_limit"]() >>> 0;
   if (!base) { self.__rpcs3HotRegionReserved = false; return; }
-  if (self.__rpcs3HotRegionReserved && table.length >= limit) return;
+  let len = rpcs3TableLen(table);
+  if (self.__rpcs3HotRegionReserved && len >= limit) return;
   self.__rpcs3HotRegionReserved = true;
   const unplaced = wasmExports["rpcs3_web_ppu_direct_unplaced"];
-  if (table.length < base) table.grow(base - table.length);
-  const existingLimit = Math.min(table.length, limit);
-  if (table.length < limit) table.grow(limit - table.length, unplaced);
+  if (len < base) {
+    rpcs3TableGrow(table, base - len);
+    len = rpcs3TableLen(table);
+  }
+  const existingLimit = Math.min(len, limit);
+  if (len < limit) rpcs3TableGrow(table, limit - len, unplaced);
   for (let index = base; index < existingLimit; index++) {
-    if (table.get(index) === null) table.set(index, unplaced);
+    const ti = rpcs3TableIdx(table, index);
+    if (table.get(ti) === null) table.set(ti, unplaced);
   }
 }
 // Called from the PPU thread (C++) on this worker; returns the highest function table index it holds
@@ -409,19 +446,22 @@ function rpcs3PpuHotSyncImpl() {
   const placedSet = self.__rpcs3PlacedEntries ??= new Set();
   let placed = self.__rpcs3PpuHotPlaced >>> 0;
   if (placed >= count) return self.__rpcs3PpuHotMaxIndex >>> 0;
-  const info = self.__rpcs3PpuHotInfo ??= wasmExports["malloc"](32) >>> 0;
+  const is64 = Boolean(wasmExports["rpcs3_web_is_memory64"]?.());
+  const info = self.__rpcs3PpuHotInfo ??= Number(wasmExports["malloc"](is64 ? 32n : 32));
+  const infoArg = is64 ? BigInt(info) : (info >>> 0);
   let maxIndex = self.__rpcs3PpuHotMaxIndex >>> 0;
   for (; placed < count; placed++) {
     try {
-      wasmExports["rpcs3_web_ppu_hot_info"](placed, info);
+      wasmExports["rpcs3_web_ppu_hot_info"](placed, infoArg);
       const [index, pointer, size, elemBase, tableSize, memoryBase, importsTable] = new Uint32Array(wasmMemory.buffer, info, 7);
       const module = self.__rpcs3SharedHotModules?.get(placed)
         ?? new WebAssembly.Module(new Uint8Array(wasmMemory.buffer, pointer, size).slice());
       const need = Math.max(index ? index + 1 : 0, elemBase + tableSize);
-      if (table.length < need) table.grow(need - table.length);
+      const curLen = rpcs3TableLen(table);
+      if (curLen < need) rpcs3TableGrow(table, need - curLen);
       const instantiated = rpcs3InstantiatePpuSide(module, elemBase, memoryBase, importsTable, table);
       if (index) {
-        table.set(index, instantiated);
+        table.set(rpcs3TableIdx(table, index), instantiated);
         if (index > maxIndex) maxIndex = index;
       } else if (elemBase + tableSize > 0) {
         const shardMax = (elemBase + tableSize - 1) >>> 0;
@@ -442,23 +482,26 @@ function rpcs3PpuHotEnsureImpl(targetIndex, outSpanPtr) {
   const table = wasmExports["__indirect_function_table"];
   rpcs3ReserveHotRegion(table);
   const unplaced = wasmExports["rpcs3_web_ppu_direct_unplaced"];
-  const info = self.__rpcs3PpuHotInfo ??= wasmExports["malloc"](32) >>> 0;
-  const found = wasmExports["rpcs3_web_ppu_hot_find_entry"](targetIndex >>> 0, info) >>> 0;
+  const is64 = Boolean(wasmExports["rpcs3_web_is_memory64"]?.());
+  const info = self.__rpcs3PpuHotInfo ??= Number(wasmExports["malloc"](is64 ? 32n : 32));
+  const infoArg = is64 ? BigInt(info) : (info >>> 0);
+  const found = wasmExports["rpcs3_web_ppu_hot_find_entry"](targetIndex >>> 0, infoArg) >>> 0;
   if (!found) return 0;
   const [index, pointer, size, elemBase, tableSize, memoryBase, importsTable, entryIdx] = new Uint32Array(wasmMemory.buffer, info, 8);
   const placedSet = self.__rpcs3PlacedEntries ??= new Set();
   // A sync can place a whole-module shard without visiting Ensure. Conversely, a
   // table slot can still be the unplaced stub after bookkeeping was initialized,
   // so the actual function-table entry is the authority before dispatch uses it.
-  if (!placedSet.has(entryIdx) || targetIndex >= table.length || table.get(targetIndex) === unplaced) {
+  if (!placedSet.has(entryIdx) || targetIndex >= rpcs3TableLen(table) || table.get(rpcs3TableIdx(table, targetIndex)) === unplaced) {
     try {
       const module = self.__rpcs3SharedHotModules?.get(entryIdx)
         ?? new WebAssembly.Module(new Uint8Array(wasmMemory.buffer, pointer, size).slice());
       const need = Math.max(index ? index + 1 : 0, elemBase + tableSize);
-      if (table.length < need) table.grow(need - table.length);
+      const curLen = rpcs3TableLen(table);
+      if (curLen < need) rpcs3TableGrow(table, need - curLen);
       const instantiated = rpcs3InstantiatePpuSide(module, elemBase, memoryBase, importsTable, table);
       if (index) {
-        table.set(index, instantiated);
+        table.set(rpcs3TableIdx(table, index), instantiated);
       }
       placedSet.add(entryIdx);
       self.__rpcs3PpuHotPlaced = placedSet.size;
@@ -470,12 +513,12 @@ function rpcs3PpuHotEnsureImpl(targetIndex, outSpanPtr) {
       throw err;
     }
   }
-  if (targetIndex >= table.length || table.get(targetIndex) === unplaced) {
+  if (targetIndex >= rpcs3TableLen(table) || table.get(rpcs3TableIdx(table, targetIndex)) === unplaced) {
     placedSet.delete(entryIdx);
     return 0;
   }
   if (outSpanPtr) {
-    const outWords = new Uint32Array(wasmMemory.buffer, outSpanPtr >>> 0, 2);
+    const outWords = new Uint32Array(wasmMemory.buffer, Number(outSpanPtr), 2);
     outWords[0] = elemBase >>> 0;
     outWords[1] = (index ? (index + 1) : (elemBase + tableSize)) >>> 0;
   }
@@ -494,7 +537,7 @@ Module["rpcs3ShareHotModule"] = (slot, wasmMod) => {
 // function table index even when no pre-baked SPU AOT bundle is loaded.
 Module["rpcs3InstallHotTable"] = (ppuLoad, spuLoad) => {
   const table = wasmExports["__indirect_function_table"];
-  let base = table.length;
+  let base = rpcs3TableLen(table);
   for (const load of [ppuLoad, spuLoad]) {
     if (load) base = Math.max(base, (load.tableBase >>> 0) + (load.tableSize >>> 0));
   }
@@ -505,7 +548,8 @@ Module["rpcs3InstallHotTable"] = (ppuLoad, spuLoad) => {
   if (!spuBase) {
     spuBase = base;
     base = (spuBase + 4096) >>> 0;
-    if (table.length < base) table.grow(base - table.length);
+    const curLen = rpcs3TableLen(table);
+    if (curLen < base) rpcs3TableGrow(table, base - curLen);
     Module["ccall"]("rpcs3_web_spu_set_hot_table_base", null, ["number"], [spuBase]);
   } else {
     base = Math.max(base, (spuBase + 4096) >>> 0);

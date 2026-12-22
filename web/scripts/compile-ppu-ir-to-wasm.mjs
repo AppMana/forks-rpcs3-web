@@ -123,6 +123,7 @@ try {
   }));
 
   if (staticLib) {
+    rmSync(output, { force: true });
     const arArgs = ["rcs", output, ...objects];
     const responseFile = join(scratch, "ar.rsp");
     const quote = (argument) => '"' + argument.replaceAll("\\", "\\\\").replaceAll('"', '\\"') + '"';

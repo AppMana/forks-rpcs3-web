@@ -259,6 +259,10 @@ extern bool ppu_stdcx(ppu_thread& ppu, u32 addr, u64 reg_value);
 #define RPCS3_SPU_WASM_ABI_ASSERT(name, offset) static_assert(__builtin_offsetof(spu_thread, name) == offset);
 RPCS3_SPU_WASM_ABI_FIELDS(RPCS3_SPU_WASM_ABI_ASSERT)
 #undef RPCS3_SPU_WASM_ABI_ASSERT
+#elif defined(RPCS3_WEB) && defined(__wasm64__)
+#define RPCS3_SPU_WASM_ABI_ASSERT(name, offset) static_assert(__builtin_offsetof(spu_thread, name) == offset);
+RPCS3_SPU_WASM64_ABI_FIELDS(RPCS3_SPU_WASM_ABI_ASSERT)
+#undef RPCS3_SPU_WASM_ABI_ASSERT
 #endif
 
 // The desktop frontend owns these input-profile globals. The browser host is
@@ -2081,6 +2085,15 @@ extern "C"
 	{
 #ifdef RPCS3_WEB_MEMORY64
 		return 1;
+#else
+		return 0;
+#endif
+	}
+
+	EMSCRIPTEN_KEEPALIVE uintptr_t rpcs3_web_guest_flat_base_address()
+	{
+#ifdef RPCS3_WEB_MEMORY64
+		return reinterpret_cast<uintptr_t>(&vm::g_web_flat_guest_base);
 #else
 		return 0;
 #endif

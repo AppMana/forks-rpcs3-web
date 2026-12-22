@@ -425,9 +425,11 @@ namespace wasm_codegen
 				auto* lle_miss = llvm::BasicBlock::Create(ctx, "lle_m", &function);
 
 				auto* hi = ir.CreateLShr(tpc, ir.getInt32(16));
-				auto* p_gep = ir.CreateGEP(i32_ty, function.getArg(0), hi);
-				auto* page = ir.CreateAlignedLoad(i32_ty, p_gep, llvm::Align(4));
-				ir.CreateCondBr(ir.CreateICmpNE(page, ir.getInt32(0)), lle_l2, lle_miss);
+				const bool is64 = module.getTargetTriple().isArch64Bit();
+				auto* dir_ty = is64 ? i64_ty : i32_ty;
+				auto* p_gep = ir.CreateGEP(dir_ty, function.getArg(0), hi);
+				auto* page = ir.CreateAlignedLoad(dir_ty, p_gep, llvm::Align(is64 ? 8 : 4));
+				ir.CreateCondBr(ir.CreateICmpNE(page, llvm::ConstantInt::get(dir_ty, 0)), lle_l2, lle_miss);
 				term->eraseFromParent();
 
 				llvm::IRBuilder<> irl2(lle_l2);
@@ -445,7 +447,7 @@ namespace wasm_codegen
 				llvm::IRBuilder<> irlc(lle_c);
 				auto* gep_cia_hit = irlc.CreateInBoundsGEP(context_ty, function.getArg(1), {irlc.getInt32(0), irlc.getInt32(166)});
 				irlc.CreateAlignedStore(tpc, gep_cia_hit, llvm::Align(4));
-				auto* lle_seg0_base = irlc.CreateGEP(irlc.getInt8Ty(), function.getArg(0), irlc.getInt32(0x40000));
+				auto* lle_seg0_base = irlc.CreateGEP(irlc.getInt8Ty(), function.getArg(0), irlc.getInt32(is64 ? 0x80000 : 0x40000));
 				auto* lle_seg0_gep = irlc.CreateGEP(i32_ty, lle_seg0_base, hi);
 				auto* lle_next_seg0 = irlc.CreateZExt(irlc.CreateAlignedLoad(i32_ty, lle_seg0_gep, llvm::Align(4)), i64_ty);
 				auto* fn_ptr = irlc.CreateIntToPtr(fn_idx, ptr_ty);
@@ -675,9 +677,11 @@ namespace wasm_codegen
 
 			llvm::IRBuilder<> ir1(lookup1_bb);
 			auto* hi = ir1.CreateLShr(ret_pc, ir1.getInt32(16));
-			auto* p_gep = ir1.CreateGEP(i32_ty, function.getArg(0), hi);
-			auto* page = ir1.CreateAlignedLoad(i32_ty, p_gep, llvm::Align(4));
-			ir1.CreateCondBr(ir1.CreateICmpNE(page, ir1.getInt32(0)), lookup2_bb, unwind_bb);
+			const bool is64 = module.getTargetTriple().isArch64Bit();
+			auto* dir_ty = is64 ? i64_ty : i32_ty;
+			auto* p_gep = ir1.CreateGEP(dir_ty, function.getArg(0), hi);
+			auto* page = ir1.CreateAlignedLoad(dir_ty, p_gep, llvm::Align(is64 ? 8 : 4));
+			ir1.CreateCondBr(ir1.CreateICmpNE(page, llvm::ConstantInt::get(dir_ty, 0)), lookup2_bb, unwind_bb);
 
 			llvm::IRBuilder<> ir2(lookup2_bb);
 			auto* lo = ir2.CreateAnd(ret_pc, ir2.getInt32(65535));
@@ -700,7 +704,7 @@ namespace wasm_codegen
 			auto* r1_after = irc.CreateAlignedLoad(i64_ty, gep1, llvm::Align(8), "hle_r1");
 			auto* gep2 = irc.CreateInBoundsGEP(context_ty, function.getArg(1), {irc.getInt32(0), irc.getInt32(5)});
 			auto* r2_after = irc.CreateAlignedLoad(i64_ty, gep2, llvm::Align(8), "hle_r2");
-			auto* cont_seg0_base = irc.CreateGEP(irc.getInt8Ty(), function.getArg(0), irc.getInt32(0x40000));
+			auto* cont_seg0_base = irc.CreateGEP(irc.getInt8Ty(), function.getArg(0), irc.getInt32(is64 ? 0x80000 : 0x40000));
 			auto* cont_seg0_gep = irc.CreateGEP(i32_ty, cont_seg0_base, hi);
 			auto* cont_next_seg0 = irc.CreateZExt(irc.CreateAlignedLoad(i32_ty, cont_seg0_gep, llvm::Align(4)), i64_ty);
 			auto* fn_ptr = irc.CreateIntToPtr(fn_idx, ptr_ty);
@@ -990,9 +994,11 @@ namespace wasm_codegen
 
 				llvm::IRBuilder<> ir1(lookup1_bb);
 				auto* sc_hi = ir1.CreateLShr(expected_next_cia, ir1.getInt32(16));
-				auto* p_gep = ir1.CreateGEP(ir1.getInt32Ty(), function.getArg(0), sc_hi);
-				auto* page = ir1.CreateAlignedLoad(ir1.getInt32Ty(), p_gep, llvm::Align(4));
-				ir1.CreateCondBr(ir1.CreateICmpNE(page, ir1.getInt32(0)), lookup2_bb, unwind_bb);
+				const bool sc_is64 = module.getTargetTriple().isArch64Bit();
+				auto* sc_dir_ty = sc_is64 ? llvm::Type::getInt64Ty(ctx) : ir1.getInt32Ty();
+				auto* p_gep = ir1.CreateGEP(sc_dir_ty, function.getArg(0), sc_hi);
+				auto* page = ir1.CreateAlignedLoad(sc_dir_ty, p_gep, llvm::Align(sc_is64 ? 8 : 4));
+				ir1.CreateCondBr(ir1.CreateICmpNE(page, llvm::ConstantInt::get(sc_dir_ty, 0)), lookup2_bb, unwind_bb);
 
 				llvm::IRBuilder<> ir2(lookup2_bb);
 				auto* page_ptr = ir2.CreateIntToPtr(page, ptr_ty);

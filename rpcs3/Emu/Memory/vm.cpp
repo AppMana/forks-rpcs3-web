@@ -314,7 +314,7 @@ namespace vm
 		{
 			const u32 guest_page = (addr + offset) >> 12;
 			u8* host_page = host_ptr + offset;
-			const u32 host_page_index = reinterpret_cast<uptr>(host_page) >> 12;
+			const uptr host_page_index = reinterpret_cast<uptr>(host_page) >> 12;
 
 			ensure(!g_web_pages[guest_page] || g_web_pages[guest_page] == host_page);
 			if (!g_web_pages[guest_page])
@@ -327,7 +327,7 @@ namespace vm
 
 			// Shared guest aliases can point at the same backing. Keep the first
 			// address as the canonical reverse translation.
-			if (!g_web_reverse_pages[host_page_index])
+			if (host_page_index < g_web_reverse_pages.size() && !g_web_reverse_pages[host_page_index])
 			{
 				g_web_reverse_pages[host_page_index] = guest_page + 1;
 			}
@@ -352,9 +352,9 @@ namespace vm
 
 			g_web_mapped_pages--;
 			g_web_page_versions[guest_page].fetch_add(1, std::memory_order_relaxed);
-			const u32 host_page_index = reinterpret_cast<uptr>(host_page) >> 12;
+			const uptr host_page_index = reinterpret_cast<uptr>(host_page) >> 12;
 
-			if (g_web_reverse_pages[host_page_index] == guest_page + 1)
+			if (host_page_index < g_web_reverse_pages.size() && g_web_reverse_pages[host_page_index] == guest_page + 1)
 			{
 				g_web_reverse_pages[host_page_index] = 0;
 			}

@@ -395,11 +395,29 @@ namespace vm
 	{
 #ifdef RPCS3_WEB
 		const uptr ptr = reinterpret_cast<uptr>(real_ptr);
-		const u32 page = g_web_reverse_pages[ptr >> 12];
-
-		if (page)
+#ifdef RPCS3_WEB_MEMORY64
+		if (g_web_flat_guest_base)
 		{
-			return {vm::addr_t{static_cast<u32>(((page - 1) << 12) | (ptr & 0xfff))}, true};
+			const uptr base = reinterpret_cast<uptr>(g_web_flat_guest_base);
+			if (ptr >= base && ptr - base < 0x100000000ULL)
+			{
+				const u32 guest_addr = static_cast<u32>(ptr - base);
+				if (g_web_pages[guest_addr >> 12] == reinterpret_cast<const u8*>(ptr & ~uptr{0xfff}))
+				{
+					return {vm::addr_t{guest_addr}, true};
+				}
+			}
+		}
+#endif
+		const uptr host_page_index = ptr >> 12;
+		if (host_page_index < g_web_reverse_pages.size())
+		{
+			const u32 page = g_web_reverse_pages[host_page_index];
+
+			if (page)
+			{
+				return {vm::addr_t{static_cast<u32>(((page - 1) << 12) | (ptr & 0xfff))}, true};
+			}
 		}
 
 		return {};

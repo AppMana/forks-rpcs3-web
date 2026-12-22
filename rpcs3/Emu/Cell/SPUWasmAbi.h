@@ -45,3 +45,45 @@ unsigned spu_llvm_guarded_shuffle_count() noexcept;
 	X(last_getllar_lsa, 3820) \
 	X(stack_mirror, 3936) \
 	X(unsavable, 266128)
+
+#define RPCS3_SPU_WASM64_ABI_FIELDS(X) \
+	X(block_hash, 8) \
+	X(state, 20) \
+	X(pc, 24) \
+	X(memory_base_addr, 40) \
+	X(memory_sudo_addr, 48) \
+	X(reserv_base_addr, 56) \
+	X(gpr, 64) \
+	X(ch_mfc_cmd, 2128) \
+	X(mfc_queue, 2144) \
+	X(mfc_size, 2400) \
+	X(mfc_barrier, 2404) \
+	X(mfc_fence, 2408) \
+	X(rtime, 2464) \
+	X(rdata, 2496) \
+	X(raddr, 2624) \
+	X(srr0, 2648) \
+	X(ch_tag_upd, 2652) \
+	X(ch_tag_mask, 2656) \
+	X(ch_tag_stat, 2672) \
+	X(ch_stall_mask, 2688) \
+	X(ch_stall_stat, 2704) \
+	X(ch_atomic_stat, 2720) \
+	X(ch_in_mbox, 2736) \
+	X(ch_out_mbox, 2768) \
+	X(ch_out_intr_mbox, 2784) \
+	X(ch_snr1, 2816) \
+	X(ch_snr2, 2832) \
+	X(ch_events, 2848) \
+	X(interrupts_enabled, 2856) \
+	X(ch_dec_start_timestamp, 2864) \
+	X(ch_dec_value, 2872) \
+	X(is_dec_frozen, 2876) \
+	X(thread_type, 4036) \
+	X(block_counter, 4136) \
+	X(block_failure, 4152) \
+	X(hv_ctx, 4160) \
+	X(last_faddr, 4320) \
+	X(last_getllar_lsa, 4364) \
+	X(stack_mirror, 4496) \
+	X(unsavable, 266688)

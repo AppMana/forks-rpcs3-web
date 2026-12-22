@@ -219,14 +219,24 @@ if (staticLib) {
     symIndex.set(e.symbol, canonicalIndex.get(e.canonical));
   }
   const overlays = [...(overlayCatalog ? JSON.parse(readFileSync(overlayCatalog, "utf8")) : []), ...(baseManifest?.overlays ?? [])];
-  lines.push("uint32_t rpcs3_web_register_static_spu_blocks() {");
-  lines.push("  static const uint32_t k_pairs[] = {");
-  for (let i = 0; i < entries.length; i += 2) {
-    lines.push(`    ${entries.slice(i, i + 2).map((e) => `0x${e.pc.toString(16)}u, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&spu_static_fn_${canonicalIndex.get(e.canonical)}))`).join(", ")},`);
+  const chunkSize = 8192;
+  const numChunks = Math.ceil(entries.length / chunkSize);
+  for (let c = 0; c < numChunks; ++c) {
+    const slice = entries.slice(c * chunkSize, (c + 1) * chunkSize);
+    lines.push(`static __attribute__((noinline)) void rpcs3_register_spu_chunk_${c}() {`);
+    lines.push(`  static const uint32_t k_pairs[] = {`);
+    for (let i = 0; i < slice.length; i += 2) {
+      lines.push(`    ${slice.slice(i, i + 2).map((e) => `0x${e.pc.toString(16)}u, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&spu_static_fn_${canonicalIndex.get(e.canonical)}))`).join(", ")},`);
+    }
+    lines.push("  };");
+    lines.push(`  spu_web_aot_register(k_pairs, ${slice.length}u);`);
+    lines.push("}");
   }
-  lines.push("  };");
+  lines.push("uint32_t rpcs3_web_register_static_spu_blocks() {");
   lines.push(`  constexpr uint32_t k_count = ${entries.length}u;`);
-  lines.push("  spu_web_aot_register(k_pairs, k_count);");
+  for (let c = 0; c < numChunks; ++c) {
+    lines.push(`  rpcs3_register_spu_chunk_${c}();`);
+  }
   for (let oi = 0; oi < overlays.length; ++oi) {
     const ov = overlays[oi];
     const validEntries = (ov.entries ?? []).filter(([, opcode, name]) => symIndex.has(name) && opcode);

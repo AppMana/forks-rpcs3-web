@@ -642,8 +642,12 @@ EM_JS(void, rpcs3_web_direct_present, (u32 frame, WGPUDevice device, WGPUTexture
 // "slots=..;dims=..;constants=N;inputs=..\n<WGSL>" or "error\n<message>".
 EM_JS(char*, rpcs3_web_direct_translate, (const u8* vp, u32 vp_len, u32 vp_entry, u32 vp_ctrl, u32 vp_mask,
 	const u8* fp, u32 fp_len, u32 fp_ctrl, const u32* tex_dims, const char* swizzles, u32 target_count, u32 alpha_func, u32 color_output_map), {
+	const retPtr = (s) => {
+		const p = stringToNewUTF8(s);
+		return typeof wasmExports["rpcs3_web_is_memory64"] === "function" && wasmExports["rpcs3_web_is_memory64"]() ? BigInt(p) : p;
+	};
 	const translator = self.__rpcs3Translator;
-	if (!translator) return stringToNewUTF8("error\nthe RSX worker has no WGSL translator");
+	if (!translator) return retPtr("error\nthe RSX worker has no WGSL translator");
 	try {
 		const textures = [];
 		for (let slot = 0; slot < 16; slot += 1) {
@@ -672,9 +676,9 @@ EM_JS(char*, rpcs3_web_direct_translate, (const u8* vp, u32 vp_len, u32 vp_entry
 		});
 		const header = "slots=" + result.textureSlots.join(",") + ";dims=" + result.textureSlots.map((slot) => result.textureDimensions[slot]).join(",")
 			+ ";constants=" + result.constantCount + ";vconstants=" + (result.vertexConstantCount ?? 468) + ";inputs=" + result.inputs.join(",") + "\n";
-		return stringToNewUTF8(header + result.code);
+		return retPtr(header + result.code);
 	} catch (error) {
-		return stringToNewUTF8("error\n" + String(error && error.stack ? error.stack : error));
+		return retPtr("error\n" + String(error && error.stack ? error.stack : error));
 	}
 });
 

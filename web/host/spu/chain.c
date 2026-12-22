@@ -2,14 +2,14 @@
 
 struct spu_cache_entry
 {
-	uint32_t generation;
+	uintptr_t generation;
 	uint32_t candidate;
 };
 
 struct spu_ls_entry
 {
 	uint64_t sig;
-	uint32_t generation;
+	uintptr_t generation;
 	uint16_t candidate;
 	uint16_t word;
 };
@@ -23,12 +23,19 @@ struct spu_chain_tables
 	uint16_t fallback_candidates[SPU_CHAIN_CACHE_SLOTS];
 };
 
+#ifdef __wasm64__
+_Static_assert(__builtin_offsetof(struct spu_chain_tables, entries) == 0x40000, "entries offset");
+_Static_assert(__builtin_offsetof(struct spu_chain_tables, entry_sigs) == 0x140000, "entry_sigs offset");
+_Static_assert(__builtin_offsetof(struct spu_chain_tables, ls_cache) == 0x1c0000, "ls_cache offset");
+_Static_assert(__builtin_offsetof(struct spu_chain_tables, fallback_candidates) == 0x1f0000, "fallback_candidates offset");
+#else
 _Static_assert(__builtin_offsetof(struct spu_chain_tables, entries) == 0x40000, "entries offset");
 _Static_assert(__builtin_offsetof(struct spu_chain_tables, entry_sigs) == 0xc0000, "entry_sigs offset");
 _Static_assert(__builtin_offsetof(struct spu_chain_tables, ls_cache) == 0x140000, "ls_cache offset");
 _Static_assert(__builtin_offsetof(struct spu_chain_tables, fallback_candidates) == 0x160000, "fallback_candidates offset");
+#endif
 
-static __attribute__((always_inline)) inline uint32_t spu_lookup_ls(const struct spu_ls_entry* ls_cache, uint32_t word, uint32_t generation, uint64_t sig, uint32_t count)
+static __attribute__((always_inline)) inline uint32_t spu_lookup_ls(const struct spu_ls_entry* ls_cache, uint32_t word, uintptr_t generation, uint64_t sig, uint32_t count)
 {
 	const uint32_t set_idx = ((uint32_t)(sig ^ (sig >> 32)) ^ word) & 2047u;
 	const struct spu_ls_entry* const set = ls_cache + (set_idx << 2);
@@ -43,7 +50,7 @@ static __attribute__((always_inline)) inline uint32_t spu_lookup_ls(const struct
 	return count;
 }
 
-static __attribute__((always_inline)) inline void spu_record_ls(struct spu_ls_entry* ls_cache, uint32_t word, uint32_t generation, uint64_t sig, uint32_t candidate)
+static __attribute__((always_inline)) inline void spu_record_ls(struct spu_ls_entry* ls_cache, uint32_t word, uintptr_t generation, uint64_t sig, uint32_t candidate)
 {
 	const uint32_t set_idx = ((uint32_t)(sig ^ (sig >> 32)) ^ word) & 2047u;
 	struct spu_ls_entry* const set = ls_cache + (set_idx << 2);
@@ -82,7 +89,7 @@ static __attribute__((always_inline)) inline void run_chain(uintptr_t thread, ui
 	const uint32_t* const pc_ptr = (const uint32_t*)(uintptr_t)c->pc;
 	const uint64_t* const failure_ptr = (const uint64_t*)(uintptr_t)c->failure;
 	const volatile uint32_t* const state_ptr = (const volatile uint32_t*)(uintptr_t)c->state;
-	const uint32_t* const lists_ptr = (const uint32_t*)(uintptr_t)c->lists;
+	const uintptr_t* const lists_ptr = (const uintptr_t*)(uintptr_t)c->lists;
 	struct spu_chain_tables* const tables = (struct spu_chain_tables*)(uintptr_t)c->cache;
 #ifdef RPCS3_SPU_CHAIN_REGION_HANDOFF
 	const uint32_t* const region_runners = (const void*)(uintptr_t)c->region_runners;
@@ -137,8 +144,8 @@ static __attribute__((always_inline)) inline void run_chain(uintptr_t thread, ui
 			if (n > 0 && !*state_ptr)
 			{
 				const uint32_t word = (pc & 0x3fffc) >> 2;
-				const uint32_t list_addr = __atomic_load_n(lists_ptr + word, __ATOMIC_ACQUIRE);
-				const uint32_t* const list = (const uint32_t*)(uintptr_t)list_addr;
+				const uintptr_t list_addr = __atomic_load_n(lists_ptr + word, __ATOMIC_ACQUIRE);
+				const uint32_t* const list = (const uint32_t*)list_addr;
 				if (list && list[0] > 1)
 				{
 					const uint32_t count = list[0];
@@ -279,8 +286,8 @@ static __attribute__((always_inline)) inline void run_chain(uintptr_t thread, ui
 		if (!spu_chain_cached_target_fast(lists_ptr, tables->direct_targets, next_pc, &target))
 		{
 			const uint32_t next_word = (next_pc & 0x3fffc) >> 2;
-			const uint32_t list_addr = __atomic_load_n(lists_ptr + next_word, __ATOMIC_ACQUIRE);
-			const uint32_t* const list = (const uint32_t*)(uintptr_t)list_addr;
+			const uintptr_t list_addr = __atomic_load_n(lists_ptr + next_word, __ATOMIC_ACQUIRE);
+			const uint32_t* const list = (const uint32_t*)list_addr;
 			if (!list || !list[0])
 			{
 				reason = SPU_CHAIN_MISS;

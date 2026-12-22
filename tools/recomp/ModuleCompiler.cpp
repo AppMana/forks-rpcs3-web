@@ -364,9 +364,10 @@ namespace ps3recomp
 					err = "clang++-22 not found on PATH for GhidraCpp compilation";
 					return false;
 				}
+				const std::string target_flag = std::string("--target=") + wasm_triple();
 				std::vector<StringRef> cargs = {
 					clang_bin,
-					"--target=wasm32-unknown-unknown",
+					target_flag,
 					"-std=c++20",
 					"-O3",
 					"-fPIC",
@@ -461,6 +462,7 @@ namespace ps3recomp
 					wasm_max_memory(),
 					"--allow-undefined"
 				};
+				if (is_wasm64_mode()) args.push_back("-mwasm64");
 				for (const auto& p : obj_paths) args.push_back(p.c_str());
 				args.push_back("/lib/libclang_rt.builtins.a");
 				args.push_back("-o");
@@ -493,6 +495,7 @@ namespace ps3recomp
 					wasm_max_memory(),
 					"--allow-undefined"
 				};
+				if (is_wasm64_mode()) ld_args.push_back("-mwasm64");
 				for (const auto& p : obj_paths) ld_args.push_back(p);
 				for (const auto& a : archives) ld_args.push_back(a);
 				ld_args.push_back("-o");

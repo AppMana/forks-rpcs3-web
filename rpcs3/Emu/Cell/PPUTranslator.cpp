@@ -980,8 +980,10 @@ void PPUTranslator::WasmCallThroughTable(Value* target, Value* /*seg0*/)
 	const auto fallback = BasicBlock::Create(m_context, "__aot_fallback", m_function);
 	const auto fallback_index = PHINode::Create(GetType<u32>(), 4, "__aot_fallback_index", fallback);
 
-	const auto dir_slot = m_ir->CreateGEP(GetType<u32>(), m_exec, m_ir->CreateLShr(addr, 16));
-	const auto page = m_ir->CreateLoad(GetType<u32>(), dir_slot);
+	const bool is_wasm64 = m_module->getTargetTriple().isArch64Bit();
+	auto* const dir_elem_ty = is_wasm64 ? static_cast<Type*>(GetType<u64>()) : static_cast<Type*>(GetType<u32>());
+	const auto dir_slot = m_ir->CreateGEP(dir_elem_ty, m_exec, m_ir->CreateLShr(addr, 16));
+	const auto page = m_ir->CreateLoad(dir_elem_ty, dir_slot);
 	m_ir->CreateCondBr(m_ir->CreateIsNull(page), no_page, have_page, m_md_unlikely);
 
 	record_dispatch(no_page, m_ir->getInt32(0), 2);
@@ -1029,7 +1031,7 @@ void PPUTranslator::WasmCallThroughTable(Value* target, Value* /*seg0*/)
 	// The target's own address, so a slot the calling worker's table does not hold yet lands on a
 	// stub that returns and the interpreter resumes at the block the branch went to
 	m_ir->CreateStore(addr, m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals)));
-	const auto next_seg0_slot = m_ir->CreateGEP(GetType<u32>(), m_ir->CreatePtrAdd(m_exec, m_ir->getInt32(0x40000)), m_ir->CreateLShr(addr, 16));
+	const auto next_seg0_slot = m_ir->CreateGEP(GetType<u32>(), m_ir->CreatePtrAdd(m_exec, m_ir->getInt32(is_wasm64 ? 0x80000 : 0x40000)), m_ir->CreateLShr(addr, 16));
 	const auto next_seg0 = m_ir->CreateZExt(m_ir->CreateLoad(GetType<u32>(), next_seg0_slot), GetType<u64>());
 	const auto c = m_ir->CreateCall(FunctionCallee(type, m_ir->CreateIntToPtr(index, GetType<u8*>())), {m_exec, m_thread, next_seg0, m_base, r0, r1, r2});
 	c->setTailCallKind(llvm::CallInst::TCK_MustTail);
