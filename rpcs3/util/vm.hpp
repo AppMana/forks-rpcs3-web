@@ -108,6 +108,13 @@ namespace utils
 		// Map shared memory into its own storage (not mapped by default)
 		u8* map_self(protection prot = protection::rw);
 
+#ifdef RPCS3_WEB_MEMORY64
+		// Bind shared memory to a slice of the flat 4 GiB Memory64 guest arena
+		// (caller owns the arena; unmap_self() detaches without freeing).
+		void bind_external_web(u8* ptr) noexcept;
+		bool m_external_web = false;
+#endif
+
 		// Unmap shared memory
 		void unmap(void* ptr) const;
 

@@ -214,8 +214,27 @@ namespace utils
 		// Guest aliases are removed from vm's software page table.
 	}
 
+#ifdef RPCS3_WEB_MEMORY64
+	void shm::bind_external_web(u8* ptr) noexcept
+	{
+		if (ptr && !m_ptr.load())
+		{
+			m_external_web = true;
+			m_ptr.store(ptr);
+		}
+	}
+#endif
+
 	void shm::unmap_self()
 	{
+#ifdef RPCS3_WEB_MEMORY64
+		if (m_external_web)
+		{
+			m_ptr.exchange(nullptr);
+			m_external_web = false;
+			return;
+		}
+#endif
 		free_aligned(m_ptr.exchange(nullptr), static_cast<usz>(m_size));
 	}
 }

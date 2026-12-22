@@ -2910,6 +2910,8 @@ extern "C"
 	{
 		static std::string snapshot;
 		snapshot.clear();
+		if (Emu.IsStopped())
+			return "";
 		lv2_obj::append_web_scheduler_snapshot(snapshot);
 		if (const auto render = rsx::get_current_renderer())
 		{

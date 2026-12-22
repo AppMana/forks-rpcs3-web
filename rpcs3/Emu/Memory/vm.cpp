@@ -10,6 +10,10 @@
 #include "Emu/Cell/SPURecompiler.h"
 #include "Emu/perf_meter.hpp"
 #include <deque>
+#ifdef RPCS3_WEB_MEMORY64
+#include <unistd.h>
+#include <sys/mman.h>
+#endif
 #include <span>
 
 #include "util/vm.hpp"
@@ -1217,7 +1221,24 @@ namespace vm
 			return true;
 		};
 
-		#ifdef RPCS3_WEB
+		#ifdef RPCS3_WEB_MEMORY64
+		ensure(shm);
+		const u32 guard_size = bflags & stack_guarded ? 4096 : 0;
+		const u32 mapped_addr = addr - guard_size;
+		const u32 mapped_size = size + guard_size * 2;
+		u8* backing = shm->get();
+		if (!backing && g_web_flat_guest_base)
+		{
+			backing = g_web_flat_guest_base + mapped_addr;
+			std::memset(backing, 0, mapped_size);
+			shm->bind_external_web(backing);
+		}
+		else if (!backing)
+		{
+			backing = ensure(shm->map_self());
+		}
+		web_map(mapped_addr, mapped_size, backing);
+		#elif defined(RPCS3_WEB)
 		// Each guest allocation owns compact Wasm backing. Stack guard storage is
 		// retained around the visible mapping so diagnostics and savestates keep
 		// their existing layout, while access is rejected by g_pages.
@@ -2658,7 +2679,31 @@ namespace vm
 
 		void init()
 		{
-#ifdef RPCS3_WEB
+#ifdef RPCS3_WEB_MEMORY64
+			if (!g_web_flat_guest_base)
+			{
+				// Reserve one contiguous 4 GiB flat guest address space directly via sbrk
+				// (bypasses mimalloc's single-object cap; Wasm64 linear memory is zero-initialized
+				// and OS-demand-paged, so no memset is needed).
+				constexpr usz arena_size = 0x100000000ULL;
+				void* cur = sbrk(0);
+				if (cur != reinterpret_cast<void*>(-1))
+				{
+					const usz addr = reinterpret_cast<usz>(cur);
+					const usz pad = (0x10000 - (addr & 0xffff)) & 0xffff;
+					void* res = sbrk(static_cast<std::ptrdiff_t>(pad + arena_size));
+					if (res != reinterpret_cast<void*>(-1))
+					{
+						g_web_flat_guest_base = reinterpret_cast<u8*>(addr + pad);
+					}
+				}
+				ensure(g_web_flat_guest_base);
+			}
+			vm_log.notice("Guest memory uses flat 4 GiB Memory64 arena at %p", g_web_flat_guest_base);
+			std::memset(&g_web_pages, 0, sizeof(g_web_pages));
+			std::memset(&g_web_write_pages, 0, sizeof(g_web_write_pages));
+			std::memset(&g_web_reverse_pages, 0, sizeof(g_web_reverse_pages));
+#elif defined(RPCS3_WEB)
 			vm_log.notice("Guest memory uses sparse 4 KiB Wasm32 translation tables (no 4/8 GiB host aliases)");
 			std::memset(&g_web_pages, 0, sizeof(g_web_pages));
 		std::memset(&g_web_write_pages, 0, sizeof(g_web_write_pages));
