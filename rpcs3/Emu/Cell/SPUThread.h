@@ -689,21 +689,6 @@ public:
 	u32 mfc_barrier = -1;
 	u32 mfc_fence = -1;
 
-	// Per-SPU tag-group MFC_PUT write-combining buffer (8 x 128 B = 1 KiB).
-	// Coalesces multiple small unfenced PUTs hitting the same 128 B reservation line
-	// and flushes only exact dirty byte spans on ordering/barrier/channel/exit points.
-	struct spu_web_put_wc_line
-	{
-		u32 ea_line = 0;
-		u8 tag = 0;
-		bool valid = false;
-		u64 dirty[2]{};
-		alignas(16) u8 data[128]{};
-	};
-	spu_web_put_wc_line web_put_wc[8]{};
-	u8 web_put_wc_cursor = 0;
-	void web_flush_put_wc(u32 match_ea_line = 0) noexcept;
-
 	// Timestamp of the first postponed command (transfers shuffling related)
 	u64 mfc_last_timestamp = 0;
 
@@ -992,6 +977,19 @@ public:
 			return static_cast<std::conditional_t<std::is_void_v<Func>, Func, decltype(_this->group)>>(_this->group)->prio.atomic_op(std::move(func));
 		}
 	} prio{ this };
+
+	// Placed at the end of spu_thread to preserve ABI offsets checked by static_assert.
+	struct spu_web_put_wc_line
+	{
+		u32 ea_line = 0;
+		u8 tag = 0;
+		bool valid = false;
+		u64 dirty[2]{};
+		alignas(16) u8 data[128]{};
+	};
+	spu_web_put_wc_line web_put_wc[8]{};
+	u8 web_put_wc_cursor = 0;
+	void web_flush_put_wc(u32 match_ea_line = 0) noexcept;
 };
 
 class spu_function_logger
