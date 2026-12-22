@@ -165,8 +165,16 @@ if(RPCS3_WEB)
 		# runs off the thread mailbox, and every entry point below reaches the file system, which
 		# suspends under this setting. Such an export returns a promise, so its callers await it.
 		target_link_options(rpcs3_web_runtime PRIVATE "-sJSPI"
-			"-sJSPI_EXPORTS=_emscripten_check_mailbox,emscripten_proxy_execute_queue,rpcs3_web_init,rpcs3_web_boot,rpcs3_web_stop,rpcs3_web_run_host_tasks"
-			"-g1" "--profiling-funcs")
+			"-sJSPI_EXPORTS=_emscripten_check_mailbox,emscripten_proxy_execute_queue,rpcs3_web_init,rpcs3_web_boot,rpcs3_web_stop,rpcs3_web_run_host_tasks")
+	endif()
+	option(RPCS3_WEB_LTO "Enable ThinLTO (-flto=thin) for the browser runtime" OFF)
+	if(RPCS3_WEB_LTO)
+		target_compile_options(rpcs3_web_runtime PRIVATE "-flto=thin")
+		target_link_options(rpcs3_web_runtime PRIVATE "-Wl,--lto-O3")
+	endif()
+	if(NOT RPCS3_WEB_PROFILE AND NOT RPCS3_WEB_FAST_LINK)
+		target_link_options(rpcs3_web_runtime PRIVATE
+			"-sBINARYEN_EXTRA_PASSES=--duplicate-function-elimination,--code-folding")
 	endif()
 	if(RPCS3_WEB_PROFILE)
 		# Preserve large single-caller dispatch loops as profiling boundaries. Binaryen

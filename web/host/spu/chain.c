@@ -107,7 +107,7 @@ static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uin
 			reason = SPU_CHAIN_WGSL;
 			break;
 		}
-		if ((target - table_begin) >= table_span)
+		if (!n && (target - table_begin) >= table_span)
 		{
 			reason = SPU_CHAIN_OTHER_MODULE;
 			break;

@@ -94,3 +94,12 @@ test("Safari 27.3.1 baseline: opt-in RPCS3_WEB_MEMORY64 and no relaxed-simd in W
   assert.doesNotMatch(compiler, /-mrelaxed-simd/, "ModuleCompiler must not emit relaxed-simd (unsupported on Safari 27.3.1)");
   assert.match(caps, /Worker Atomics\.wait\/notify/, "wasm-caps.html must test live multi-worker Atomics");
 });
+
+test("RSX BufferUtils uses Wasm SIMD128 upload_untouched and chain.c skips redundant per-iter bounds check", () => {
+  const buf = read("rpcs3/Emu/RSX/Common/BufferUtils.cpp");
+  const chain = read("web/host/spu/chain.c");
+  assert.match(buf, /upload_untouched_wasm_u16/, "BufferUtils must accelerate u16 index upload with Wasm SIMD128");
+  assert.match(buf, /upload_untouched_wasm_u32/, "BufferUtils must accelerate u32 index upload with Wasm SIMD128");
+  assert.match(chain, /if \(!n && \(target - table_begin\) >= table_span\)/,
+    "chain.c must only check table bounds on entry (all direct_targets writes are pre-validated)");
+});
