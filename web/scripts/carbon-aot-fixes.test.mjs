@@ -64,3 +64,16 @@ test("atomic wait uses hybrid spin + inline Wasm memory.atomic.wait32", () => {
   assert.match(atomic, /__builtin_wasm_memory_atomic_wait32\(/,
     "must use inline Wasm memory.atomic.wait32 instead of emscripten_futex_wait wrapper");
 });
+
+test("network_thread sleeps instead of busy-spinning ::poll on Web when no active sockets", () => {
+  const net = read("rpcs3/Emu/Cell/lv2/sys_net/network_context.cpp");
+  assert.match(net, /has_active_fd/, "must check for active socket fds before calling ::poll on Web");
+  assert.match(net, /sleep_for\(std::chrono::milliseconds\(10\)\)/,
+    "must sleep instead of busy-spinning when no active sockets exist");
+});
+
+test("inline_vm_writes lowers rpcs3_web_vm_write128_parts through __rpcs3_guest_write_pages", () => {
+  const policy = read("Utilities/WasmCallPolicy.h");
+  assert.match(policy, /calls128\.push_back\(call\)/, "must collect rpcs3_web_vm_write128_parts calls");
+  assert.match(policy, /vmhw128pv/, "must emit __rpcs3_guest_write_pages fast path for 128-bit stores");
+});

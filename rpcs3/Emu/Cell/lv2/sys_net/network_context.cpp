@@ -215,6 +215,26 @@ void network_thread::operator()()
 		// Wait with 1ms timeout
 #ifdef _WIN32
 		windows_poll(fds, ::size32(socklist), 1, connecting);
+#elif defined(RPCS3_WEB)
+		// Emscripten's ::poll returns immediately when there are no active sockets
+		// (or all fds are -1), burning a full CPU core in a busy-spin loop.
+		bool has_active_fd = false;
+		for (usz i = 0; i < socklist.size(); i++)
+		{
+			if (fds[i].fd >= 0)
+			{
+				has_active_fd = true;
+				break;
+			}
+		}
+		if (!has_active_fd)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		else
+		{
+			::poll(fds.data(), socklist.size(), 1);
+		}
 #else
 		::poll(fds.data(), socklist.size(), 1);
 #endif

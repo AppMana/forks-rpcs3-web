@@ -1879,6 +1879,7 @@ namespace wasm_codegen
 	inline unsigned inline_vm_writes(llvm::Module& module)
 	{
 		std::vector<llvm::CallInst*> calls;
+		std::vector<llvm::CallInst*> calls128;
 		for (auto& function : module)
 			for (auto& block : function)
 				for (auto& inst : block)
@@ -1892,8 +1893,13 @@ namespace wasm_codegen
 							{
 								calls.push_back(call);
 							}
+							else if (name == "rpcs3_web_vm_write128_parts"
+								&& call->arg_size() == 3 && call->getType()->isVoidTy())
+							{
+								calls128.push_back(call);
+							}
 						}
-		if (calls.empty()) return 0;
+		if (calls.empty() && calls128.empty()) return 0;
 
 		auto& ctx = module.getContext();
 		auto* i32_ty = llvm::Type::getInt32Ty(ctx);
@@ -2184,6 +2190,50 @@ namespace wasm_codegen
 
 			llvm::IRBuilder<> ir_f(fallback_bb);
 			ir_f.CreateCall(call->getFunctionType(), call->getCalledOperand(), {guest_addr, val});
+			ir_f.CreateBr(merge_bb);
+
+			call->eraseFromParent();
+			++inlined_count;
+		}
+		for (auto* call : calls128)
+		{
+			auto* guest_addr = call->getArgOperand(0);
+			auto* first = call->getArgOperand(1);
+			auto* second = call->getArgOperand(2);
+			auto* orig_bb = call->getParent();
+			auto* func = orig_bb->getParent();
+
+			auto* merge_bb = orig_bb->splitBasicBlock(call, "vmhw128_m");
+			orig_bb->getTerminator()->eraseFromParent();
+			auto* direct_bb = llvm::BasicBlock::Create(ctx, "vmhw128_d", func, merge_bb);
+			auto* fallback_bb = llvm::BasicBlock::Create(ctx, "vmhw128_f", func, merge_bb);
+
+			llvm::IRBuilder<> ir(orig_bb);
+			auto* page_idx = ir.CreateLShr(guest_addr, 12, "vmhw128pi");
+			auto* page_ptr = ir.CreateInBoundsGEP(pages_ty, write_pages, {ir.getInt32(0), page_idx}, "vmhw128p");
+			auto* page_val = ir.CreateAlignedLoad(i32_ty, page_ptr, llvm::Align(4), false, "vmhw128pv");
+			page_val->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_page_table_tag);
+			auto* in_line = ir.CreateICmpULE(ir.CreateAnd(guest_addr, 127, "vmhw128l"), ir.getInt32(112), "vmhw128in");
+			auto* mapped = ir.CreateICmpNE(page_val, ir.getInt32(0), "vmhw128m");
+			auto* br = ir.CreateCondBr(ir.CreateAnd(in_line, mapped, "vmhw128go"), direct_bb, fallback_bb);
+			br->setMetadata(llvm::LLVMContext::MD_prof, llvm::MDNode::get(ctx, {
+				llvm::MDString::get(ctx, "branch_weights"),
+				llvm::ConstantAsMetadata::get(ir.getInt32(2000)),
+				llvm::ConstantAsMetadata::get(ir.getInt32(1)),
+			}));
+
+			llvm::IRBuilder<> ir_d(direct_bb);
+			auto* host_addr = ir_d.CreateAdd(page_val, ir_d.CreateAnd(guest_addr, 0xfff, "vmhw128o"), "vmhw128a");
+			auto* host_ptr = ir_d.CreateIntToPtr(host_addr, llvm::PointerType::getUnqual(ctx), "vmhw128pt");
+			llvm::Value* vec = llvm::PoisonValue::get(v2i64_ty);
+			vec = ir_d.CreateInsertElement(vec, first, ir_d.getInt32(0));
+			vec = ir_d.CreateInsertElement(vec, second, ir_d.getInt32(1));
+			auto* st = ir_d.CreateAlignedStore(vec, host_ptr, llvm::Align(1), true);
+			st->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_guest_ram_tag);
+			ir_d.CreateBr(merge_bb);
+
+			llvm::IRBuilder<> ir_f(fallback_bb);
+			ir_f.CreateCall(call->getFunctionType(), call->getCalledOperand(), {guest_addr, first, second});
 			ir_f.CreateBr(merge_bb);
 
 			call->eraseFromParent();
