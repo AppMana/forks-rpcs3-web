@@ -47,7 +47,7 @@ if(RPCS3_WEB)
 	option(RPCS3_WEB_ALLOW_MEMORY_GROWTH
 		"Allow the full browser runtime to grow its shared Wasm memory" ON)
 	option(RPCS3_WEB_MEMORY64
-		"Opt-in Memory64 (i64 memory index) targeting Safari 27.3+ / Chrome" OFF)
+		"Memory64 (i64 memory index) targeting Safari 27.3+ / Chrome" ON)
 	if(RPCS3_WEB_MEMORY64)
 		add_compile_options("-sMEMORY64=1")
 		add_link_options("-sMEMORY64=1")

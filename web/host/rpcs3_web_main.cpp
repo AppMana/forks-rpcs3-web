@@ -2077,20 +2077,29 @@ extern "C"
 		return report.c_str();
 	}
 
-	static spu_thread& spu_direct(u32 thread)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_is_memory64()
 	{
-		return *reinterpret_cast<spu_thread*>(static_cast<uptr>(thread));
+#ifdef RPCS3_WEB_MEMORY64
+		return 1;
+#else
+		return 0;
+#endif
+	}
+
+	static spu_thread& spu_direct(uintptr_t thread)
+	{
+		return *reinterpret_cast<spu_thread*>(thread);
 	}
 
 	// spu_escape: unwind to the SPU thread's interpreter loop (never returns)
-	[[noreturn]] EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_escape(u32 thread)
+	[[noreturn]] EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_escape(uintptr_t thread)
 	{
 		spu_web_escape_now(&spu_direct(thread));
 	}
 
 	// spu_dispatch / spu_dispatcher: the block could not continue (verification or an unresolved
 	// target); pc is already stored, the thread loop re-dispatches
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_dispatch(u32 /*thread*/, u32 /*ls*/, u64 /*arg2*/)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_dispatch(uintptr_t /*thread*/, uintptr_t /*ls*/, u64 /*arg2*/)
 	{
 	}
 
@@ -2102,16 +2111,16 @@ extern "C"
 	}
 
 	// branch patchpoints: same contract, pc already stored
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_patchpoint(u32 /*thread*/, u32 /*ls*/, u32 /*base_pc*/)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_patchpoint(uintptr_t /*thread*/, uintptr_t /*ls*/, u32 /*base_pc*/)
 	{
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_check_state(u32 thread)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_check_state(uintptr_t thread)
 	{
 		return spu_direct(thread).check_state();
 	}
 
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_mfc_cmd(u32 thread)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_mfc_cmd(uintptr_t thread)
 	{
 		auto& spu = spu_direct(thread);
 		spu.unsavable = true;
@@ -2125,7 +2134,7 @@ extern "C"
 		spu.unsavable = false;
 	}
 
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_mfc_cmd_saveable(u32 thread)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_mfc_cmd_saveable(uintptr_t thread)
 	{
 		auto& spu = spu_direct(thread);
 
@@ -2137,7 +2146,7 @@ extern "C"
 		static_cast<void>(spu.test_stopped());
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_read_channel(u32 thread, u32 ch)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_read_channel(uintptr_t thread, u32 ch)
 	{
 		auto& spu = spu_direct(thread);
 		const s64 result = spu.get_ch_value(ch);
@@ -2151,17 +2160,17 @@ extern "C"
 		return static_cast<u32>(result & 0xffffffff);
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_read_channel_count(u32 thread, u32 ch)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_read_channel_count(uintptr_t thread, u32 ch)
 	{
 		return spu_direct(thread).get_ch_count(ch);
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_read_in_mbox(u32 thread)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_read_in_mbox(uintptr_t thread)
 	{
 		return rpcs3_web_spu_direct_read_channel(thread, SPU_RdInMbox);
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_read_decrementer(u32 thread)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_read_decrementer(uintptr_t thread)
 	{
 		auto& spu = spu_direct(thread);
 		const u32 res = spu.read_dec().first;
@@ -2176,17 +2185,17 @@ extern "C"
 		return res;
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_read_events(u32 thread)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_read_events(uintptr_t thread)
 	{
 		return rpcs3_web_spu_direct_read_channel(thread, SPU_RdEventStat);
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_get_events(u32 thread, u32 mask)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_get_events(uintptr_t thread, u32 mask)
 	{
 		return spu_direct(thread).get_events(mask).count;
 	}
 
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_write_channel(u32 thread, u32 ch, u32 value)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_write_channel(uintptr_t thread, u32 ch, u32 value)
 	{
 		auto& spu = spu_direct(thread);
 
@@ -2198,7 +2207,7 @@ extern "C"
 		static_cast<void>(spu.test_stopped());
 	}
 
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_list_unstall(u32 thread, u32 tag)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_list_unstall(uintptr_t thread, u32 tag)
 	{
 		auto& spu = spu_direct(thread);
 
@@ -2213,7 +2222,7 @@ extern "C"
 		spu.do_mfc();
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_check_interrupts(u32 thread, u32 addr)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_check_interrupts(uintptr_t thread, u32 addr)
 	{
 		auto& spu = spu_direct(thread);
 		spu.set_interrupt_status(true);
@@ -2237,7 +2246,7 @@ extern "C"
 		return addr;
 	}
 
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_syscall(u32 thread, u32 code)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_syscall(uintptr_t thread, u32 code)
 	{
 		auto& spu = spu_direct(thread);
 
@@ -2253,22 +2262,22 @@ extern "C"
 		}
 	}
 
-	[[noreturn]] EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_unknown(u32 /*thread*/, u32 op)
+	[[noreturn]] EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_unknown(uintptr_t /*thread*/, u32 op)
 	{
 		fmt::throw_exception("Unknown/Illegal instruction (0x%08x)", op);
 	}
 
-	[[noreturn]] EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_fatal(u32 /*thread*/, u32 code)
+	[[noreturn]] EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_fatal(uintptr_t /*thread*/, u32 code)
 	{
 		fmt::throw_exception("SPU compiled block raised fatal signal '%s'", std::string_view(reinterpret_cast<const char*>(&code), 4));
 	}
 
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_memcpy(u32 dst, u32 src, u32 size)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_memcpy(uintptr_t dst, uintptr_t src, u32 size)
 	{
-		std::memcpy(reinterpret_cast<void*>(static_cast<uptr>(dst)), reinterpret_cast<const void*>(static_cast<uptr>(src)), size);
+		std::memcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), size);
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_wait_on_channel(u32 thread, u32 channel, u32 is_read)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_wait_on_channel(uintptr_t thread, u32 channel, u32 is_read)
 	{
 		auto& spu = spu_direct(thread);
 		const auto ch = reinterpret_cast<spu_channel*>(static_cast<uptr>(channel));
@@ -2285,7 +2294,7 @@ extern "C"
 		return ch->get_count();
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_wait_inbox(u32 thread, u32 channel)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_direct_wait_inbox(uintptr_t thread, u32 channel)
 	{
 		auto& spu = spu_direct(thread);
 		const auto ch = reinterpret_cast<spu_channel_4_t*>(static_cast<uptr>(channel));

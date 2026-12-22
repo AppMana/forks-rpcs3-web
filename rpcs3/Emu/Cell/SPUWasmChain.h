@@ -18,19 +18,20 @@ enum spu_chain_exit
 
 struct spu_chain_context
 {
-	uint32_t pc, failure, state;
-	uint32_t lists, cache;
+	uintptr_t pc, failure, state;
+	uintptr_t lists, cache;
 	uint32_t table_begin, table_end;
 	uint32_t target, budget;
 	uint32_t completed, reason;
 	// ABI 2 diagnostic extension. ABI 1 runners access only the prefix above.
-	uint32_t edge_slots, profile_clock;
+	uintptr_t edge_slots;
+	uint32_t profile_clock;
 	// New region runners report local blocks separately from nested chain work.
 	uint32_t fused_blocks;
 	// ABI 5: table-indexed region entry points used during a generic chain.
-	uint32_t region_runners;
+	uintptr_t region_runners;
 	// Optional bitmap of local-store entry PCs offered to the GPU dispatcher.
-	uint32_t wgsl_entries;
+	uintptr_t wgsl_entries;
 };
 
 #define SPU_CHAIN_CACHE_SLOTS 65536
@@ -93,5 +94,5 @@ static inline uint64_t spu_chain_hash_ls(const uint8_t* ls, uint32_t pc)
 #define SPU_CHAIN_EDGE_STORAGE (SPU_CHAIN_EDGE_SLOTS + 1)
 struct spu_chain_edge { uint64_t key, count; };
 
-void rpcs3_spu_run_chain(uint32_t thread, uint32_t ls, uint64_t context);
-void rpcs3_spu_run_chain_profile(uint32_t thread, uint32_t ls, uint64_t context);
+void rpcs3_spu_run_chain(uintptr_t thread, uintptr_t ls, uint64_t context);
+void rpcs3_spu_run_chain_profile(uintptr_t thread, uintptr_t ls, uint64_t context);

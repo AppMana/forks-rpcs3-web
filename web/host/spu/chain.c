@@ -71,7 +71,7 @@ static __attribute__((always_inline)) inline void spu_record_ls(struct spu_ls_en
 // No imported helpers, TLS, allocation, stack recursion, or host calls. The
 // indirect calls below must target program aliases owned by THIS instance.
 // Local tail calls inside each program remain an independent compiler policy.
-static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uint32_t ls, uint64_t context, uint32_t edges,
+static __attribute__((always_inline)) inline void run_chain(uintptr_t thread, uintptr_t ls, uint64_t context, uintptr_t edges,
 	const uint32_t* wgsl_entries)
 {
 	struct spu_chain_context* const c = (void*)(uintptr_t)context;
@@ -130,7 +130,7 @@ static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uin
 			}
 		}
 #endif
-		((void (*)(uint32_t, uint32_t, uint64_t))(uintptr_t)target)(thread, ls, 0);
+		((void (*)(uintptr_t, uintptr_t, uint64_t))(uintptr_t)target)(thread, ls, 0);
 		if (*failure_ptr != failures)
 		{
 			uint32_t resolved = 0;
@@ -150,7 +150,7 @@ static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uin
 						if (alt != target && (alt - table_begin) < table_span)
 						{
 							failures = *failure_ptr;
-							((void (*)(uint32_t, uint32_t, uint64_t))(uintptr_t)alt)(thread, ls, 0);
+							((void (*)(uintptr_t, uintptr_t, uint64_t))(uintptr_t)alt)(thread, ls, 0);
 							if (*failure_ptr == failures)
 							{
 								tables->direct_targets[word] = alt;
@@ -174,7 +174,7 @@ static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uin
 							if (alt != target && (alt - table_begin) < table_span)
 							{
 								failures = *failure_ptr;
-								((void (*)(uint32_t, uint32_t, uint64_t))(uintptr_t)alt)(thread, ls, 0);
+								((void (*)(uintptr_t, uintptr_t, uint64_t))(uintptr_t)alt)(thread, ls, 0);
 								if (*failure_ptr == failures)
 								{
 									tables->direct_targets[word] = alt;
@@ -195,7 +195,7 @@ static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uin
 							if (alt != target && (alt - table_begin) < table_span)
 							{
 								failures = *failure_ptr;
-								((void (*)(uint32_t, uint32_t, uint64_t))(uintptr_t)alt)(thread, ls, 0);
+								((void (*)(uintptr_t, uintptr_t, uint64_t))(uintptr_t)alt)(thread, ls, 0);
 								if (*failure_ptr == failures)
 								{
 									tables->direct_targets[word] = alt;
@@ -219,7 +219,7 @@ static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uin
 								if (alt == target || (alt - table_begin) >= table_span) continue;
 								if (*state_ptr) break;
 								failures = *failure_ptr;
-								((void (*)(uint32_t, uint32_t, uint64_t))(uintptr_t)alt)(thread, ls, 0);
+								((void (*)(uintptr_t, uintptr_t, uint64_t))(uintptr_t)alt)(thread, ls, 0);
 								if (*failure_ptr == failures)
 								{
 									tables->direct_targets[word] = alt;
@@ -307,13 +307,13 @@ static __attribute__((always_inline)) inline void run_chain(uint32_t thread, uin
 	c->reason = reason;
 }
 
-void rpcs3_spu_run_chain(uint32_t thread, uint32_t ls, uint64_t context)
+void rpcs3_spu_run_chain(uintptr_t thread, uintptr_t ls, uint64_t context)
 {
 	run_chain(thread, ls, context, 0, 0);
 }
 
 #ifdef RPCS3_SPU_CHAIN_WGSL_HANDOFF
-void rpcs3_spu_run_chain_wgsl(uint32_t thread, uint32_t ls, uint64_t context)
+void rpcs3_spu_run_chain_wgsl(uintptr_t thread, uintptr_t ls, uint64_t context)
 {
 	const struct spu_chain_context* c = (void*)(uintptr_t)context;
 	run_chain(thread, ls, context, 0, (const uint32_t*)(uintptr_t)c->wgsl_entries);
@@ -321,7 +321,7 @@ void rpcs3_spu_run_chain_wgsl(uint32_t thread, uint32_t ls, uint64_t context)
 #endif
 
 #ifdef RPCS3_SPU_CHAIN_PROFILE
-void rpcs3_spu_run_chain_profile(uint32_t thread, uint32_t ls, uint64_t context)
+void rpcs3_spu_run_chain_profile(uintptr_t thread, uintptr_t ls, uint64_t context)
 {
 	const struct spu_chain_context* c = (void*)(uintptr_t)context;
 	run_chain(thread, ls, context, c->edge_slots, 0);

@@ -32,27 +32,29 @@ Module["rpcs3PopulatePpuAot"] = (load) => {
       __memory_base: new WebAssembly.Global({ value: "i32", mutable: false }, part.memoryBase),
       __table_base: new WebAssembly.Global({ value: "i32", mutable: false }, part.elemBase),
     };
+    const ptrType = wasmExports["rpcs3_web_is_memory64"]?.() ? "i64" : "i32";
+    const toPtr = (v) => ptrType === "i64" ? BigInt(v) : (v >>> 0);
     for (const imported of WebAssembly.Module.imports(part.module)) {
       if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_store_metadata") {
-        const address = wasmExports["rpcs3_web_vm_store_metadata_address"]?.() >>> 0;
+        const address = wasmExports["rpcs3_web_vm_store_metadata_address"]?.();
         if (!address) throw new Error("PPU module requires inline guest-store metadata from the runtime");
-        guestPages.__rpcs3_web_store_metadata = new WebAssembly.Global({ value: "i32", mutable: true }, address);
+        guestPages.__rpcs3_web_store_metadata = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(address));
         continue;
       }
       if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_guest_pages") {
-        const address = wasmExports["rpcs3_web_vm_page_table_address"]?.() >>> 0;
+        const address = wasmExports["rpcs3_web_vm_page_table_address"]?.();
         if (!address) throw new Error("PPU module requires a guest page table from the runtime");
-        guestPages.__rpcs3_guest_pages = new WebAssembly.Global({ value: "i32", mutable: true }, address);
+        guestPages.__rpcs3_guest_pages = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(address));
         continue;
       }
       if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_guest_write_pages") {
-        const address = wasmExports["rpcs3_web_vm_write_page_table_address"]?.() >>> 0;
+        const address = wasmExports["rpcs3_web_vm_write_page_table_address"]?.();
         if (!address) throw new Error("PPU module requires a guest write-watch page table from the runtime");
-        guestPages.__rpcs3_guest_write_pages = new WebAssembly.Global({ value: "i32", mutable: true }, address);
+        guestPages.__rpcs3_guest_write_pages = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(address));
         continue;
       }
       if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_page_versions") {
-        const address = wasmExports["rpcs3_web_versions_address"]?.() >>> 0;
+        const address = wasmExports["rpcs3_web_versions_address"]?.();
         if (!address) throw new Error("PPU module requires a page version table from the runtime");
         guestPages.__rpcs3_web_page_versions = new WebAssembly.Global({ value: "i32", mutable: true }, address);
         continue;
@@ -310,33 +312,35 @@ function rpcs3InstantiatePpuSide(module, elemBase, memoryBase, importsTable, tab
     __table_base: new WebAssembly.Global({ value: "i32", mutable: false }, elemBase),
   };
   if (importsTable) env.__indirect_function_table = table;
+  const ptrType = wasmExports["rpcs3_web_is_memory64"]?.() ? "i64" : "i32";
+  const toPtr = (v) => ptrType === "i64" ? BigInt(v) : (v >>> 0);
   for (const imported of WebAssembly.Module.imports(module)) {
     if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_store_metadata") {
-      const address = wasmExports["rpcs3_web_vm_store_metadata_address"]?.() >>> 0;
+      const address = wasmExports["rpcs3_web_vm_store_metadata_address"]?.();
       if (!address) throw new Error("PPU module requires inline guest-store metadata from the runtime");
-      guestPages.__rpcs3_web_store_metadata = new WebAssembly.Global({ value: "i32", mutable: true }, address);
+      guestPages.__rpcs3_web_store_metadata = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(address));
       continue;
     }
     if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_guest_pages") {
-      const address = wasmExports["rpcs3_web_vm_page_table_address"]?.() >>> 0;
+      const address = wasmExports["rpcs3_web_vm_page_table_address"]?.();
       if (!address) throw new Error("PPU module requires a guest page table from the runtime");
-      guestPages.__rpcs3_guest_pages = new WebAssembly.Global({ value: "i32", mutable: true }, address);
+      guestPages.__rpcs3_guest_pages = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(address));
       continue;
     }
     if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_guest_write_pages") {
-      const address = wasmExports["rpcs3_web_vm_write_page_table_address"]?.() >>> 0;
+      const address = wasmExports["rpcs3_web_vm_write_page_table_address"]?.();
       if (!address) throw new Error("PPU module requires a guest write-watch page table from the runtime");
-      guestPages.__rpcs3_guest_write_pages = new WebAssembly.Global({ value: "i32", mutable: true }, address);
+      guestPages.__rpcs3_guest_write_pages = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(address));
       continue;
     }
     if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_page_versions") {
-      const address = wasmExports["rpcs3_web_versions_address"]?.() >>> 0;
+      const address = wasmExports["rpcs3_web_versions_address"]?.();
       if (!address) throw new Error("PPU module requires a page version table from the runtime");
-      guestPages.__rpcs3_web_page_versions = new WebAssembly.Global({ value: "i32", mutable: true }, address);
+      guestPages.__rpcs3_web_page_versions = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(address));
       continue;
     }
     if (imported.module === "GOT.mem" && imported.kind === "global") {
-      guestPages[imported.name] = new WebAssembly.Global({ value: "i32", mutable: true }, 0);
+      guestPages[imported.name] = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(0));
       continue;
     }
     if (imported.module === "GOT.func" && imported.kind === "global") {
