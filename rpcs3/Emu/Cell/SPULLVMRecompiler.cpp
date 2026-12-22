@@ -67,9 +67,11 @@ unsigned spu_llvm_guarded_shuffle_count() noexcept
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar/ADCE.h>
 #include <llvm/Transforms/Scalar/DeadStoreElimination.h>
 #include <llvm/Transforms/Scalar/EarlyCSE.h>
+#include <llvm/Transforms/Scalar/GVN.h>
 #include <llvm/Transforms/Scalar/LICM.h>
 #include <llvm/Transforms/Scalar/LoopPassManager.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
@@ -1905,12 +1907,17 @@ public:
 		}
 		else if (m_wasm_aot)
 		{
-			// Several verified programs can share one entry PC. XOR their words and
-			// OR the differences so mismatches in different chunks cannot cancel.
+			// Several verified programs can share one entry PC. Early-reject the first
+			// non-zero 16-byte chunk so speculative calls bail after 1 load instead of
+			// scanning the entire program; then XOR/OR remaining chunks so mismatches
+			// in different chunks cannot cancel.
 			const auto type = get_type<u32[4]>();
 			const auto zero = ConstantAggregateZero::get(type);
+			const auto byte_vector = get_type<u8[16]>();
+			const auto any_true = llvm::Intrinsic::getOrInsertDeclaration(m_module, llvm::Intrinsic::wasm_anytrue, {byte_vector});
 			const auto code = _ptr(m_lsptr, m_ir->CreateAnd(get_pc(start), 0x3fffc));
 			llvm::Value* differences = zero;
+			bool checked_first_chunk = false;
 			for (u32 pos = start; pos < end; pos += 16)
 			{
 				std::array<u32, 4> expected{}, mask{};
@@ -1939,11 +1946,18 @@ public:
 					}
 				}
 				const auto chunk = m_ir->CreateXor(actual, ConstantDataVector::get(m_context, expected));
-				differences = m_ir->CreateOr(differences, chunk);
 				++check_iterations;
+				if (!checked_first_chunk && pos + 16 < end)
+				{
+					checked_first_chunk = true;
+					const auto first_mismatch = m_ir->CreateIsNotNull(m_ir->CreateCall(any_true, {m_ir->CreateBitCast(chunk, byte_vector)}));
+					const auto label_rest = llvm::BasicBlock::Create(m_context, "ls_verify_rest", m_function);
+					m_ir->CreateCondBr(first_mismatch, label_diff, label_rest, m_md_unlikely);
+					m_ir->SetInsertPoint(label_rest);
+					continue;
+				}
+				differences = m_ir->CreateOr(differences, chunk);
 			}
-			const auto byte_vector = get_type<u8[16]>();
-			const auto any_true = llvm::Intrinsic::getOrInsertDeclaration(m_module, llvm::Intrinsic::wasm_anytrue, {byte_vector});
 			const auto mismatch = m_ir->CreateIsNotNull(m_ir->CreateCall(any_true, {m_ir->CreateBitCast(differences, byte_vector)}));
 			m_ir->CreateCondBr(mismatch, label_diff, label_body, m_md_unlikely);
 		}
@@ -3981,9 +3995,11 @@ public:
 		FunctionPassManager fpm;
 		// Basic optimizations
 		fpm.addPass(EarlyCSEPass(true));
+		fpm.addPass(InstCombinePass());
 		fpm.addPass(SimplifyCFGPass());
 		fpm.addPass(DSEPass());
 		fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
+		fpm.addPass(GVNPass());
 		fpm.addPass(ADCEPass());
 
 		for (auto& f : *m_module)
@@ -6425,13 +6441,17 @@ public:
 
 		const auto v = extract(get_vr(op.ra), 3);
 #ifdef ARCH_ARM64
-// Workaround for bad codegen via LLVM
-// More idiomatic version that compiles to 2 neon instructions
-// Remove me when addressed by upstream llvm: https://github.com/llvm/llvm-project/issues/200325 - Whatcookie
 		const auto masks = build<u32[4]>(1, 2, 4, 8);
 		const auto bits = vsplat<u32[4]>(zext<u32>(trunc<i4>(v)));
 		set_vr(op.rt, sext<s32[4]>((bits & masks) == masks));
 #else
+		if (m_wasm_aot)
+		{
+			const auto masks = build<u32[4]>(1, 2, 4, 8);
+			const auto bits = vsplat<u32[4]>(zext<u32>(trunc<i4>(v)));
+			set_vr(op.rt, sext<s32[4]>((bits & masks) == masks));
+			return;
+		}
 		const auto m = bitcast<bool[4]>(trunc<i4>(v));
 		set_vr(op.rt, sext<s32[4]>(m));
 #endif
@@ -6445,6 +6465,13 @@ public:
 		const auto bits = vsplat<u16[8]>(zext<u16>(trunc<u8>(v)));
 		set_vr(op.rt, sext<s16[8]>((bits & masks) == masks));
 #else
+		if (m_wasm_aot)
+		{
+			const auto masks = build<u16[8]>(1, 2, 4, 8, 16, 32, 64, 128);
+			const auto bits = vsplat<u16[8]>(zext<u16>(trunc<u8>(v)));
+			set_vr(op.rt, sext<s16[8]>((bits & masks) == masks));
+			return;
+		}
 		const auto m = bitcast<bool[8]>(trunc<u8>(v));
 		set_vr(op.rt, sext<s16[8]>(m));
 #endif
@@ -6459,6 +6486,14 @@ public:
 		const auto bits = zshuffle(bytes, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
 		set_vr(op.rt, sext<s8[16]>((bits & masks) == masks));
 #else
+		if (m_wasm_aot)
+		{
+			const auto masks = build<u8[16]>(1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128);
+			const auto bytes = bitcast<u8[16]>(vsplat<u16[8]>(trunc<u16>(v)));
+			const auto bits = zshuffle(bytes, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+			set_vr(op.rt, sext<s8[16]>((bits & masks) == masks));
+			return;
+		}
 		const auto m = bitcast<bool[16]>(trunc<u16>(v));
 		set_vr(op.rt, sext<s8[16]>(m));
 #endif
@@ -6601,6 +6636,34 @@ public:
 		set_vr(op.rt, pshufb_for_x86_and_tbl_for_aarch64(a, sh));
 	}
 
+	template <typename RT>
+	value_t<RT> spu_wasm_lane_iota()
+	{
+		using e_type = std::remove_extent_t<RT>;
+		constexpr u32 count = std::extent_v<RT>;
+		std::array<e_type, count> lanes{};
+		for (u32 idx = 0; idx < count; ++idx)
+			lanes[idx] = static_cast<e_type>(idx);
+		value_t<RT> res;
+		res.value = llvm::ConstantDataVector::get(m_context, lanes);
+		return res;
+	}
+
+	template <typename RT>
+	value_t<RT> spu_wasm_insert_dynamic(llvm::Value* vec, llvm::Value* idx, llvm::Value* scalar)
+	{
+		using e_type = std::remove_extent_t<RT>;
+		constexpr u32 count = std::extent_v<RT>;
+		auto* elem_ty = get_type<e_type>();
+		auto* idx_cast = m_ir->CreateZExtOrTrunc(idx, elem_ty);
+		auto* idx_splat = m_ir->CreateVectorSplat(count, idx_cast);
+		auto* eq = m_ir->CreateICmpEQ(idx_splat, spu_wasm_lane_iota<RT>().value);
+		auto* val_splat = m_ir->CreateVectorSplat(count, scalar);
+		value_t<RT> res;
+		res.value = m_ir->CreateSelect(eq, val_splat, vec);
+		return res;
+	}
+
 	template <typename RT, typename T>
 	auto spu_get_insertion_shuffle_mask(T&& index)
 	{
@@ -6610,17 +6673,31 @@ public:
 		return insert(c, std::forward<T>(index), v);
 	}
 
+	template <typename RT, typename T>
+	value_t<RT> spu_emit_insertion_shuffle_mask(T&& index)
+	{
+		const auto c = eval(bitcast<RT>(build<u8[16]>(0x1f, 0x1e, 0x1d, 0x1c, 0x1b, 0x1a, 0x19, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10)));
+		using e_type = std::remove_extent_t<RT>;
+		const auto v = splat<e_type>(static_cast<e_type>(sizeof(e_type) == 8 ? 0x01020304050607ull : 0x010203ull));
+		const auto idx_val = eval(std::forward<T>(index));
+		if (m_wasm_aot && !llvm::isa<llvm::Constant>(idx_val.value))
+		{
+			return spu_wasm_insert_dynamic<RT>(c.value, idx_val.value, eval(v).value);
+		}
+		return eval(insert(c, idx_val, v));
+	}
+
 	void CBX(spu_opcode_t op)
 	{
 		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// Optimization with aligned stack assumption. Strange because SPU code could use CBD instead, but encountered in wild.
-			set_vr(op.rt, spu_get_insertion_shuffle_mask<u8[16]>(~get_scalar(get_vr(op.rb)) & 0xf));
+			set_vr(op.rt, spu_emit_insertion_shuffle_mask<u8[16]>(~get_scalar(get_vr(op.rb)) & 0xf));
 			return;
 		}
 
 		const auto s = get_scalar(get_vr(op.ra)) + get_scalar(get_vr(op.rb));
-		set_vr(op.rt, spu_get_insertion_shuffle_mask<u8[16]>(~s & 0xf));
+		set_vr(op.rt, spu_emit_insertion_shuffle_mask<u8[16]>(~s & 0xf));
 	}
 
 	void CHX(spu_opcode_t op)
@@ -6628,12 +6705,12 @@ public:
 		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBX.
-			set_vr(op.rt, spu_get_insertion_shuffle_mask<u16[8]>(~get_scalar(get_vr(op.rb)) >> 1 & 0x7));
+			set_vr(op.rt, spu_emit_insertion_shuffle_mask<u16[8]>(~get_scalar(get_vr(op.rb)) >> 1 & 0x7));
 			return;
 		}
 
 		const auto s = get_scalar(get_vr(op.ra)) + get_scalar(get_vr(op.rb));
-		set_vr(op.rt, spu_get_insertion_shuffle_mask<u16[8]>(~s >> 1 & 0x7));
+		set_vr(op.rt, spu_emit_insertion_shuffle_mask<u16[8]>(~s >> 1 & 0x7));
 	}
 
 	void CWX(spu_opcode_t op)
@@ -6641,12 +6718,12 @@ public:
 		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBX.
-			set_vr(op.rt, spu_get_insertion_shuffle_mask<u32[4]>(~get_scalar(get_vr(op.rb)) >> 2 & 0x3));
+			set_vr(op.rt, spu_emit_insertion_shuffle_mask<u32[4]>(~get_scalar(get_vr(op.rb)) >> 2 & 0x3));
 			return;
 		}
 
 		const auto s = get_scalar(get_vr(op.ra)) + get_scalar(get_vr(op.rb));
-		set_vr(op.rt, spu_get_insertion_shuffle_mask<u32[4]>(~s >> 2 & 0x3));
+		set_vr(op.rt, spu_emit_insertion_shuffle_mask<u32[4]>(~s >> 2 & 0x3));
 	}
 
 	void CDX(spu_opcode_t op)
@@ -6654,12 +6731,12 @@ public:
 		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBX.
-			set_vr(op.rt, spu_get_insertion_shuffle_mask<u64[2]>(~get_scalar(get_vr(op.rb)) >> 3 & 0x1));
+			set_vr(op.rt, spu_emit_insertion_shuffle_mask<u64[2]>(~get_scalar(get_vr(op.rb)) >> 3 & 0x1));
 			return;
 		}
 
 		const auto s = get_scalar(get_vr(op.ra)) + get_scalar(get_vr(op.rb));
-		set_vr(op.rt, spu_get_insertion_shuffle_mask<u64[2]>(~s >> 3 & 0x1));
+		set_vr(op.rt, spu_emit_insertion_shuffle_mask<u64[2]>(~s >> 3 & 0x1));
 	}
 
 	void ROTQBI(spu_opcode_t op)
@@ -6848,12 +6925,12 @@ public:
 		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// Known constant with aligned stack assumption (optimization).
-			set_vr(op.rt, spu_get_insertion_shuffle_mask<u8[16]>(~get_imm<u32>(op.i7) & 0xf));
+			set_vr(op.rt, spu_emit_insertion_shuffle_mask<u8[16]>(~get_imm<u32>(op.i7) & 0xf));
 			return;
 		}
 
 		const auto a = get_scalar(get_vr(op.ra)) + get_imm<u32>(op.i7);
-		set_vr(op.rt, spu_get_insertion_shuffle_mask<u8[16]>(~a & 0xf));
+		set_vr(op.rt, spu_emit_insertion_shuffle_mask<u8[16]>(~a & 0xf));
 	}
 
 	void CHD(spu_opcode_t op)
@@ -6861,12 +6938,12 @@ public:
 		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBD.
-			set_vr(op.rt, spu_get_insertion_shuffle_mask<u16[8]>(~get_imm<u32>(op.i7) >> 1 & 0x7));
+			set_vr(op.rt, spu_emit_insertion_shuffle_mask<u16[8]>(~get_imm<u32>(op.i7) >> 1 & 0x7));
 			return;
 		}
 
 		const auto a = get_scalar(get_vr(op.ra)) + get_imm<u32>(op.i7);
-		set_vr(op.rt, spu_get_insertion_shuffle_mask<u16[8]>(~a >> 1 & 0x7));
+		set_vr(op.rt, spu_emit_insertion_shuffle_mask<u16[8]>(~a >> 1 & 0x7));
 	}
 
 	void CWD(spu_opcode_t op)
@@ -6874,12 +6951,12 @@ public:
 		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBD.
-			set_vr(op.rt, spu_get_insertion_shuffle_mask<u32[4]>(~get_imm<u32>(op.i7) >> 2 & 0x3));
+			set_vr(op.rt, spu_emit_insertion_shuffle_mask<u32[4]>(~get_imm<u32>(op.i7) >> 2 & 0x3));
 			return;
 		}
 
 		const auto a = get_scalar(get_vr(op.ra)) + get_imm<u32>(op.i7);
-		set_vr(op.rt, spu_get_insertion_shuffle_mask<u32[4]>(~a >> 2 & 0x3));
+		set_vr(op.rt, spu_emit_insertion_shuffle_mask<u32[4]>(~a >> 2 & 0x3));
 	}
 
 	void CDD(spu_opcode_t op)
@@ -6887,12 +6964,12 @@ public:
 		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBD.
-			set_vr(op.rt, spu_get_insertion_shuffle_mask<u64[2]>(~get_imm<u32>(op.i7) >> 3 & 0x1));
+			set_vr(op.rt, spu_emit_insertion_shuffle_mask<u64[2]>(~get_imm<u32>(op.i7) >> 3 & 0x1));
 			return;
 		}
 
 		const auto a = get_scalar(get_vr(op.ra)) + get_imm<u32>(op.i7);
-		set_vr(op.rt, spu_get_insertion_shuffle_mask<u64[2]>(~a >> 3 & 0x1));
+		set_vr(op.rt, spu_emit_insertion_shuffle_mask<u64[2]>(~a >> 3 & 0x1));
 	}
 
 	void ROTQBII(spu_opcode_t op)
@@ -7673,7 +7750,14 @@ public:
 			// If the mask comes from a constant generation instruction, replace SHUFB with insert
 			if (auto [ok, i] = match_expr(c, spu_get_insertion_shuffle_mask<VT>(match<u32>())); ok)
 			{
-				set_vr(op.rt4, insert(get_vr<VT>(op.rb), i, get_scalar(get_vr<VT>(op.ra))));
+				if (m_wasm_aot && !llvm::isa<llvm::Constant>(i.value))
+				{
+					set_vr(op.rt4, spu_wasm_insert_dynamic<VT>(get_vr<VT>(op.rb).value, i.value, eval(get_scalar(get_vr<VT>(op.ra))).value));
+				}
+				else
+				{
+					set_vr(op.rt4, insert(get_vr<VT>(op.rb), i, get_scalar(get_vr<VT>(op.ra))));
+				}
 				return true;
 			}
 
@@ -7771,7 +7855,7 @@ public:
 					{ 0x1011121314151617, 0x000102031c1d1e1f, &cpu_translator::get_type<u32[4]>, 3, 1 },
 					{ 0x1011121314151617, 0x18191a1b00010203, &cpu_translator::get_type<u32[4]>, 3, 0 },
 					{ 0x0001020304050607, 0x18191a1b1c1d1e1f, &cpu_translator::get_type<u64[2]>, 1, 1 },
-					{ 0x1011121303151617, 0x0001020304050607, &cpu_translator::get_type<u64[2]>, 1, 0 },
+					{ 0x1011121314151617, 0x0001020304050607, &cpu_translator::get_type<u64[2]>, 1, 0 },
 				};
 
 				// Check important constants from CWD-like constant generation instructions
@@ -8016,6 +8100,15 @@ public:
 		{
 			// TODO: Swap source order to allow for a memory operand using a XOR (when free)
 			ab_shuf = vperm2b(av, bv, cv);
+		}
+		else if (m_wasm_aot)
+		{
+			const auto swizzle = get_intrinsic(llvm::Intrinsic::wasm_swizzle);
+			const auto cm = eval(cv & 0x9f);
+			const auto a_shuf = m_ir->CreateCall(swizzle, {av.value, cm.value});
+			const auto b_shuf = m_ir->CreateCall(swizzle, {bv.value, eval(cm ^ 0x10).value});
+			ab_shuf.value = m_ir->CreateOr(a_shuf, b_shuf);
+			or_combine_safe = true;
 		}
 		else
 		{
@@ -8269,6 +8362,10 @@ public:
 
 				final_result = vperm2d128From512(lo_lut, a_fraction, hi_lut);
 			}
+			else if (m_wasm_aot)
+			{
+				final_result = spu_wasm_frest_lut(eval(a_fraction));
+			}
 			else
 			{
 				for (u32 i = 0; i < 4; i++)
@@ -8285,6 +8382,34 @@ public:
 		});
 
 		set_vr(op.rt, frest(get_vr<f32[4]>(op.ra)));
+	}
+
+	value_t<u32[4]> spu_wasm_frest_lut(value_t<u32[4]> a_fraction)
+	{
+		// Every spu_frest_fraction_lut[32] entry fits in 23 bits (3 bytes).
+		// Gather all 4 lanes via 6x wasm_swizzle + 3x bitselect on bit 4 of a_fraction.
+		const auto swizzle = get_intrinsic(llvm::Intrinsic::wasm_swizzle);
+		const auto idx_lo = eval(bitcast<u8[16]>(a_fraction * splat<u32[4]>(0x01010101u)) & 0x0fu);
+		const auto bit4 = eval((a_fraction & 0x10u) != 0);
+		std::array<llvm::Value*, 3> planes{};
+		for (u32 byte = 0; byte < 3; ++byte)
+		{
+			std::array<u8, 16> lo_tbl{}, hi_tbl{};
+			for (u32 k = 0; k < 16; ++k)
+			{
+				lo_tbl[k] = static_cast<u8>((spu_frest_fraction_lut[k] >> (byte * 8)) & 0xffu);
+				hi_tbl[k] = static_cast<u8>((spu_frest_fraction_lut[k + 16] >> (byte * 8)) & 0xffu);
+			}
+			value_t<u8[16]> lo_w, hi_w;
+			lo_w.value = m_ir->CreateCall(swizzle, {llvm::ConstantDataVector::get(m_context, lo_tbl), idx_lo.value});
+			hi_w.value = m_ir->CreateCall(swizzle, {llvm::ConstantDataVector::get(m_context, hi_tbl), idx_lo.value});
+			const auto picked = eval(select(bit4, bitcast<u32[4]>(hi_w), bitcast<u32[4]>(lo_w)));
+			planes[byte] = eval(picked & 0xffu).value;
+		}
+		auto* b01 = m_ir->CreateOr(planes[0], m_ir->CreateShl(planes[1], 8));
+		value_t<u32[4]> res;
+		res.value = m_ir->CreateOr(b01, m_ir->CreateShl(planes[2], 16));
+		return res;
 	}
 
 	template <typename T>
@@ -8820,6 +8945,32 @@ public:
 			return eval(fmuladd(a, b, c, true));
 		}
 
+		if (m_wasm_aot)
+		{
+			// Split into two <2 x float> halves so LLVM emits f64x2.promote_low_f32x4 +
+			// f32x4.demote_f64x2_zero with a unary upper-half shuffle instead of scalarizing.
+			auto* f32x2_ty = llvm::FixedVectorType::get(get_type<f32>(), 2);
+			auto* f64x2_ty = llvm::FixedVectorType::get(get_type<f64>(), 2);
+			auto* fma_fn = llvm::Intrinsic::getOrInsertDeclaration(m_module, llvm::Intrinsic::fmuladd, {f64x2_ty});
+			auto* zero_f32x2 = llvm::UndefValue::get(f32x2_ty);
+			const auto split_lo = [&](llvm::Value* v) { return m_ir->CreateShuffleVector(v, v, {0, 1}); };
+			const auto split_hi = [&](llvm::Value* v) { return m_ir->CreateShuffleVector(v, v, {2, 3}); };
+			const auto half_fma = [&](llvm::Value* va, llvm::Value* vb, llvm::Value* vc)
+			{
+				auto* pa = m_ir->CreateFPExt(va, f64x2_ty);
+				auto* pb = m_ir->CreateFPExt(vb, f64x2_ty);
+				auto* pc = m_ir->CreateFPExt(vc, f64x2_ty);
+				auto* pr = m_ir->CreateCall(fma_fn, {pa, pb, pc});
+				return m_ir->CreateFPTrunc(pr, f32x2_ty);
+			};
+			(void)zero_f32x2;
+			auto* lo = half_fma(split_lo(a.value), split_lo(b.value), split_lo(c.value));
+			auto* hi = half_fma(split_hi(a.value), split_hi(b.value), split_hi(c.value));
+			value_t<f32[4]> res;
+			res.value = m_ir->CreateShuffleVector(lo, hi, {0, 1, 2, 3});
+			return res;
+		}
+
 		// Convert to doubles
 		const auto xa = fpcast<f64[4]>(a);
 		const auto xb = fpcast<f64[4]>(b);
@@ -9305,6 +9456,10 @@ public:
 					hi_lut.value = llvm::ConstantDataVector::get(m_context, llvm::ArrayRef(spu_frest_fraction_lut + 16, 16));
 
 					b = vperm2d128From512(lo_lut, a_fraction, hi_lut);
+				}
+				else if (m_wasm_aot)
+				{
+					b = spu_wasm_frest_lut(eval(a_fraction));
 				}
 				else
 				{
