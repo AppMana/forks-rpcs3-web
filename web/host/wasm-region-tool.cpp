@@ -130,6 +130,20 @@ namespace
 			: wasm_codegen::region_statistics{};
 		const auto inlined_reads = opts.inline_reads ? wasm_codegen::inline_vm_reads(*module) : 0;
 		const auto inlined_writes = opts.inline_writes ? wasm_codegen::inline_vm_writes(*module) : 0;
+		if (opts.optimize_ir && tm && (inlined_reads || inlined_writes))
+		{
+			llvm::FunctionAnalysisManager fam;
+			llvm::PassBuilder pb(tm);
+			pb.registerFunctionAnalyses(fam);
+			llvm::FunctionPassManager fpm;
+			fpm.addPass(llvm::EarlyCSEPass(true));
+			fpm.addPass(llvm::SimplifyCFGPass());
+			for (auto& fn : *module)
+			{
+				if (!fn.isDeclaration())
+					fpm.run(fn, fam);
+			}
+		}
 		const auto swizzles = opts.unary_swizzles ? wasm_codegen::lower_unary_byte_shuffles(*module) : 0;
 		if (!opts.pic)
 		{

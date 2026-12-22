@@ -326,6 +326,15 @@ private:
 	u64 m_last_vertex_env_offset = 0;
 	u64 m_last_fragment_offset = 0;
 	u64 m_last_fragment_bytes = 0;
+	struct uniform_dedup_entry
+	{
+		u64 hash = 0;
+		u64 offset = 0;
+		u32 size = 0;
+		WGPUBuffer buffer = nullptr;
+	};
+	std::array<uniform_dedup_entry, 64> m_uniform_dedup_cache{};
+	WGPUBindGroup m_last_texture_bind_group = nullptr;
 
 	ring_buffer m_uniform_ring;
 	ring_buffer m_stream_ring;

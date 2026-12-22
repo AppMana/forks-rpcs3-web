@@ -5954,8 +5954,11 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 					// Write to LS
 					std::memcpy(dst, dst0, size0);
 
-					// Validate data
-					if (std::memcmp(dst0, &cpu->rdata[eal & 127], size0) != 0)
+					// Validate data (SIMD128 cmp_rdata fast path for full 128 B reservation lines)
+					const bool changed = (size0 == 128)
+						? !cmp_rdata(*reinterpret_cast<const spu_rdata_t*>(dst0), *reinterpret_cast<const spu_rdata_t*>(&cpu->rdata[eal & 127]))
+						: (std::memcmp(dst0, &cpu->rdata[eal & 127], size0) != 0);
+					if (changed)
 					{
 						cpu->set_events(SPU_EVENT_LR);
 						cpu->raddr = 0;

@@ -1048,6 +1048,8 @@ void WebGPUDirectGSRender::submit(bool recycle_rings)
 	m_uniform_ring.uploaded = 0;
 	m_last_fragment_buffer = nullptr;
 	m_last_vertex_env_buffer = nullptr;
+	m_uniform_dedup_cache.fill({});
+	m_last_texture_bind_group = nullptr;
 	// Retain unchanged persistent streams across submissions while there is room
 	// to append a new range. The guest-byte comparison still validates every hit.
 	// Leave at least a quarter of the ring for the next frame's new streams.
@@ -1416,7 +1418,8 @@ bool WebGPUDirectGSRender::scaled_image_from_memory(const rsx::blit_src_info& sr
 		}
 
 		const usz bytes = usz{row_bytes} * dst.clip_height;
-		m_decode_staging.resize(bytes);
+		if (m_decode_staging.size() < bytes)
+			m_decode_staging.resize(bytes);
 		for (u32 row = 0; row < dst.clip_height; ++row)
 		{
 			const u8* input = src.pixels + row * src.pitch;
@@ -1605,6 +1608,8 @@ u64 WebGPUDirectGSRender::ring_allocate(ring_buffer& ring, u64 bytes, WGPUBuffer
 		{
 			m_last_fragment_buffer = nullptr;
 			m_last_vertex_env_buffer = nullptr;
+	m_uniform_dedup_cache.fill({});
+	m_last_texture_bind_group = nullptr;
 		}
 		// Keep offset zero as zero-initialized storage for unused vertex streams.
 		ring.offset = reserved;
@@ -3207,6 +3212,13 @@ void WebGPUDirectGSRender::end()
 			layout_words[3] = 0;
 			m_draw_processor.fill_vertex_layout_state(m_vertex_layout, current_vp_metadata, upload.first_vertex, upload.allocated_vertex_count, reinterpret_cast<s32*>(layout_words + 4), 0, 0);
 
+			u64 env_hash = 14695981039346656037ull;
+			for (std::byte b : vertex_state)
+			{
+				env_hash ^= static_cast<u8>(b);
+				env_hash *= 1099511628211ull;
+			}
+			auto& dedup_slot = m_uniform_dedup_cache[env_hash & (m_uniform_dedup_cache.size() - 1)];
 			if (m_last_vertex_env_buffer == m_uniform_ring.buffer &&
 				!std::memcmp(vertex_state.data(), m_uniform_ring.staging.data() + m_last_vertex_env_offset, vertex_state.size()))
 			{
@@ -3214,10 +3226,20 @@ void WebGPUDirectGSRender::end()
 				m_uniform_ring.offset = uniform_offset;
 				uniform_offset = m_last_vertex_env_offset;
 			}
+			else if (dedup_slot.buffer == m_uniform_ring.buffer && dedup_slot.hash == env_hash &&
+				dedup_slot.size == vertex_state.size() &&
+				!std::memcmp(vertex_state.data(), m_uniform_ring.staging.data() + dedup_slot.offset, vertex_state.size()))
+			{
+				m_uniform_ring.offset = uniform_offset;
+				uniform_offset = dedup_slot.offset;
+				m_last_vertex_env_buffer = m_uniform_ring.buffer;
+				m_last_vertex_env_offset = uniform_offset;
+			}
 			else
 			{
 				m_last_vertex_env_buffer = m_uniform_ring.buffer;
 				m_last_vertex_env_offset = uniform_offset;
+				dedup_slot = {env_hash, uniform_offset, static_cast<u32>(vertex_state.size()), m_uniform_ring.buffer};
 			}
 
 			if (!clause_frag_uploaded)

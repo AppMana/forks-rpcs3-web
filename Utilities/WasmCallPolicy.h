@@ -1686,7 +1686,7 @@ namespace wasm_codegen
 			{
 				auto* host_ptr = emit_branchless_stack_host_ptr(call, guest_addr, mod16, pages_ty, pages, quad_cache);
 				llvm::IRBuilder<> ir(call);
-				auto* loaded = ir.CreateAlignedLoad(val_ty, host_ptr, llvm::Align(1), true, "vmsr");
+				auto* loaded = ir.CreateAlignedLoad(val_ty, host_ptr, llvm::Align(byte_width), false, "vmsr");
 				call->replaceAllUsesWith(loaded);
 				call->eraseFromParent();
 				continue;
@@ -2193,7 +2193,7 @@ namespace wasm_codegen
 			{
 				auto* host_ptr = emit_branchless_stack_host_ptr(call, guest_addr, mod16, pages_ty, pages, quad_cache);
 				llvm::IRBuilder<> ir(call);
-				ir.CreateAlignedStore(val, host_ptr, llvm::Align(1), true);
+				ir.CreateAlignedStore(val, host_ptr, llvm::Align(byte_width), false);
 				call->eraseFromParent();
 				++inlined_count;
 				continue;
