@@ -60,6 +60,7 @@ namespace vm
 	// Soft write-watch page table mirroring g_web_pages. Non-null only for writable,
 	// non-executable pages with no active RSX cache watch or SPU/RSX reservation waiter.
 	extern std::array<u8*, 0x100000> g_web_write_pages;
+	extern std::array<std::atomic<u16>, 0x100000> g_web_write_page_watches;
 	void web_watch_write_pages(u32 addr, u32 size) noexcept;
 	void web_set_write_page_waiter(u32 addr, bool add) noexcept;
 	void web_refresh_write_page(u32 page) noexcept;
