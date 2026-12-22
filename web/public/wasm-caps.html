@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>rpcs3-web Wasm / Safari Capabilities Probe</title>
+  <style>
+    body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 16px; background: #0d1117; color: #e6edf3; }
+    h1 { font-size: 18px; margin-bottom: 12px; }
+    .row { display: flex; justify-content: space-between; gap: 12px; padding: 8px 10px; border-bottom: 1px solid #21262d; }
+    .pass { color: #3fb950; font-weight: 600; }
+    .fail { color: #f85149; font-weight: 600; }
+    .warn { color: #d29922; font-weight: 600; }
+    pre { background: #161b22; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
+    button { margin-top: 12px; padding: 8px 14px; font-family: inherit; background: #238636; color: #fff; border: 0; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <h1>rpcs3-web Wasm / WebGPU Capability Probe</h1>
+  <div id="results">Running probes…</div>
+  <button id="copy">Copy JSON</button>
+  <pre id="raw"></pre>
+  <script type="module">
+    const results = {};
+    const rows = [];
+    const add = (name, ok, detail, level) => {
+      results[name] = { ok, detail };
+      const cls = level || (ok ? "pass" : "fail");
+      const label = ok ? "PASS" : "FAIL";
+      rows.push(`<div class="row"><span>${name}</span><span class="${cls}">${label}${detail ? ` — ${detail}` : ""}</span></div>`);
+    };
+
+    const checkValidate = (bytes) => {
+      try { return WebAssembly.validate(new Uint8Array(bytes)); } catch { return false; }
+    };
+
+    // 1. Environment & COOP/COEP
+    add("UserAgent", true, navigator.userAgent, "warn");
+    add("crossOriginIsolated", !!globalThis.crossOriginIsolated, String(!!globalThis.crossOriginIsolated));
+    add("SharedArrayBuffer", typeof SharedArrayBuffer === "function", typeof SharedArrayBuffer);
+    add("hardwareConcurrency", true, String(navigator.hardwareConcurrency ?? "unknown"), "warn");
+    add("deviceMemory", true, String(navigator.deviceMemory ?? "unknown"), "warn");
+
+    // 2. Wasm feature validation (minimal valid binary modules)
+    // Memory64: (module (memory i64 1))
+    const m64Validate = checkValidate([
+      0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,
+      0x05,0x03,0x01,0x04,0x01
+    ]);
+    add("Wasm Memory64 (validate)", m64Validate, m64Validate ? "i64 memory supported" : "not supported");
+
+    // Tail calls: (module (func $f return_call $f))
+    const tailCall = checkValidate([
+      0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,
+      0x01,0x04,0x01,0x60,0x00,0x00,
+      0x03,0x02,0x01,0x00,
+      0x0a,0x06,0x01,0x04,0x00,0x12,0x00,0x0b
+    ]);
+    add("Wasm Tail Calls (return_call)", tailCall);
+
+    // SIMD128: (module (func (result v128) v128.const ...))
+    const simd128 = checkValidate([
+      0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,
+      0x01,0x05,0x01,0x60,0x00,0x01,0x7b,
+      0x03,0x02,0x01,0x00,
+      0x0a,0x16,0x01,0x14,0x00,0xfd,0x0c,
+      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x0b
+    ]);
+    add("Wasm SIMD128", simd128);
+
+    // Relaxed SIMD: (module (func (param v128 v128 v128) (result v128) local.get 0 local.get 1 local.get 2 f32x4.relaxed_madd))
+    const relaxedSimd = checkValidate([
+      0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,
+      0x01,0x08,0x01,0x60,0x03,0x7b,0x7b,0x7b,0x01,0x7b,
+      0x03,0x02,0x01,0x00,
+      0x0a,0x0c,0x01,0x0a,0x00,0x20,0x00,0x20,0x01,0x20,0x02,0xfd,0xa5,0x02,0x0b
+    ]);
+    add("Wasm Relaxed SIMD (f32x4.relaxed_madd)", relaxedSimd);
+
+    // JSPI
+    const jspi = typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function";
+    add("Wasm JSPI (Suspending/promising)", jspi);
+
+    // Wasm threads (shared memory)
+    let sharedMem = false;
+    let sharedDetail = "";
+    try {
+      const m = new WebAssembly.Memory({ initial: 16, maximum: 1024, shared: true });
+      sharedMem = m.buffer instanceof SharedArrayBuffer;
+      sharedDetail = sharedMem ? "SharedArrayBuffer OK" : "buffer not SAB";
+    } catch (e) {
+      sharedDetail = String(e.message || e);
+    }
+    add("Wasm Shared Memory (Threads)", sharedMem, sharedDetail);
+
+    // Memory64 live instantiation tests (1 page, 2 GiB max, 4 GiB max)
+    const testMem64 = (label, maxPages) => {
+      try {
+        const mem = new WebAssembly.Memory({ initial: 1, maximum: maxPages, index: "i64" });
+        add(label, true, `buffer=${mem.buffer.byteLength} bytes, maxPages=${maxPages}`);
+      } catch (e) {
+        add(label, false, String(e.message || e));
+      }
+    };
+    testMem64("Memory64 JS API (64 MiB max)", 1024);
+    testMem64("Memory64 JS API (4 GiB max sparse)", 65536);
+
+    // Shared 1 GiB / 2 GiB Wasm32 allocation test (matches rpcs3-web)
+    for (const mb of [512, 1024, 1536, 2048]) {
+      const pages = (mb * 1024 * 1024) / 65536;
+      try {
+        const mem = new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true });
+        add(`Shared Wasm32 ${mb} MiB`, mem.buffer instanceof SharedArrayBuffer, `${mem.buffer.byteLength / (1024 * 1024)} MiB`);
+      } catch (e) {
+        add(`Shared Wasm32 ${mb} MiB`, false, String(e.message || e));
+      }
+    }
+
+    // 3. WebGPU probe
+    if (navigator.gpu) {
+      try {
+        const adapter = await navigator.gpu.requestAdapter();
+        if (!adapter) {
+          add("WebGPU adapter", false, "requestAdapter() returned null");
+        } else {
+          const info = adapter.info || {};
+          const features = [...adapter.features].sort();
+          add("WebGPU adapter", true, `${info.vendor || ""} ${info.architecture || ""} ${info.description || ""}`.trim());
+          add("WebGPU maxBufferSize", true, `${Math.round(adapter.limits.maxBufferSize / (1024 * 1024))} MiB`, "warn");
+          add("WebGPU maxStorageBufferBindingSize", true, `${Math.round(adapter.limits.maxStorageBufferBindingSize / (1024 * 1024))} MiB`, "warn");
+          add("WebGPU features", true, features.join(", "), "warn");
+          results.webgpuLimits = {
+            maxBufferSize: adapter.limits.maxBufferSize,
+            maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+            maxComputeWorkgroupStorageSize: adapter.limits.maxComputeWorkgroupStorageSize,
+            maxComputeInvocationsPerWorkgroup: adapter.limits.maxComputeInvocationsPerWorkgroup,
+            maxTextureDimension2D: adapter.limits.maxTextureDimension2D,
+            features,
+          };
+        }
+      } catch (e) {
+        add("WebGPU adapter", false, String(e.message || e));
+      }
+    } else {
+      add("WebGPU", false, "navigator.gpu unavailable");
+    }
+
+    document.getElementById("results").innerHTML = rows.join("");
+    const json = JSON.stringify(results, null, 2);
+    document.getElementById("raw").textContent = json;
+    document.getElementById("copy").onclick = () => navigator.clipboard?.writeText(json);
+  </script>
+</body>
+</html>
