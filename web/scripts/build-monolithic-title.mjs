@@ -52,6 +52,7 @@ const spuArgs = [
   `--spu-lift-cache=${resolve(spuLiftCache)}`,
   `--jobs=${jobs}`,
   ...(pruneUnused ? ["--spu-prune-unused"] : []),
+  ...(memory64 ? ["--memory64"] : []),
 ];
 execFileSync(process.execPath, spuArgs, { cwd: repoRoot, stdio: "inherit" });
 

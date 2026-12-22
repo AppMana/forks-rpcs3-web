@@ -1521,7 +1521,7 @@ namespace wasm_codegen
 				auto* base = ir.CreateAlignedLoad(i64_ty, flat_base_global, llvm::Align(8), false, "vmflatbase");
 				auto* ea = ir.CreateZExt(call->getArgOperand(0), i64_ty, "vmflatea");
 				auto* ptr = ir.CreateIntToPtr(ir.CreateAdd(base, ea, "vmflataddr"), llvm::PointerType::getUnqual(ctx), "vmflatptr");
-				auto* loaded = ir.CreateAlignedLoad(call->getType(), ptr, llvm::Align(1), true, "vmflatv");
+				auto* loaded = ir.CreateAlignedLoad(call->getType(), ptr, llvm::Align(1), false, "vmflatv");
 				loaded->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_guest_ram_tag);
 				call->replaceAllUsesWith(loaded);
 				call->eraseFromParent();
@@ -1917,6 +1917,59 @@ namespace wasm_codegen
 
 	inline unsigned inline_vm_writes(llvm::Module& module)
 	{
+		if (module.getTargetTriple().isArch64Bit())
+		{
+			// Memory64 (wasm64, Safari 27.3+ / Chrome): flat 4 GiB guest window via
+			// @__rpcs3_guest_flat_base eliminates page-table lookup + branch on writes.
+			auto& ctx = module.getContext();
+			auto* i64_ty = llvm::Type::getInt64Ty(ctx);
+			auto* v2i64_ty = llvm::FixedVectorType::get(i64_ty, 2);
+			auto* flat_base_global = module.getOrInsertGlobal("__rpcs3_guest_flat_base", i64_ty);
+			auto* tbaa_root = llvm::MDNode::get(ctx, llvm::MDString::get(ctx, "rpcs3.tbaa"));
+			auto* tbaa_guest_ram_type = llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "rpcs3.guest_ram"), tbaa_root, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
+			auto* tbaa_guest_ram_tag = llvm::MDNode::get(ctx, {tbaa_guest_ram_type, tbaa_guest_ram_type, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
+			std::vector<llvm::CallInst*> flat_calls;
+			std::vector<llvm::CallInst*> flat_calls128;
+			for (auto& function : module)
+				for (auto& block : function)
+					for (auto& inst : block)
+						if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst))
+							if (const auto* callee = call->getCalledFunction(); callee && callee->isDeclaration())
+							{
+								const auto name = callee->getName();
+								if ((name == "rpcs3_web_vm_write8_raw" || name == "rpcs3_web_vm_write16_raw"
+									|| name == "rpcs3_web_vm_write32_raw" || name == "rpcs3_web_vm_write64_raw")
+									&& call->arg_size() == 2 && call->getType()->isVoidTy())
+									flat_calls.push_back(call);
+								else if (name == "rpcs3_web_vm_write128_parts"
+									&& call->arg_size() == 3 && call->getType()->isVoidTy())
+									flat_calls128.push_back(call);
+							}
+			for (auto* call : flat_calls)
+			{
+				llvm::IRBuilder<> ir(call);
+				auto* base = ir.CreateAlignedLoad(i64_ty, flat_base_global, llvm::Align(8), false, "vmflatwbase");
+				auto* ea = ir.CreateZExt(call->getArgOperand(0), i64_ty, "vmflatwea");
+				auto* ptr = ir.CreateIntToPtr(ir.CreateAdd(base, ea, "vmflatwaddr"), llvm::PointerType::getUnqual(ctx), "vmflatwptr");
+				auto* st = ir.CreateAlignedStore(call->getArgOperand(1), ptr, llvm::Align(1), false);
+				st->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_guest_ram_tag);
+				call->eraseFromParent();
+			}
+			for (auto* call : flat_calls128)
+			{
+				llvm::IRBuilder<> ir(call);
+				auto* base = ir.CreateAlignedLoad(i64_ty, flat_base_global, llvm::Align(8), false, "vmflatw128base");
+				auto* ea = ir.CreateZExt(call->getArgOperand(0), i64_ty, "vmflatw128ea");
+				auto* ptr = ir.CreateIntToPtr(ir.CreateAdd(base, ea, "vmflatw128addr"), llvm::PointerType::getUnqual(ctx), "vmflatw128ptr");
+				llvm::Value* vec = llvm::PoisonValue::get(v2i64_ty);
+				vec = ir.CreateInsertElement(vec, call->getArgOperand(1), ir.getInt32(0));
+				vec = ir.CreateInsertElement(vec, call->getArgOperand(2), ir.getInt32(1));
+				auto* st = ir.CreateAlignedStore(vec, ptr, llvm::Align(1), false);
+				st->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_guest_ram_tag);
+				call->eraseFromParent();
+			}
+			return static_cast<unsigned>(flat_calls.size() + flat_calls128.size());
+		}
 		std::vector<llvm::CallInst*> calls;
 		std::vector<llvm::CallInst*> calls128;
 		for (auto& function : module)

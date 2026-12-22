@@ -243,7 +243,7 @@ function existingBootManifest(executables) {
   }
   const path = join(output, inventory.ppu);
   const manifest = JSON.parse(readFileSync(path, "utf8"));
-  if (manifest.schema !== "ppu-codegen-v2" || manifest.target !== "wasm32" || !Array.isArray(manifest.parts) || !manifest.parts.length) {
+  if (manifest.schema !== "ppu-codegen-v2" || (manifest.target !== "wasm32" && manifest.target !== "wasm64") || !Array.isArray(manifest.parts) || !manifest.parts.length) {
     throw new Error("Invalid title PPU AOT manifest");
   }
   return { path, manifest };

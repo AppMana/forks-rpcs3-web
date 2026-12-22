@@ -151,13 +151,15 @@ const regionHandoff = !!edgeProfilePath || (profileEdges && baseManifest?.chainA
 const regions = options.includes("--regions") || !!edgeProfilePath;
 const unarySwizzles = options.includes("--unary-swizzles");
 const staticLib = options.includes("--static-lib");
+const memory64 = options.includes("--memory64");
+const wasmTarget = memory64 ? "wasm64-unknown-unknown" : "wasm32-unknown-unknown";
 const directExits = options.includes("--direct-exits") || !!edgeProfilePath || (regionHandoff && baseManifest?.dispatchMarkerAbi === 1);
 const companion = [];
 if (chain) {
   const source = fileURLToPath(new URL("../host/spu/chain.c", import.meta.url));
   const ir = join(outputDirectory, "spu-chain.ll");
   execFileSync(process.env.RPCS3_CLANG || "/usr/lib/llvm-22/bin/clang", [
-    "--target=wasm32-unknown-unknown", "-O3", "-ffreestanding", "-matomics", "-mbulk-memory",
+    `--target=${wasmTarget}`, "-O3", "-ffreestanding", "-matomics", "-mbulk-memory",
     ...(staticLib ? [] : ["-fPIC"]), "-S", "-emit-llvm", source, "-o", ir,
     "-DRPCS3_SPU_CHAIN_WGSL_HANDOFF=1",
     ...(profileEdges ? ["-DRPCS3_SPU_CHAIN_PROFILE=1"] : []),

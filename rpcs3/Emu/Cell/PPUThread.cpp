@@ -602,6 +602,8 @@ namespace
 	};
 #ifdef __wasm32__
 	static_assert(offsetof(ppu_web_dispatch_directory, page_seg0) == 0x40000, "compiled blocks read page_seg0 at +0x40000 from m_exec");
+#elif defined(__wasm64__)
+	static_assert(offsetof(ppu_web_dispatch_directory, page_seg0) == 0x80000, "compiled blocks read page_seg0 at +0x80000 from m_exec on wasm64");
 #endif
 
 	ppu_web_dispatch_directory s_ppu_web_dispatch_dir{};
