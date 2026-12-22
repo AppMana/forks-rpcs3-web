@@ -77,3 +77,13 @@ test("inline_vm_writes lowers rpcs3_web_vm_write128_parts through __rpcs3_guest_
   assert.match(policy, /calls128\.push_back\(call\)/, "must collect rpcs3_web_vm_write128_parts calls");
   assert.match(policy, /vmhw128pv/, "must emit __rpcs3_guest_write_pages fast path for 128-bit stores");
 });
+
+test("Safari 27.3.1 baseline: opt-in RPCS3_WEB_MEMORY64 and no relaxed-simd in Wasm codegen", () => {
+  const cmake = read("rpcs3/CMakeLists.txt");
+  const compiler = read("tools/recomp/ModuleCompiler.cpp");
+  const caps = read("web/public/wasm-caps.html");
+  assert.match(cmake, /option\(RPCS3_WEB_MEMORY64/, "CMake must expose opt-in RPCS3_WEB_MEMORY64");
+  assert.doesNotMatch(cmake, /-mrelaxed-simd/, "must not require relaxed-simd (unsupported on Safari 27.3.1)");
+  assert.doesNotMatch(compiler, /-mrelaxed-simd/, "ModuleCompiler must not emit relaxed-simd (unsupported on Safari 27.3.1)");
+  assert.match(caps, /Worker Atomics\.wait\/notify/, "wasm-caps.html must test live multi-worker Atomics");
+});

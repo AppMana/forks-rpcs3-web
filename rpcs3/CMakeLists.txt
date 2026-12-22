@@ -46,6 +46,13 @@ if(RPCS3_WEB)
 		"Initial Wasm linear-memory size for the full browser runtime" FORCE)
 	option(RPCS3_WEB_ALLOW_MEMORY_GROWTH
 		"Allow the full browser runtime to grow its shared Wasm memory" ON)
+	option(RPCS3_WEB_MEMORY64
+		"Opt-in Memory64 (i64 memory index) targeting Safari 27.3+ / Chrome" OFF)
+	if(RPCS3_WEB_MEMORY64)
+		add_compile_options("-sMEMORY64=1")
+		add_link_options("-sMEMORY64=1")
+		add_compile_definitions(RPCS3_WEB_MEMORY64=1)
+	endif()
 	set(RPCS3_WEB_MALLOC "mimalloc" CACHE STRING
 		"Emscripten malloc implementation (dlmalloc, emmalloc, mimalloc)")
 	if(RPCS3_WEB_MALLOC STREQUAL "mimalloc")
