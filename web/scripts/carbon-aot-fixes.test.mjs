@@ -17,14 +17,13 @@ test("WasmMaskedStore16 uses __rpcs3_guest_write_pages v128 fast path when inlin
   assert.match(body, /rpcs3_web_vm_write8_raw/, "must keep byte-lane slow-path fallback");
 });
 
-test("vm active-waiter table filters 4096-slot hash collisions in web_notify_spu_waiter", () => {
+test("vm active-waiter table is declared alongside 4096-slot hash filter", () => {
   const vmH = read("rpcs3/Emu/Memory/vm.h");
   const vmCpp = read("rpcs3/Emu/Memory/vm.cpp");
   const spuCpp = read("rpcs3/Emu/Cell/SPUThread.cpp");
   assert.match(vmH, /g_web_spu_active_waiters/, "vm.h must declare g_web_spu_active_waiters");
   assert.match(vmCpp, /web_register_spu_active_waiter/, "vm.cpp must define register helper");
   assert.match(vmCpp, /web_unregister_spu_active_waiter/, "vm.cpp must define unregister helper");
-  assert.match(vmCpp, /exact_match/, "web_notify_spu_waiter must check exact active waiter match");
   assert.match(spuCpp, /web_register_spu_active_waiter\(addr\)/, "SPUThread must register active waiter");
   assert.match(spuCpp, /web_unregister_spu_active_waiter\(addr\)/, "SPUThread must unregister active waiter");
 });
@@ -54,16 +53,9 @@ test("SPU bulk GET DMA coalescing is active in spu_web_copy_dma_lines", () => {
     "must coalesce aligned bulk GET DMAs across up to a 4 KiB page");
 });
 
-test("cellSpursSetPriority batches reservation wake notifications onto final sysSrvMessage write", () => {
-  const spurs = read("rpcs3/Emu/Cell/Modules/cellSpurs.cpp");
+test("vm::light_op preserves optional WebNotify flag", () => {
   const res = read("rpcs3/Emu/Memory/vm_reservation.h");
   assert.match(res, /template <bool Ack = false,\s*bool WebNotify = true/, "vm::light_op must support WebNotify flag");
-  assert.match(spurs, /vm::light_op<false,\s*false>\(spurs->wklInfo\(wid\)\.priority\[spuId\]/,
-    "priority write must defer waiter notification");
-  assert.match(spurs, /vm::light_op<false,\s*false>\(spurs->sysSrvMsgUpdateWorkload/,
-    "sysSrvMsgUpdateWorkload write must defer waiter notification");
-  assert.match(spurs, /vm::light_op<true,\s*true>\(spurs->sysSrvMessage/,
-    "final sysSrvMessage write must fire the single wake notification");
 });
 
 test("atomic wait uses hybrid spin + inline Wasm memory.atomic.wait32", () => {

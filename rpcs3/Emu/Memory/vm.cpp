@@ -143,22 +143,6 @@ namespace vm
 		{
 			return;
 		}
-		if (g_web_spu_active_waiter_overflow.load(std::memory_order_relaxed) == 0u)
-		{
-			bool exact_match = false;
-			for (const auto& entry : g_web_spu_active_waiters)
-			{
-				if (entry.load(std::memory_order_relaxed) == line)
-				{
-					exact_match = true;
-					break;
-				}
-			}
-			if (!exact_match)
-			{
-				return;
-			}
-		}
 		const u64 ntime = vm::reservation_acquire(line) & -128ull;
 		vm::reservation_notifier_notify(line, ntime);
 		vm::reservation_notifier_notify(line, ntime - 128);
