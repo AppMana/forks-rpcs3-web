@@ -46,7 +46,7 @@ if(RPCS3_WEB)
 		"Initial Wasm linear-memory size for the full browser runtime" FORCE)
 	option(RPCS3_WEB_ALLOW_MEMORY_GROWTH
 		"Allow the full browser runtime to grow its shared Wasm memory" ON)
-	set(RPCS3_WEB_MALLOC "dlmalloc" CACHE STRING
+	set(RPCS3_WEB_MALLOC "mimalloc" CACHE STRING
 		"Emscripten malloc implementation (dlmalloc, emmalloc, mimalloc)")
 	# The shipped runtime is what Mobile Safari has to download and compile
 	# without a code cache, so it carries no name section or assertion code.
