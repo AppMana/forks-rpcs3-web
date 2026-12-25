@@ -2153,8 +2153,9 @@ extern "C" bool spu_web_fast_mfc_cmd(spu_thread& spu) noexcept
 	if (cmd_base != MFC_GET_CMD && cmd_base != MFC_PUT_CMD)
 		return false;
 	const u32 sz = spu.ch_mfc_cmd.size;
+	if (!sz) return true;
 	const u32 eal = spu.ch_mfc_cmd.eal;
-	if (!sz || sz > 0x4000u || eal >= 0x40000000u || eal + sz > 0x40000000u)
+	if (sz > 0x4000u || eal >= 0x40000000u || eal + sz > 0x40000000u)
 		return false;
 	const u32 p0 = eal >> 12;
 	const u32 p1 = (eal + sz - 1u) >> 12;
@@ -6942,7 +6943,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 					std::array<const u8*, fetch_size> sources;
 					std::array<u32, fetch_size> offsets;
 					std::array<u64, fetch_size> stamps{};
-					bool can_single_fence = accurate;
+					bool can_rank1 = accurate;
 					for (u32 i = 0; i < fetch_size; ++i)
 					{
 						const u32 ea = items[i].ea;
@@ -6951,20 +6952,20 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 						sources[i] = spu_web_dma_contiguous_ptr(ea, static_cast<u16>(element_size));
 						if (!sources[i]) return false;
 						offsets[i] = ea & 0xf;
-						if (can_single_fence && ea < rsx::constants::local_mem_base && ((ea >> 7) == ((ea + element_size - 1) >> 7)))
+						if (can_rank1 && ea < (vm::web_page_rsrv_pages << 12) && ((ea >> 12) == ((ea + element_size - 1) >> 12)))
 						{
-							const u64 s = vm::reservation_acquire(ea).load();
-							if (s & vm::rsrv_lock_mask)
-								can_single_fence = false;
+							const u64 s = vm::g_web_page_rsrv_state[ea >> 12].load(std::memory_order_acquire);
+							if (s & vm::web_page_rsrv_waiter_mask)
+								can_rank1 = false;
 							else
 								stamps[i] = s;
 						}
 						else
 						{
-							can_single_fence = false;
+							can_rank1 = false;
 						}
 					}
-					if (can_single_fence)
+					if (can_rank1)
 					{
 						for (u32 i = 0; i < fetch_size; ++i)
 							std::memcpy(ls + arg_lsa + i * stride + offsets[i], sources[i], element_size);
@@ -6972,7 +6973,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 						bool all_ok = true;
 						for (u32 i = 0; i < fetch_size; ++i)
 						{
-							if (vm::reservation_acquire(items[i].ea).load() != stamps[i])
+							if (vm::g_web_page_rsrv_state[items[i].ea >> 12].load(std::memory_order_acquire) != stamps[i])
 							{
 								all_ok = false;
 								break;

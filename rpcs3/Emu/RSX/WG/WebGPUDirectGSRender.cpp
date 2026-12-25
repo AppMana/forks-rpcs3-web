@@ -3182,7 +3182,7 @@ void WebGPUDirectGSRender::end()
 		bool reuse_stream = cached_stream && cached_stream->stream_hash == stream_hash
 			&& cached_stream->size == requirements.first && cached_stream->generation == m_stream_cache_generation;
 		u64 current_page_version = 0;
-		if (cached_stream && requirements.first)
+		if (cached_stream && requirements.first && cached_stream->mutations < 2)
 		{
 			for (auto* block : m_vertex_layout.interleaved_blocks)
 			{
