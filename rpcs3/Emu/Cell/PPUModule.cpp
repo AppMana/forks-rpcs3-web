@@ -1200,13 +1200,31 @@ static auto ppu_load_exports(const ppu_module<lv2_obj>& _module, ppu_linkage_inf
 				const bool web_hle_first = _sf != nullptr && !g_web_strict_aot && !(_sf->flags & MFF_WEB_HLE_TRANSFER);
 				const bool firmware_aot = g_web_spurs_firmware_aot.load() && module_name == "cellSpurs";
 				constexpr u32 export_hle_flags = ppu_web_aot_hle_flags;
+				bool audited_spurs_hle = false;
+				if (_sf && !firmware_aot && !(_sf->flags & export_hle_flags)
+					&& ((_sf->flags & (MFF_SPURS_TASKSET | MFF_SPURS_TASKSET_EXIT_CODE | MFF_SPURS_INITIALIZE | MFF_SPURS_FINALIZE))
+						|| ((_sf->flags & MFF_SPURS_JOB_CHAIN) && g_web_spurs_job_chain_hle.load())))
+				{
+					if (const auto resources = ppu_web_find_spurs_firmware_resources(faddr))
+					{
+						const bool needs_exit = (_sf->flags & MFF_SPURS_TASKSET_EXIT_CODE) != 0;
+						const bool needs_job = (_sf->flags & MFF_SPURS_JOB_CHAIN) != 0;
+						const bool needs_kern = (_sf->flags & MFF_SPURS_INITIALIZE) != 0;
+						const bool needs_tear = (_sf->flags & MFF_SPURS_FINALIZE) != 0;
+						audited_spurs_hle = (!needs_exit || resources->exit_code_program)
+							&& (!needs_job || resources->job_policy_module)
+							&& (!needs_kern || resources->kernel2)
+							&& (!needs_tear || resources->stop_default_system_workload_pc);
+					}
+				}
 #else
 				constexpr bool web_hle_first = false;
 				constexpr bool firmware_aot = false;
 				constexpr u32 export_hle_flags = MFF_FORCED_HLE | MFF_PERFECT;
+				constexpr bool audited_spurs_hle = false;
 #endif
 
-				if (_sf && !firmware_aot && (web_hle_first || (_sf->flags & export_hle_flags)))
+				if (_sf && !firmware_aot && (web_hle_first || (_sf->flags & export_hle_flags) || audited_spurs_hle))
 				{
 					// Inject a branch to the HLE implementation
 					const u32 target = g_fxo->get<ppu_function_manager>().func_addr(_sf->index, true);
