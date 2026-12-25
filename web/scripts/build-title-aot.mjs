@@ -597,7 +597,14 @@ function buildTitle(scratch) {
       for (const name of baseImages) {
         const match = /_pc_([a-f0-9]{5})\.ls$/i.exec(name);
         if (!match) throw new Error(`Invalid SPU image filename: ${name}`);
-        buildSpuImage(join(imageDir, name), [Number.parseInt(match[1], 16)], `${label}/${name}`, kind !== "firmware");
+        const entryPc = Number.parseInt(match[1], 16);
+        const entries = [entryPc];
+        if (kind === "firmware" && hash === libsreSha256) {
+          // SPURS policy modules return to the kernel exit/select-workload vectors via indirect branches.
+          if (entryPc === 0x818) entries.push(0x808, 0x290);
+          else if (entryPc === 0x848) entries.push(0x838, 0x290);
+        }
+        buildSpuImage(join(imageDir, name), entries, `${label}/${name}`, kind !== "firmware");
       }
       const entry = { kind, file, sha256: hash, manifest: manifestPath && relative(output, manifestPath) };
       modules.set(key, entry);
