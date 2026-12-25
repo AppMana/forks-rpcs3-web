@@ -1,0 +1,181 @@
+{
+  "schema": 1,
+  "source": "web_dispatch_conformance.self",
+  "sourceSha256": "b768009030c44e1a9cd41462d1504b1cc3d147acbdc8d5dd9f81d578aa73bfdc",
+  "fragmentCount": 2,
+  "fragmentBytes": [
+    10341569,
+    1354003
+  ],
+  "linkedIrBytes": 11693028,
+  "wasmBytes": 1676914,
+  "wasmSha256": "4dade4b9236ab088f39ecb61bdfee1d05ffc5088690af1d13bf55eb698a0975f",
+  "imports": [
+    {
+      "module": "env",
+      "name": "memory",
+      "kind": "memory"
+    },
+    {
+      "module": "env",
+      "name": "__indirect_function_table",
+      "kind": "table"
+    },
+    {
+      "module": "env",
+      "name": "__stack_pointer",
+      "kind": "global"
+    },
+    {
+      "module": "env",
+      "name": "__memory_base",
+      "kind": "global"
+    },
+    {
+      "module": "env",
+      "name": "__table_base",
+      "kind": "global"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_write64_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "__check",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_read64_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_read8_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_write8_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_write32_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_read32_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "__syscall",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "__lwarx",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "__stwcx",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_read16_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_write16_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "__get_tb",
+      "kind": "function"
+    }
+  ],
+  "exportCount": 6658,
+  "guestBlockExportCount": 6640,
+  "runtimeExports": [
+    {
+      "name": "__wasm_call_ctors",
+      "kind": "function"
+    },
+    {
+      "name": "__tls_base",
+      "kind": "global"
+    },
+    {
+      "name": "__tls_size",
+      "kind": "global"
+    },
+    {
+      "name": "__tls_align",
+      "kind": "global"
+    },
+    {
+      "name": "__wasm_init_tls",
+      "kind": "function"
+    },
+    {
+      "name": "__lshrti3",
+      "kind": "function"
+    },
+    {
+      "name": "__ashlti3",
+      "kind": "function"
+    },
+    {
+      "name": "__multi3",
+      "kind": "function"
+    },
+    {
+      "name": "fma",
+      "kind": "function"
+    },
+    {
+      "name": "__ppu_block_index_v8_kusa_7kjzcVSWofiGYjKj3ed0g6_00001t_znver3_obj",
+      "kind": "function"
+    },
+    {
+      "name": "__ppu_block_index_v8_kusa_KuU8JU94xdEnQ2R3sXCtbt_0004YN_znver3_obj",
+      "kind": "function"
+    },
+    {
+      "name": "__ppu_blocks_v8_kusa_7kjzcVSWofiGYjKj3ed0g6_00001t_znver3_obj",
+      "kind": "global"
+    },
+    {
+      "name": "__ppu_blocks_v8_kusa_KuU8JU94xdEnQ2R3sXCtbt_0004YN_znver3_obj",
+      "kind": "global"
+    },
+    {
+      "name": "scalbn",
+      "kind": "function"
+    },
+    {
+      "name": "__dso_handle",
+      "kind": "global"
+    },
+    {
+      "name": "__wasm_first_page_end",
+      "kind": "global"
+    },
+    {
+      "name": "__wasm_init_memory_flag",
+      "kind": "global"
+    },
+    {
+      "name": "__wasm_init_memory",
+      "kind": "function"
+    }
+  ]
+}

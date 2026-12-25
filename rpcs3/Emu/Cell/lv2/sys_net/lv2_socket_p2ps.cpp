@@ -3,6 +3,7 @@
 #include "Utilities/Thread.h"
 #include "util/atomic.hpp"
 #include "lv2_socket_p2ps.h"
+#include "Emu/System.h"
 #include "Emu/NP/np_helpers.h"
 #include "nt_p2p_port.h"
 #include "network_context.h"
@@ -306,6 +307,25 @@ lv2_socket_p2ps::lv2_socket_p2ps(utils::serial& ar, lv2_socket_type type)
 	{
 		status = p2ps_stream_status::stream_disconnected;
 	}
+
+	if (port && vport)
+	{
+		Emu.PostponeInitCode([this]()
+		{
+			auto& nc = g_fxo->get<p2p_context>();
+			std::lock_guard list_lock(nc.list_p2p_ports_mutex);
+			nc.create_p2p_port(port);
+			auto& pport = ::at32(nc.list_p2p_ports, port);
+			native_socket = pport.p2p_socket;
+			std::lock_guard lock(pport.bound_p2p_vports_mutex);
+			pport.bound_p2ps_vports[vport].insert(lv2_id);
+			if (op_addr && op_vport)
+			{
+				const u64 key = op_addr | (static_cast<u64>(vport) << 32) | (static_cast<u64>(op_vport) << 48);
+				pport.bound_p2p_streams.emplace(key, lv2_id);
+			}
+		});
+	}
 }
 
 void lv2_socket_p2ps::save(utils::serial& ar)
@@ -529,6 +549,27 @@ void lv2_socket_p2ps::send_u2s_packet(std::vector<u8> data, const ::sockaddr_in*
 	char ip_str[16];
 	inet_ntop(AF_INET, &dst->sin_addr, ip_str, sizeof(ip_str));
 	sys_net.trace("[P2PS] Sending U2S packet on socket %d(id:%d): data(%d, seq %d, require_ack %d) to %s:%d", native_socket, lv2_id, data.size(), seq, require_ack, ip_str, std::bit_cast<u16, be_t<u16>>(dst->sin_port));
+
+#ifdef __EMSCRIPTEN__
+	if (native_socket == -1)
+	{
+		// No host datagram transport (see lv2_socket_p2p::sendto): loop local traffic back, drop the rest
+		if (np::is_loopback_destination(dst->sin_addr.s_addr))
+		{
+			::sockaddr_in src{};
+			src.sin_family = AF_INET;
+			src.sin_port = std::bit_cast<u16, be_t<u16>>(port);
+			src.sin_addr.s_addr = dst->sin_addr.s_addr;
+			g_fxo->get<p2p_context>().queue_loopback(port, src, data);
+		}
+		else
+		{
+			sys_net.error("[P2PS] Attempting to send a u2s packet failed: no host datagram transport");
+			return;
+		}
+	}
+	else
+#endif
 
 	while (np::sendto_possibly_ipv6(native_socket, reinterpret_cast<char*>(data.data()), ::size32(data), dst, 0) == -1)
 	{

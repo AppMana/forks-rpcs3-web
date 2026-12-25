@@ -5,6 +5,9 @@
 #include "Utilities/JIT.h"
 #include "util/v128.hpp"
 #include "util/simd.hpp"
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 #if !defined(_MSC_VER)
 #pragma GCC diagnostic push
@@ -222,6 +225,74 @@ namespace
 			return (u64{max_index} << 32) | u64{min_index};
 		}
 
+#if defined(__wasm_simd128__)
+		static u64 upload_untouched_wasm_u16(const be_t<u16>* src, u16* dst, u32 count)
+		{
+			const auto* s = reinterpret_cast<const u8*>(src);
+			auto* d = reinterpret_cast<u8*>(dst);
+			v128_t vmin = wasm_u16x8_splat(0xffffu);
+			v128_t vmax = wasm_u16x8_splat(0u);
+			u32 i = 0;
+			for (; i + 8 <= count; i += 8)
+			{
+				v128_t v = wasm_v128_load(s + i * 2);
+				v = wasm_i8x16_shuffle(v, v, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+				wasm_v128_store(d + i * 2, v);
+				vmin = wasm_u16x8_min(vmin, v);
+				vmax = wasm_u16x8_max(vmax, v);
+			}
+			u16 min_index = 0xffffu;
+			u16 max_index = 0u;
+			u16 tmp_min[8], tmp_max[8];
+			wasm_v128_store(tmp_min, vmin);
+			wasm_v128_store(tmp_max, vmax);
+			for (u32 k = 0; k < 8; ++k)
+			{
+				min_index = std::min(min_index, tmp_min[k]);
+				max_index = std::max(max_index, tmp_max[k]);
+			}
+			for (; i < count; ++i)
+			{
+				u16 index = src[i];
+				dst[i] = min_max(min_index, max_index, index);
+			}
+			return (u64{max_index} << 32) | u64{min_index};
+		}
+
+		static u64 upload_untouched_wasm_u32(const be_t<u32>* src, u32* dst, u32 count)
+		{
+			const auto* s = reinterpret_cast<const u8*>(src);
+			auto* d = reinterpret_cast<u8*>(dst);
+			v128_t vmin = wasm_u32x4_splat(0xffffffffu);
+			v128_t vmax = wasm_u32x4_splat(0u);
+			u32 i = 0;
+			for (; i + 4 <= count; i += 4)
+			{
+				v128_t v = wasm_v128_load(s + i * 4);
+				v = wasm_i8x16_shuffle(v, v, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+				wasm_v128_store(d + i * 4, v);
+				vmin = wasm_u32x4_min(vmin, v);
+				vmax = wasm_u32x4_max(vmax, v);
+			}
+			u32 min_index = 0xffffffffu;
+			u32 max_index = 0u;
+			u32 tmp_min[4], tmp_max[4];
+			wasm_v128_store(tmp_min, vmin);
+			wasm_v128_store(tmp_max, vmax);
+			for (u32 k = 0; k < 4; ++k)
+			{
+				min_index = std::min(min_index, tmp_min[k]);
+				max_index = std::max(max_index, tmp_max[k]);
+			}
+			for (; i < count; ++i)
+			{
+				u32 index = src[i];
+				dst[i] = min_max(min_index, max_index, index);
+			}
+			return (u64{max_index} << 32) | u64{min_index};
+		}
+#endif
+
 #if defined(ARCH_X64)
 		template <typename T>
 		static void build_upload_untouched(asmjit::simd_builder& c, native_args& args)
@@ -295,6 +366,11 @@ namespace
 				r = upload_xi16(src.data(), dst.data(), count);
 			else
 				r = upload_xi32(src.data(), dst.data(), count);
+#elif defined(__wasm_simd128__)
+			if constexpr (sizeof(T) == 2)
+				r = upload_untouched_wasm_u16(src.data(), dst.data(), count);
+			else
+				r = upload_untouched_wasm_u32(src.data(), dst.data(), count);
 #else
 			r = upload_untouched_naive(src.data(), dst.data(), count);
 #endif

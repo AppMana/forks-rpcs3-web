@@ -46,6 +46,9 @@ enum class video_renderer
 	null,
 	opengl,
 	vulkan,
+#ifdef RPCS3_WEB
+	webgpu,
+#endif
 };
 
 enum class audio_renderer
@@ -57,6 +60,9 @@ enum class audio_renderer
 	cubeb,
 #ifdef HAVE_FAUDIO
 	faudio,
+#endif
+#ifdef RPCS3_WEB
+	webaudio,
 #endif
 };
 

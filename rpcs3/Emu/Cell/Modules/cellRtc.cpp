@@ -1811,9 +1811,9 @@ s32 cellRtcCompareTick(vm::cptr<CellRtcTick> pTick0, vm::cptr<CellRtcTick> pTick
 
 DECLARE(ppu_module_manager::cellRtc)
 ("cellRtc", []() {
-	REG_FUNC(cellRtc, cellRtcGetCurrentTick);
-	REG_FUNC(cellRtc, cellRtcGetCurrentClock);
-	REG_FUNC(cellRtc, cellRtcGetCurrentClockLocalTime);
+	REG_FUNC(cellRtc, cellRtcGetCurrentTick).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellRtc, cellRtcGetCurrentClock).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellRtc, cellRtcGetCurrentClockLocalTime).flag(MFF_WEB_AOT_HLE);
 
 	REG_FUNC(cellRtc, cellRtcFormatRfc2822);
 	REG_FUNC(cellRtc, cellRtcFormatRfc2822LocalTime);
@@ -1822,7 +1822,7 @@ DECLARE(ppu_module_manager::cellRtc)
 	REG_FUNC(cellRtc, cellRtcParseDateTime);
 	REG_FUNC(cellRtc, cellRtcParseRfc3339);
 
-	REG_FUNC(cellRtc, cellRtcGetTick);
+	REG_FUNC(cellRtc, cellRtcGetTick).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellRtc, cellRtcSetTick);
 
 	REG_FUNC(cellRtc, cellRtcTickAddTicks);
@@ -1842,20 +1842,20 @@ DECLARE(ppu_module_manager::cellRtc)
 	REG_FUNC(cellRtc, cellRtcGetDosTime);
 	REG_FUNC(cellRtc, cellRtcGetTickResolution);
 	REG_FUNC(cellRtc, cellRtcGetSystemTime);
-	REG_FUNC(cellRtc, cellRtcGetTime_t);
+	REG_FUNC(cellRtc, cellRtcGetTime_t).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellRtc, cellRtcGetWin32FileTime);
 
 	REG_FUNC(cellRtc, cellRtcSetConf);
 	REG_FUNC(cellRtc, cellRtcSetCurrentSecureTick);
 	REG_FUNC(cellRtc, cellRtcSetCurrentTick);
 	REG_FUNC(cellRtc, cellRtcSetDosTime);
-	REG_FUNC(cellRtc, cellRtcSetTime_t);
+	REG_FUNC(cellRtc, cellRtcSetTime_t).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellRtc, cellRtcSetSystemTime);
 	REG_FUNC(cellRtc, cellRtcSetWin32FileTime);
 
 	REG_FUNC(cellRtc, cellRtcIsLeapYear);
 	REG_FUNC(cellRtc, cellRtcGetDaysInMonth);
-	REG_FUNC(cellRtc, cellRtcGetDayOfWeek);
+	REG_FUNC(cellRtc, cellRtcGetDayOfWeek).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellRtc, cellRtcCheckValid);
 
 	REG_FUNC(cellRtc, cellRtcCompareTick);

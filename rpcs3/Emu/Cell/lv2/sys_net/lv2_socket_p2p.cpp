@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "lv2_socket_p2p.h"
+#include "Emu/System.h"
 #include "Emu/NP/np_helpers.h"
 #include "network_context.h"
 #include "sys_net_helpers.h"
@@ -26,6 +27,20 @@ lv2_socket_p2p::lv2_socket_p2p(utils::serial& ar, lv2_socket_type type)
 	for (; !data_dequeue.empty(); data_dequeue.pop_front())
 	{
 		data.push(std::move(data_dequeue.front()));
+	}
+
+	if (type == SYS_NET_SOCK_DGRAM_P2P && port && vport)
+	{
+		Emu.PostponeInitCode([this]()
+		{
+			auto& nc = g_fxo->get<p2p_context>();
+			std::lock_guard list_lock(nc.list_p2p_ports_mutex);
+			nc.create_p2p_port(port);
+			auto& pport = ::at32(nc.list_p2p_ports, port);
+			native_socket = pport.p2p_socket;
+			std::lock_guard lock(pport.bound_p2p_vports_mutex);
+			pport.bound_p2p_vports[vport].insert(lv2_id);
+		});
 	}
 }
 
@@ -298,6 +313,26 @@ std::optional<s32> lv2_socket_p2p::sendto(s32 flags, const std::vector<u8>& buf,
 	{
 		native_flags |= MSG_WAITALL;
 	}
+
+#ifdef __EMSCRIPTEN__
+	if (native_socket == -1)
+	{
+		// Bound to a P2P port without a host datagram transport. Traffic to the console's own
+		// address loops back through the P2P thread as the host kernel would; anything else has
+		// no route, as on a console without a link.
+		if (np::is_loopback_destination(native_addr.sin_addr.s_addr))
+		{
+			::sockaddr_in src{};
+			src.sin_family = AF_INET;
+			src.sin_port = std::bit_cast<u16, be_t<u16>>(port);
+			src.sin_addr.s_addr = native_addr.sin_addr.s_addr;
+			g_fxo->get<p2p_context>().queue_loopback(p2p_port, src, std::move(p2p_data));
+			return {::size32(buf)};
+		}
+
+		return {-SYS_NET_ENETUNREACH};
+	}
+#endif
 
 	auto native_result = np::sendto_possibly_ipv6(native_socket, reinterpret_cast<const char*>(p2p_data.data()), ::size32(p2p_data), &native_addr, native_flags);
 

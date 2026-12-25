@@ -5,6 +5,7 @@
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/SPURecompiler.h"
 #include "cellSpurs.h"
+#include "SpursPolicy.h"
 
 #include "util/asm.hpp"
 #include "util/v128.hpp"
@@ -30,7 +31,7 @@ static void cellSpursModuleExit(spu_thread& spu);
 
 static bool spursDma(spu_thread& spu, u32 cmd, u64 ea, u32 lsa, u32 size, u32 tag);
 static u32 spursDmaGetCompletionStatus(spu_thread& spu, u32 tagMask);
-static u32 spursDmaWaitForCompletion(spu_thread& spu, u32 tagMask, bool waitForAll = true);
+static bool spursDmaWaitForCompletion(spu_thread& spu, u32 tagMask);
 static void spursHalt(spu_thread& spu);
 
 //
@@ -47,14 +48,15 @@ bool spursKernelEntry(spu_thread& spu);
 //
 static bool spursSysServiceEntry(spu_thread& spu);
 // TODO: Exit
-static void spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt);
-static void spursSysServiceMain(spu_thread& spu, u32 pollStatus);
-static void spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt);
+static bool spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt);
+static bool spursSysServiceMain(spu_thread& spu);
+static bool spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt);
 static void spursSysServiceActivateWorkload(spu_thread& spu, SpursKernelContext* ctxt);
+static bool spursSysServiceRetireWorkloads(spu_thread& spu, const SpursKernelContext& ctxt);
 // TODO: Deactivate workload
-static void spursSysServiceUpdateShutdownCompletionEvents(spu_thread& spu, SpursKernelContext* ctxt, u32 wklShutdownBitSet);
-static void spursSysServiceTraceSaveCount(spu_thread& spu, SpursKernelContext* ctxt);
-static void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt, u32 arg2, u32 arg3, u32 forceNotify);
+
+static bool spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt);
+static bool spursSysServiceTraceRetire(spu_thread& spu, const SpursKernelContext& ctxt, bool group_exit);
 // TODO: Deactivate trace
 // TODO: System workload entry
 static void spursSysServiceCleanupAfterSystemWorkload(spu_thread& spu, SpursKernelContext* ctxt);
@@ -73,7 +75,7 @@ static void spursTasksetExit(spu_thread& spu);
 static void spursTasksetOnTaskExit(spu_thread& spu, u64 addr, u32 taskId, s32 exitCode, u64 args);
 static s32 spursTasketSaveTaskContext(spu_thread& spu);
 static void spursTasksetDispatch(spu_thread& spu);
-static s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args);
+static s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args, bool& switched);
 static void spursTasksetInit(spu_thread& spu, u32 pollStatus);
 static s32 spursTasksetLoadElf(spu_thread& spu, u32* entryPoint, u32* lowestLoadAddr, u64 elfAddr, bool skipWriteableSegments);
 
@@ -91,6 +93,25 @@ void spursJobchainPopUrgentCommand(spu_thread& spu);
 void cellSpursModulePutTrace(CellSpursTracePacket* /*packet*/, u32 /*dmaTagId*/)
 {
 	// TODO: Implement this
+}
+
+static void spursSysServiceWriteTrace(spu_thread& spu, SpursKernelContext& ctxt, CellSpursTracePacket packet, u32 lsa)
+{
+	spu.set_ch_value(MFC_TagID, ctxt.dmaTagId);
+	if (ctxt.tempArea[offsetof(CellSpurs, sysSrvTraceControl)] != 1)
+		return;
+
+	const auto slot = spurs_policy::reserve_trace_packet(ctxt.traceBuffer, ctxt.traceMsgCount, ctxt.traceMaxCount);
+	if (!slot.address)
+		return;
+
+	ctxt.traceMsgCount = slot.next;
+	packet.header.length = 2;
+	packet.header.spu = static_cast<u8>(ctxt.spuNum);
+	packet.header.workload = static_cast<u8>(ctxt.wklCurrentId);
+	packet.header.time = 0u - static_cast<u32>(spu.get_ch_value(SPU_RdDec));
+	spu._ref<CellSpursTracePacket>(lsa) = packet;
+	spursDma(spu, MFC_PUT_CMD, slot.address, lsa, sizeof(packet), ctxt.dmaTagId);
 }
 
 // Check for execution right requests
@@ -161,11 +182,11 @@ u32 spursDmaGetCompletionStatus(spu_thread& spu, u32 tagMask)
 }
 
 // Wait for DMA operations to complete
-u32 spursDmaWaitForCompletion(spu_thread& spu, u32 tagMask, bool waitForAll)
+bool spursDmaWaitForCompletion(spu_thread& spu, u32 tagMask)
 {
-	spu.set_ch_value(MFC_WrTagMask, tagMask);
-	spu.set_ch_value(MFC_WrTagUpdate, waitForAll ? MFC_TAG_UPDATE_ALL : MFC_TAG_UPDATE_ANY);
-	return static_cast<u32>(spu.get_ch_value(MFC_RdTagStat));
+	return spu.set_ch_value(MFC_WrTagMask, tagMask) &&
+		spu.set_ch_value(MFC_WrTagUpdate, MFC_TAG_UPDATE_ALL) &&
+		spu.get_ch_value(MFC_RdTagStat) >= 0;
 }
 
 // Halt the SPU
@@ -270,10 +291,13 @@ bool spursKernel1SelectWorkload(spu_thread& spu)
 	u32 wklSelectedId;
 	u32 pollStatus;
 
-	//vm::reservation_op(vm::cast(ctxt->spurs.addr()), 128, [&]()
+	static_assert(offsetof(CellSpurs, wklState1) == sizeof(spurs_wkl_contention_op));
+	const u32 addr = vm::cast(ctxt->spurs.addr());
+	const auto line = vm::ptr<spurs_wkl_contention_op>::make(addr);
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_contention_op& state)
 	{
-		// lock the first 0x80 bytes of spurs
-		auto spurs = ctxt->spurs.get_ptr();
+		// The selection transaction only accesses the scheduling line.
+		const auto spurs = vm::get_super_ptr<CellSpurs>(addr);
 
 		// Calculate the contention (number of SPUs used) for each workload
 		u8 contention[CELL_SPURS_MAX_WORKLOAD];
@@ -342,10 +366,10 @@ bool spursKernel1SelectWorkload(spu_thread& spu)
 						// 7. The workload id (lesser the number, more the weight)
 						u16 weight = (wklFlag || wklSignal || (readyCount > contention[i])) ? 0x8000 : 0;
 						weight |= (ctxt->priority[i] & 0x7F) << 8; // TODO: was shifted << 16
-						weight |= i == ctxt->wklCurrentId ? 0x80 : 0x00;
+						weight |= spurs_policy::kernel1_workload_affinity(i, ctxt->wklCurrentId,
+							ctxt->wklUniqueId[i], ctxt->wklCurrentUniqueId);
 						weight |= (contention[i] > 0 && spurs->wklMinContention[i] > contention[i]) ? 0x40 : 0x00;
 						weight |= ((CELL_SPURS_MAX_SPU - contention[i]) & 0x0F) << 2;
-						weight |= ctxt->wklUniqueId[i] == ctxt->wklCurrentId ? 0x02 : 0x00;
 						weight |= 0x01;
 
 						// In case of a tie the lower numbered workload is chosen
@@ -366,15 +390,7 @@ bool spursKernel1SelectWorkload(spu_thread& spu)
 
 			if (!isPoll || wklSelectedId == ctxt->wklCurrentId)
 			{
-				// Clear workload signal for the selected workload
-				spurs->wklSignal1.raw() &= ~(0x8000 >> wklSelectedId);
-				spurs->wklSignal2.raw() &= ~(0x80000000u >> wklSelectedId);
-
-				// If the selected workload is the wklFlag workload then pull the wklFlag to all 1s
-				if (wklSelectedId == spurs->wklFlagReceiver)
-				{
-					spurs->wklFlag.flag = -1;
-				}
+				spurs->consume_workload_notification(wklSelectedId);
 			}
 		}
 
@@ -432,8 +448,8 @@ bool spursKernel1SelectWorkload(spu_thread& spu)
 			}
 		}
 
-		std::memcpy(ctxt, spurs, 128);
-	}//);
+		std::memcpy(ctxt->tempArea, &state, sizeof(state));
+	});
 
 	u64 result = u64{wklSelectedId} << 32;
 	result |= pollStatus;
@@ -454,10 +470,11 @@ bool spursKernel2SelectWorkload(spu_thread& spu)
 	u32 wklSelectedId;
 	u32 pollStatus;
 
-	//vm::reservation_op(vm::cast(ctxt->spurs.addr()), 128, [&]()
+	const u32 addr = vm::cast(ctxt->spurs.addr());
+	const auto line = vm::ptr<spurs_wkl_contention_op>::make(addr);
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_contention_op& state)
 	{
-		// lock the first 0x80 bytes of spurs
-		auto spurs = ctxt->spurs.get_ptr();
+		const auto spurs = vm::get_super_ptr<CellSpurs>(addr);
 
 		// Calculate the contention (number of SPUs used) for each workload
 		u8 contention[CELL_SPURS_MAX_WORKLOAD2];
@@ -546,15 +563,7 @@ bool spursKernel2SelectWorkload(spu_thread& spu)
 
 			if (!isPoll || wklSelectedId == ctxt->wklCurrentId)
 			{
-				// Clear workload signal for the selected workload
-				spurs->wklSignal1.raw() &= ~(0x8000 >> wklSelectedId);
-				spurs->wklSignal2.raw() &= ~(0x80000000u >> wklSelectedId);
-
-				// If the selected workload is the wklFlag workload then pull the wklFlag to all 1s
-				if (wklSelectedId == spurs->wklFlagReceiver)
-				{
-					spurs->wklFlag.flag = -1;
-				}
+				spurs->consume_workload_notification(wklSelectedId);
 			}
 		}
 
@@ -605,8 +614,8 @@ bool spursKernel2SelectWorkload(spu_thread& spu)
 			}
 		}
 
-		std::memcpy(ctxt, spurs, 128);
-	}//);
+		std::memcpy(ctxt->tempArea, &state, sizeof(state));
+	});
 
 	u64 result = u64{wklSelectedId} << 32;
 	result |= pollStatus;
@@ -741,53 +750,82 @@ bool spursKernelEntry(spu_thread& spu)
 bool spursSysServiceEntry(spu_thread& spu)
 {
 	const auto ctxt = spu._ptr<SpursKernelContext>(spu.gpr[3]._u32[3]);
-	//auto arg = spu.gpr[4]._u64[1];
-	auto pollStatus = spu.gpr[5]._u32[3];
-
+	if (ctxt->wklCurrentId == CELL_SPURS_SYS_SERVICE_WORKLOAD_ID)
 	{
-		if (ctxt->wklCurrentId == CELL_SPURS_SYS_SERVICE_WORKLOAD_ID)
-		{
-			spursSysServiceMain(spu, pollStatus);
-		}
-		else
-		{
-			// TODO: If we reach here it means the current workload was preempted to start the
-			// system workload. Need to implement this.
-		}
-
+		if (spursSysServiceMain(spu))
+			cellSpursModuleExit(spu);
+	}
+	else
+	{
+		// TODO: Implement system workload preemption before enabling this entry.
 		cellSpursModuleExit(spu);
 	}
 
 	return false;
 }
 
-// Wait for an external event or exit the SPURS thread group if no workloads can be scheduled
-void spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt)
+static void spursSysServiceExitIdleGroup(spu_thread& spu, SpursKernelContext& ctxt, u32 workers)
 {
-	bool shouldExit;
+	static_assert(offsetof(spurs_wkl_state_op, sysSrvExitBarrier) ==
+		offsetof(CellSpurs, sysSrvExitBarrier) - offsetof(CellSpurs, wklState1));
+	const u32 address = vm::cast(ctxt.spurs.addr());
+	const auto owner = vm::ptr<CellSpurs>::make(address);
+	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	if (!spursSysServiceRetireWorkloads(spu, ctxt) || !spursSysServiceTraceRetire(spu, ctxt, false))
+		return;
+
+	bool last = false;
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
+	{
+		last = state.arrive_at_service_exit(ctxt.spuNum, workers);
+		std::memcpy(spu._ptr<void>(0x2d80), &state, sizeof(state));
+	});
+
+	if (!last)
+	{
+		// The last worker exits the group and wakes every other participant.
+		while (true)
+		{
+			const auto state = spu.state.load();
+			if (is_stopped(state))
+				return;
+			thread_ctrl::wait_on(spu.state, state);
+		}
+	}
+
+	if (!spursSysServiceTraceRetire(spu, ctxt, true))
+		return;
+
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
+	{
+		state.xB8 = 0;
+		state.sysSrvExitBarrier = 0;
+		state.sysSrvMsgUpdateWorkload = 0xff;
+		std::memcpy(spu._ptr<void>(0x2d80), &state, sizeof(state));
+	});
+	const auto scheduling = vm::ptr<spurs_wkl_contention_op>::make(address);
+	vm::reservation_op<true>(spu, scheduling, [&](spurs_wkl_contention_op& state)
+	{
+		vm::get_super_ptr<CellSpurs>(address)->spuIdling = 0;
+		std::memcpy(ctxt.tempArea, &state, sizeof(state));
+	});
+	sys_spu_thread_group_exit(spu, 0);
+}
+
+// Wait for an external event or exit the SPURS thread group if no workloads can be scheduled
+bool spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt)
+{
+	constexpr u32 scratch = 0x100;
+	const auto spurs = spu._ptr<CellSpurs>(scratch);
+	const u32 spu_bit = 1u << ctxt->spuNum;
 
 	while (true)
 	{
-		const auto spurs = spu._ptr<CellSpurs>(0x100);
-		//vm::reservation_acquire(ctxt->spurs.addr());
-
-		// Find the number of SPUs that are idling in this SPURS instance
-		u32 nIdlingSpus = 0;
-		for (u32 i = 0; i < 8; i++)
-		{
-			if (spurs->spuIdling & (1 << i))
-			{
-				nIdlingSpus++;
-			}
-		}
-
-		const bool allSpusIdle = nIdlingSpus == spurs->nSpus;
-		const bool exitIfNoWork = spurs->flags1 & SF1_EXIT_IF_NO_WORK ? true : false;
-		shouldExit = allSpusIdle && exitIfNoWork;
+		spursDma(spu, MFC_GETLLAR_CMD, ctxt->spurs.addr(), scratch, 128, 0);
 
 		// Check if any workloads can be scheduled
 		bool foundReadyWorkload = false;
-		if (spurs->sysSrvMessage & (1 << ctxt->spuNum))
+		if (spurs->sysSrvMessage & spu_bit)
 		{
 			foundReadyWorkload = true;
 		}
@@ -839,38 +877,42 @@ void spursSysServiceIdleHandler(spu_thread& spu, SpursKernelContext* ctxt)
 			}
 		}
 
-		const bool spuIdling = spurs->spuIdling & (1 << ctxt->spuNum) ? true : false;
-		if (foundReadyWorkload && shouldExit == false)
+		const u8 idling = spurs->spuIdling;
+		const u8 next_idling = foundReadyWorkload ? idling & ~spu_bit : idling | spu_bit;
+		if (next_idling != idling)
 		{
-			spurs->spuIdling &= ~(1 << ctxt->spuNum);
-		}
-		else
-		{
-			spurs->spuIdling |= 1 << ctxt->spuNum;
+			spurs->spuIdling = next_idling;
+			if (!spursDma(spu, MFC_PUTLLC_CMD, ctxt->spurs.addr(), scratch, 128, 0))
+				continue;
 		}
 
-		// If all SPUs are idling and the exit_if_no_work flag is set then the SPU thread group must exit. Otherwise wait for external events.
-		if (spuIdling && shouldExit == false && foundReadyWorkload == false)
-		{
-			// The system service blocks by making a reservation and waiting on the lock line reservation lost event.
-			thread_ctrl::wait_for(1000);
+		if (foundReadyWorkload)
+			return true;
+
+		// A successful PUTLLC consumes the reservation. Recheck readiness after
+		// reacquiring it so a notification during the idle transition cannot be lost.
+		if (next_idling != idling)
 			continue;
-		}
 
-		//if (vm::reservation_update(vm::cast(ctxt->spurs.addr()), spu._ptr<void>(0x100), 128) && (shouldExit || foundReadyWorkload))
+		if ((spurs->flags1 & SF1_EXIT_IF_NO_WORK) && std::popcount(idling) == spurs->nSpus)
 		{
-			break;
+			spursSysServiceExitIdleGroup(spu, *ctxt, spurs->nSpus);
+			return false;
 		}
-	}
 
-	if (shouldExit)
-	{
-		// TODO: exit spu thread group
+		const u32 previous_mask = static_cast<u32>(spu.get_ch_value(SPU_RdEventMask));
+		spu.set_ch_value(SPU_WrEventMask, SPU_EVENT_LR);
+		const s64 events = spu.get_ch_value(SPU_RdEventStat);
+		if (events >= 0)
+			spu.set_ch_value(SPU_WrEventAck, SPU_EVENT_LR);
+		spu.set_ch_value(SPU_WrEventMask, previous_mask);
+		if (events < 0)
+			return false;
 	}
 }
 
 // Main function for the system service
-void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
+bool spursSysServiceMain(spu_thread& spu)
 {
 	const auto ctxt = spu._ptr<SpursKernelContext>(0x100);
 
@@ -878,41 +920,42 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 	{
 		spu_log.error("spursSysServiceMain(): invalid spurs alignment");
 		spursHalt(spu);
+		return false;
 	}
 
 	// Initialise the system service if this is the first time its being started on this SPU
 	if (ctxt->sysSrvInitialised == 0)
 	{
-		ctxt->sysSrvInitialised = 1;
-
-		//vm::reservation_acquire(ctxt->spurs.addr());
-
-		//vm::reservation_op(ctxt->spurs.ptr(&CellSpurs::wklState1).addr(), [&]()
+		static_assert(offsetof(spurs_wkl_state_op, sysSrvOnSpu) ==
+			offsetof(CellSpurs, sysSrvOnSpu) - offsetof(CellSpurs, wklState1));
+		const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt->spurs.addr()));
+		const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+		const bool started = vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
 		{
-			auto spurs = ctxt->spurs.get_ptr();
-
-			// Halt if already initialised
-			if (spurs->sysSrvOnSpu & (1 << ctxt->spuNum))
-			{
-				spu_log.error("spursSysServiceMain(): already initialized");
-				spursHalt(spu);
-			}
-
-			spurs->sysSrvOnSpu |= 1 << ctxt->spuNum;
-
-			std::memcpy(spu._ptr<void>(0x2D80), spurs->wklState1, 128);
-		}//);
+			if (!state.start_system_service(ctxt->spuNum))
+				return false;
+			std::memcpy(spu._ptr<void>(0x2D80), &state, sizeof(state));
+			return true;
+		});
+		if (!started)
+		{
+			spu_log.error("spursSysServiceMain(): invalid or already initialized SPU %u", ctxt->spuNum);
+			spursHalt(spu);
+			return false;
+		}
+		ctxt->sysSrvInitialised = 1;
 
 		ctxt->traceBuffer = 0;
 		ctxt->traceMsgCount = -1;
-		spursSysServiceTraceUpdate(spu, ctxt, 1, 1, 0);
+		if (!spursSysServiceTraceUpdate(spu, ctxt))
+			return false;
 		spursSysServiceCleanupAfterSystemWorkload(spu, ctxt);
 
 		// Trace - SERVICE: INIT
 		CellSpursTracePacket pkt{};
 		pkt.header.tag = CELL_SPURS_TRACE_TAG_SERVICE;
 		pkt.data.service.incident = CELL_SPURS_TRACE_SERVICE_INIT;
-		cellSpursModulePutTrace(&pkt, ctxt->dmaTagId);
+		spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2b90);
 	}
 
 	// Trace - START: Module='SYS '
@@ -921,12 +964,13 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 	std::memcpy(pkt.data.start._module, "SYS ", 4);
 	pkt.data.start.level = 1; // Policy module
 	pkt.data.start.ls = 0xA00 >> 2;
-	cellSpursModulePutTrace(&pkt, ctxt->dmaTagId);
+	spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2bc0);
 
 	while (true)
 	{
 		// Process requests for the system service
-		spursSysServiceProcessRequests(spu, ctxt);
+		if (!spursSysServiceProcessRequests(spu, ctxt))
+			return false;
 
 	poll:
 		if (cellSpursModulePollStatus(spu, nullptr))
@@ -935,16 +979,15 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 			CellSpursTracePacket pkt{};
 			pkt.header.tag = CELL_SPURS_TRACE_TAG_SERVICE;
 			pkt.data.service.incident = CELL_SPURS_TRACE_SERVICE_EXIT;
-			cellSpursModulePutTrace(&pkt, ctxt->dmaTagId);
+			spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2bb0);
 
 			// Trace - STOP: GUID
 			pkt = {};
 			pkt.header.tag = CELL_SPURS_TRACE_TAG_STOP;
 			pkt.data.stop = SPURS_GUID_SYS_WKL;
-			cellSpursModulePutTrace(&pkt, ctxt->dmaTagId);
+			spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2ba0);
 
-			//spursDmaWaitForCompletion(spu, 1 << ctxt->dmaTagId);
-			break;
+			return spursDmaWaitForCompletion(spu, 1u << ctxt->dmaTagId);
 		}
 
 		// If we reach here it means that either there are more system service messages to be processed
@@ -962,326 +1005,276 @@ void spursSysServiceMain(spu_thread& spu, u32 /*pollStatus*/)
 		CellSpursTracePacket pkt{};
 		pkt.header.tag = CELL_SPURS_TRACE_TAG_SERVICE;
 		pkt.data.service.incident = CELL_SPURS_TRACE_SERVICE_WAIT;
-		cellSpursModulePutTrace(&pkt, ctxt->dmaTagId);
+		spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2b80);
 
-		spursSysServiceIdleHandler(spu, ctxt);
+		if (!spursSysServiceIdleHandler(spu, ctxt))
+			return false;
 
 		goto poll;
 	}
 }
 
 // Process any requests
-void spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt)
+bool spursSysServiceProcessRequests(spu_thread& spu, SpursKernelContext* ctxt)
 {
-	bool updateTrace = false;
-	bool updateWorkload = false;
-	bool terminate = false;
-
-	//vm::reservation_op(vm::cast(ctxt->spurs.addr() + OFFSET_32(CellSpurs, wklState1)), 128, [&]()
+	static_assert(offsetof(spurs_wkl_state_op, sysSrvMsgTerminate) ==
+		offsetof(CellSpurs, sysSrvMsgTerminate) - offsetof(CellSpurs, wklState1));
+	static_assert(offsetof(spurs_wkl_state_op, trace) ==
+		offsetof(CellSpurs, sysSrvTrace) - offsetof(CellSpurs, wklState1));
+	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt->spurs.addr()));
+	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	spurs_wkl_state_op::service_requests requests;
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
 	{
-		auto spurs = ctxt->spurs.get_ptr();
-
-		// Terminate request
-		if (spurs->sysSrvMsgTerminate & (1 << ctxt->spuNum))
-		{
-			spurs->sysSrvOnSpu &= ~(1 << ctxt->spuNum);
-			terminate = true;
-		}
-
-		// Update workload message
-		if (spurs->sysSrvMsgUpdateWorkload & (1 << ctxt->spuNum))
-		{
-			spurs->sysSrvMsgUpdateWorkload &= ~(1 << ctxt->spuNum);
-			updateWorkload = true;
-		}
-
-		// Update trace message
-		if (spurs->sysSrvTrace.load().sysSrvMsgUpdateTrace & (1 << ctxt->spuNum))
-		{
-			updateTrace = true;
-		}
-
-		std::memcpy(spu._ptr<void>(0x2D80), spurs->wklState1, 128);
-	}//);
+		const auto previous_workers = state.sysSrvOnSpu;
+		requests = state.take_service_requests(ctxt->spuNum);
+		std::memcpy(spu._ptr<void>(0x2D80), &state, sizeof(state));
+		return requests.update_workload || state.sysSrvOnSpu != previous_workers;
+	});
 
 	// Process update workload message
-	if (updateWorkload)
+	if (requests.update_workload)
 	{
 		spursSysServiceActivateWorkload(spu, ctxt);
 	}
 
 	// Process update trace message
-	if (updateTrace)
-	{
-		spursSysServiceTraceUpdate(spu, ctxt, 1, 0, 0);
-	}
+	if (requests.update_trace && !spursSysServiceTraceUpdate(spu, ctxt))
+		return false;
 
 	// Process terminate request
-	if (terminate)
+	if (requests.terminate)
 	{
-		// TODO: Rest of the terminate processing
+		if (spursSysServiceRetireWorkloads(spu, *ctxt) && spursSysServiceTraceRetire(spu, *ctxt, false))
+			sys_spu_thread_exit(spu, 0);
+		return false;
 	}
+
+	return true;
+}
+
+static bool spursSysServiceNotifyWorkloadShutdown(spu_thread& spu, vm::ptr<CellSpurs> owner, u32 mask)
+{
+	if (!mask)
+		return true;
+	// The event handler consumes data0 == 0 and a 32-bit workload mask.
+	// Mailbox operations can block and must follow the reservation commit.
+	if (const s32 rc = sys_spu_thread_send_event(spu, owner->spuPort, 0, mask))
+	{
+		spu_log.error("SPURS shutdown notification failed (0x%x)", rc);
+		spursHalt(spu);
+		return false;
+	}
+	return true;
+}
+
+bool spursSysServiceRetireWorkloads(spu_thread& spu, const SpursKernelContext& ctxt)
+{
+	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt.spurs.addr()));
+	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	const bool extended = (owner->flags1 & SF1_32_WORKLOADS) != 0;
+	u32 notify = 0;
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
+	{
+		notify = state.update_workload_ownership<false>(ctxt.spuNum, extended).notify;
+		std::memcpy(spu._ptr<void>(0x2D80), &state, sizeof(state));
+	});
+	return spursSysServiceNotifyWorkloadShutdown(spu, owner, notify);
 }
 
 // Activate a workload
 void spursSysServiceActivateWorkload(spu_thread& spu, SpursKernelContext* ctxt)
 {
-	const auto spurs = spu._ptr<CellSpurs>(0x100);
-	std::memcpy(spu._ptr<void>(0x30000), ctxt->spurs->wklInfo1, 0x200);
-	if (spurs->flags1 & SF1_32_WORKLOADS)
+	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt->spurs.addr()));
+	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	const bool extended = (owner->flags1 & SF1_32_WORKLOADS) != 0;
+	const auto priority_for_spu = [spu_index = ctxt->spuNum](const CellSpurs::WorkloadInfo& workload) -> u8
 	{
-		std::memcpy(spu._ptr<void>(0x30200), ctxt->spurs->wklInfo2, 0x200);
-	}
+		const u8 priority = std::bit_cast<std::array<u8, 8>>(workload.prio64.load())[spu_index];
+		return priority ? 0x10 - priority : 0;
+	};
 
-	u32 wklShutdownBitSet = 0;
-	ctxt->wklRunnable1 = 0;
-	ctxt->wklRunnable2 = 0;
-	for (u32 i = 0; i < CELL_SPURS_MAX_WORKLOAD; i++)
+	spurs_wkl_state_op::activation result;
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
 	{
-		const auto wklInfo1 = spu._ptr<CellSpurs::WorkloadInfo>(0x30000);
-
-		// Copy the priority of the workload for this SPU and its unique id to the LS
-		ctxt->priority[i] = wklInfo1[i].priority[ctxt->spuNum] == 0 ? 0 : 0x10 - wklInfo1[i].priority[ctxt->spuNum];
-		ctxt->wklUniqueId[i] = wklInfo1[i].uniqueId;
-
-		if (spurs->flags1 & SF1_32_WORKLOADS)
-		{
-			const auto wklInfo2 = spu._ptr<CellSpurs::WorkloadInfo>(0x30200);
-
-			// Copy the priority of the workload for this SPU to the LS
-			if (wklInfo2[i].priority[ctxt->spuNum])
-			{
-				ctxt->priority[i] |= (0x10 - wklInfo2[i].priority[ctxt->spuNum]) << 4;
-			}
-		}
-	}
-
-	//vm::reservation_op(ctxt->spurs.ptr(&CellSpurs::wklState1).addr(), 128, [&]()
-	{
-		auto spurs = ctxt->spurs.get_ptr();
-
+		// Workload creation publishes uniqueId and RUNNABLE under this same reservation.
+		result = state.activate(ctxt->spuNum, extended);
 		for (u32 i = 0; i < CELL_SPURS_MAX_WORKLOAD; i++)
 		{
-			// Update workload status and runnable flag based on the workload state
-			auto wklStatus = spurs->wklStatus1[i];
-			if (spurs->wklState1[i] == SPURS_WKL_STATE_RUNNABLE)
+			ctxt->priority[i] = 0;
+			ctxt->wklUniqueId[i] = 0;
+			if (result.runnable & (0x80000000u >> i))
 			{
-				spurs->wklStatus1[i] |= 1 << ctxt->spuNum;
-				ctxt->wklRunnable1 |= 0x8000 >> i;
+				ctxt->priority[i] = priority_for_spu(owner->wklInfo1[i]);
+				ctxt->wklUniqueId[i] = owner->wklInfo1[i].uniqueId.load();
 			}
-			else
+			if (result.runnable & (0x8000u >> i))
 			{
-				spurs->wklStatus1[i] &= ~(1 << ctxt->spuNum);
-			}
-
-			// If the workload is shutting down and if this is the last SPU from which it is being removed then
-			// add it to the shutdown bit set
-			if (spurs->wklState1[i] == SPURS_WKL_STATE_SHUTTING_DOWN)
-			{
-				if (((wklStatus & (1 << ctxt->spuNum)) != 0) && (spurs->wklStatus1[i] == 0))
-				{
-					spurs->wklState1[i] = SPURS_WKL_STATE_REMOVABLE;
-					wklShutdownBitSet |= 0x80000000u >> i;
-				}
-			}
-
-			if (spurs->flags1 & SF1_32_WORKLOADS)
-			{
-				// Update workload status and runnable flag based on the workload state
-				wklStatus = spurs->wklStatus2[i];
-				if (spurs->wklState2[i] == SPURS_WKL_STATE_RUNNABLE)
-				{
-					spurs->wklStatus2[i] |= 1 << ctxt->spuNum;
-					ctxt->wklRunnable2 |= 0x8000 >> i;
-				}
-				else
-				{
-					spurs->wklStatus2[i] &= ~(1 << ctxt->spuNum);
-				}
-
-				// If the workload is shutting down and if this is the last SPU from which it is being removed then
-				// add it to the shutdown bit set
-				if (spurs->wklState2[i] == SPURS_WKL_STATE_SHUTTING_DOWN)
-				{
-					if (((wklStatus & (1 << ctxt->spuNum)) != 0) && (spurs->wklStatus2[i] == 0))
-					{
-						spurs->wklState2[i] = SPURS_WKL_STATE_REMOVABLE;
-						wklShutdownBitSet |= 0x8000 >> i;
-					}
-				}
+				ctxt->priority[i] |= priority_for_spu(owner->wklInfo2[i]) << 4;
 			}
 		}
 
-		std::memcpy(spu._ptr<void>(0x2D80), spurs->wklState1, 128);
-	}//);
+		std::memcpy(spu._ptr<void>(0x2D80), &state, sizeof(state));
+	});
 
-	if (wklShutdownBitSet)
-	{
-		spursSysServiceUpdateShutdownCompletionEvents(spu, ctxt, wklShutdownBitSet);
-	}
+	ctxt->wklRunnable1 = static_cast<u16>(result.runnable >> 16);
+	ctxt->wklRunnable2 = static_cast<u16>(result.runnable);
+	spursSysServiceNotifyWorkloadShutdown(spu, owner, result.notify);
 }
 
-// Update shutdown completion events
-void spursSysServiceUpdateShutdownCompletionEvents(spu_thread& spu, SpursKernelContext* ctxt, u32 wklShutdownBitSet)
+static constexpr u32 spurs_trace_local = 0x80;
+
+static u32 spursTraceCounterAddress(u64 encoded_buffer, u32 spu_index)
 {
-	// Mark the workloads in wklShutdownBitSet as completed and also generate a bit set of the completed
-	// workloads that have a shutdown completion hook registered
-	u32 wklNotifyBitSet;
-	[[maybe_unused]] u8 spuPort;
-	//vm::reservation_op(ctxt->spurs.ptr(&CellSpurs::wklState1).addr(), 128, [&]()
-	{
-		auto spurs = ctxt->spurs.get_ptr();
-
-		wklNotifyBitSet = 0;
-		spuPort = spurs->spuPort;
-		for (u32 i = 0; i < CELL_SPURS_MAX_WORKLOAD; i++)
-		{
-			if (wklShutdownBitSet & (0x80000000u >> i))
-			{
-				spurs->wklEvent1[i] |= 0x01;
-				if (spurs->wklEvent1[i] & 0x02 || spurs->wklEvent1[i] & 0x10)
-				{
-					wklNotifyBitSet |= 0x80000000u >> i;
-				}
-			}
-
-			if (wklShutdownBitSet & (0x8000 >> i))
-			{
-				spurs->wklEvent2[i] |= 0x01;
-				if (spurs->wklEvent2[i] & 0x02 || spurs->wklEvent2[i] & 0x10)
-				{
-					wklNotifyBitSet |= 0x8000 >> i;
-				}
-			}
-		}
-
-		std::memcpy(spu._ptr<void>(0x2D80), spurs->wklState1, 128);
-	}//);
-
-	if (wklNotifyBitSet)
-	{
-		// TODO: sys_spu_thread_send_event(spuPort, 0, wklNotifyMask);
-	}
+	return vm::cast((encoded_buffer & ~u64{3}) + offsetof(CellSpursTraceInfo, count) + spu_index * sizeof(be_t<u32>));
 }
 
-// Update the trace count for this SPU
-void spursSysServiceTraceSaveCount(spu_thread& /*spu*/, SpursKernelContext* ctxt)
+static bool spursSysServiceTraceSaveCount(spu_thread& spu, const SpursKernelContext& ctxt)
 {
-	if (ctxt->traceBuffer)
+	if (!ctxt.traceBuffer)
+		return true;
+
+	// The count publishes trace packets written on the service's DMA tag.
+	if (!spursDmaWaitForCompletion(spu, 1u << ctxt.dmaTagId))
+		return false;
+
+	const u32 index = ctxt.spuNum;
+	const u64 buffer = spu._ref<be_t<u64>>(spurs_trace_local);
+	auto count = ctxt.traceMsgCount;
+	if (vm::try_access(spursTraceCounterAddress(buffer, index), &count, sizeof(count), true))
+		return true;
+
+	spu_log.error("SPURS trace count write failed for SPU %u", index);
+	spursHalt(spu);
+	return false;
+}
+
+static bool spursSysServiceTraceNotify(spu_thread& spu, vm::ptr<CellSpurs> owner)
+{
+	if (const s32 rc = sys_spu_thread_send_event(spu, owner->spuPort, 2, 0))
 	{
-		auto traceInfo = vm::ptr<CellSpursTraceInfo>::make(vm::cast(ctxt->traceBuffer - (ctxt->spurs->traceStartIndex[ctxt->spuNum] << 4)));
-		traceInfo->count[ctxt->spuNum] = ctxt->traceMsgCount;
+		spu_log.error("SPURS trace update notification failed (0x%x)", rc);
+		spursHalt(spu);
+		return false;
 	}
+	return true;
+}
+
+bool spursSysServiceTraceRetire(spu_thread& spu, const SpursKernelContext& ctxt, bool group_exit)
+{
+	if (!spursSysServiceTraceSaveCount(spu, ctxt))
+		return false;
+
+	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt.spurs.addr()));
+	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	bool notify = false;
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
+	{
+		const auto previous = state.trace;
+		notify = state.retire_service_trace(ctxt.spuNum, group_exit);
+		std::memcpy(spu._ptr<void>(0x2d80), &state, sizeof(state));
+		return state.trace.sysSrvTraceInitialised != previous.sysSrvTraceInitialised ||
+			state.trace.sysSrvMsgUpdateTrace != previous.sysSrvMsgUpdateTrace || notify;
+	});
+	return !notify || spursSysServiceTraceNotify(spu, owner);
 }
 
 // Update trace control
-void spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt, u32 arg2, u32 arg3, u32 forceNotify)
+bool spursSysServiceTraceUpdate(spu_thread& spu, SpursKernelContext* ctxt)
 {
-	bool notify;
+	constexpr u32 trace_offset = offsetof(CellSpurs, traceBuffer);
+	constexpr u32 index_offset = spurs_trace_local + offsetof(CellSpurs, traceStartIndex) - trace_offset;
+	static_assert(trace_offset % 128 == 0);
+	const u32 spu_index = ctxt->spuNum;
+	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt->spurs.addr()));
+	const bool pending = (owner->sysSrvTrace.load().sysSrvMsgUpdateTrace & (1u << spu_index)) != 0;
+	const u64 previous_buffer = ctxt->traceBuffer ? +spu._ref<be_t<u64>>(spurs_trace_local) : 0;
 
-	u8 sysSrvMsgUpdateTrace;
-	//vm::reservation_op(ctxt->spurs.ptr(&CellSpurs::wklState1).addr(), 128, [&]()
+	// Flush the old header before the PPU receives completion and can free it.
+	if (!spursSysServiceTraceSaveCount(spu, *ctxt))
+		return false;
+	spursDma(spu, MFC_GETLLAR_CMD, owner.addr() + trace_offset, spurs_trace_local, 128, 0);
+	const u64 buffer = spu._ref<be_t<u64>>(spurs_trace_local);
+
+	if (buffer)
 	{
-		auto spurs = ctxt->spurs.get_ptr();
-		auto& trace = spurs->sysSrvTrace.raw();
-
-		sysSrvMsgUpdateTrace = trace.sysSrvMsgUpdateTrace;
-		trace.sysSrvMsgUpdateTrace &= ~(1 << ctxt->spuNum);
-		trace.sysSrvTraceInitialised &= ~(1 << ctxt->spuNum);
-		trace.sysSrvTraceInitialised |= arg2 << ctxt->spuNum;
-
-		notify = false;
-		if (((sysSrvMsgUpdateTrace & (1 << ctxt->spuNum)) != 0) && (spurs->sysSrvTrace.load().sysSrvMsgUpdateTrace == 0) && (spurs->sysSrvTrace.load().sysSrvNotifyUpdateTraceComplete != 0))
+		if (spu_index >= std::size(owner->traceStartIndex))
 		{
-			trace.sysSrvNotifyUpdateTraceComplete = 0;
-			notify = true;
+			spu_log.error("SPURS trace has no buffer index for SPU %u", spu_index);
+			spursHalt(spu);
+			return false;
 		}
-
-		if (forceNotify && spurs->sysSrvTrace.load().sysSrvNotifyUpdateTraceComplete != 0)
+		if (buffer != previous_buffer && !vm::try_access(spursTraceCounterAddress(buffer, spu_index), &ctxt->traceMsgCount, sizeof(ctxt->traceMsgCount), false))
 		{
-			trace.sysSrvNotifyUpdateTraceComplete = 0;
-			notify = true;
+			spu_log.error("SPURS trace count read failed for SPU %u", spu_index);
+			spursHalt(spu);
+			return false;
 		}
-
-		std::memcpy(spu._ptr<void>(0x2D80), spurs->wklState1, 128);
-	}//);
-
-	// Get trace parameters from CellSpurs and store them in the LS
-	if (((sysSrvMsgUpdateTrace & (1 << ctxt->spuNum)) != 0) || (arg3 != 0))
+		const auto starts = spu._ptr<be_t<u32>>(index_offset);
+		ctxt->traceBuffer = buffer + u64{starts[spu_index]} * sizeof(CellSpursTracePacket);
+		ctxt->traceMaxCount = starts[1] - starts[0];
+	}
+	else
 	{
-		//vm::reservation_acquire(ctxt->spurs.ptr(&CellSpurs::traceBuffer).addr());
-		auto spurs = spu._ptr<CellSpurs>(0x80 - offset32(&CellSpurs::traceBuffer));
-
-		if (ctxt->traceMsgCount != 0xffu || spurs->traceBuffer.addr() == 0u)
-		{
-			spursSysServiceTraceSaveCount(spu, ctxt);
-		}
-		else
-		{
-			const auto traceBuffer = spu._ptr<CellSpursTraceInfo>(0x2C00);
-			std::memcpy(traceBuffer, vm::base(vm::cast(spurs->traceBuffer.addr()) & -0x4), 0x80);
-			ctxt->traceMsgCount = traceBuffer->count[ctxt->spuNum];
-		}
-
-		ctxt->traceBuffer = spurs->traceBuffer.addr() + (spurs->traceStartIndex[ctxt->spuNum] << 4);
-		ctxt->traceMaxCount = spurs->traceStartIndex[1] - spurs->traceStartIndex[0];
-		if (ctxt->traceBuffer == 0u)
-		{
-			ctxt->traceMsgCount = 0u;
-		}
+		ctxt->traceBuffer = 0;
+		ctxt->traceMsgCount = 0;
+		ctxt->traceMaxCount = 0;
 	}
 
-	if (notify)
+	const auto line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	spurs_wkl_state_op::trace_acknowledgement ack;
+	vm::reservation_op<true>(spu, line, [&](spurs_wkl_state_op& state)
 	{
-		auto spurs = spu._ptr<CellSpurs>(0x2D80 - offset32(&CellSpurs::wklState1));
-		sys_spu_thread_send_event(spu, spurs->spuPort, 2, 0);
-	}
+		const auto initial_mask = state.trace.sysSrvTraceInitialised;
+		ack = state.acknowledge_service_trace(spu_index, pending);
+		std::memcpy(spu._ptr<void>(0x2D80), &state, sizeof(state));
+		return ack.completed || state.trace.sysSrvTraceInitialised != initial_mask;
+	});
+
+	return !ack.notify || spursSysServiceTraceNotify(spu, owner);
 }
 
 // Restore state after executing the system workload
 void spursSysServiceCleanupAfterSystemWorkload(spu_thread& spu, SpursKernelContext* ctxt)
 {
-	u8 wklId;
-
-	bool do_return = false;
-
-	//vm::reservation_op(ctxt->spurs.ptr(&CellSpurs::wklState1).addr(), 128, [&]()
+	static_assert(offsetof(spurs_wkl_state_op, sysSrvPreemptWklId) ==
+		offsetof(CellSpurs, sysSrvPreemptWklId) - offsetof(CellSpurs, wklState1));
+	static_assert(offsetof(spurs_wkl_contention_op, wklCurrentContention) ==
+		offsetof(CellSpurs, wklCurrentContention));
+	const auto owner = vm::ptr<CellSpurs>::make(vm::cast(ctxt->spurs.addr()));
+	const auto state_line = vm::unsafe_ptr_cast<spurs_wkl_state_op>(owner.ptr(&CellSpurs::wklState1));
+	u8 wklId = 0xff;
+	const bool claimed = vm::reservation_op<true>(spu, state_line, [&](spurs_wkl_state_op& state)
 	{
-		auto spurs = ctxt->spurs.get_ptr();
-
-		if (spurs->sysSrvPreemptWklId[ctxt->spuNum] == 0xFF)
-		{
-			do_return = true;
-			return;
-		}
-
-		wklId = spurs->sysSrvPreemptWklId[ctxt->spuNum];
-		spurs->sysSrvPreemptWklId[ctxt->spuNum] = 0xFF;
-
-		std::memcpy(spu._ptr<void>(0x2D80), spurs->wklState1, 128);
-	}//);
-
-	if (do_return) return;
+		if (ctxt->spuNum >= CELL_SPURS_MAX_SPU)
+			return false;
+		auto& preempted = state.sysSrvPreemptWklId[ctxt->spuNum];
+		if (preempted == 0xff)
+			return false;
+		wklId = std::exchange(preempted, 0xff);
+		std::memcpy(spu._ptr<void>(0x2D80), &state, sizeof(state));
+		return true;
+	});
+	if (!claimed)
+		return;
 
 	spursSysServiceActivateWorkload(spu, ctxt);
 
-	//vm::reservation_op(vm::cast(ctxt->spurs.addr()), 128, [&]()
+	const bool extended = (owner->flags1 & SF1_32_WORKLOADS) != 0;
+	const auto contention_line = vm::unsafe_ptr_cast<spurs_wkl_contention_op>(owner);
+	const bool released = vm::reservation_op<true>(spu, contention_line, [&](spurs_wkl_contention_op& state)
 	{
-		auto spurs = ctxt->spurs.get_ptr();
-
-		if (wklId >= CELL_SPURS_MAX_WORKLOAD)
-		{
-			spurs->wklCurrentContention[wklId & 0x0F] -= 0x10;
-			spurs->wklReadyCount1[wklId & 0x0F].raw() -= 1;
-		}
-		else
-		{
-			spurs->wklCurrentContention[wklId & 0x0F] -= 0x01;
-			spurs->wklIdleSpuCountOrReadyCount2[wklId & 0x0F].raw() -= 1;
-		}
-
-		std::memcpy(spu._ptr<void>(0x100), spurs, 128);
-	}//);
+		if (!state.release_preempted_workload(wklId, extended))
+			return false;
+		std::memcpy(spu._ptr<void>(0x100), &state, sizeof(state));
+		return true;
+	});
+	if (!released)
+	{
+		spu_log.error("SPURS invalid contention on release of preempted workload %u", wklId);
+		spursHalt(spu);
+		return;
+	}
 
 	// Set the current workload id to the id of the pre-empted workload since cellSpursModulePutTrace
 	// uses the current worload id to determine the workload to which the trace belongs
@@ -1292,7 +1285,7 @@ void spursSysServiceCleanupAfterSystemWorkload(spu_thread& spu, SpursKernelConte
 	CellSpursTracePacket pkt{};
 	pkt.header.tag = CELL_SPURS_TRACE_TAG_STOP;
 	pkt.data.stop = SPURS_GUID_SYS_WKL;
-	cellSpursModulePutTrace(&pkt, ctxt->dmaTagId);
+	spursSysServiceWriteTrace(spu, *ctxt, pkt, 0x2bf0);
 
 	ctxt->wklCurrentId = wklIdSaved;
 }
@@ -1301,17 +1294,7 @@ void spursSysServiceCleanupAfterSystemWorkload(spu_thread& spu, SpursKernelConte
 // SPURS taskset policy module functions
 //----------------------------------------------------------------------------
 
-enum SpursTasksetRequest
-{
-	SPURS_TASKSET_REQUEST_POLL_SIGNAL = -1,
-	SPURS_TASKSET_REQUEST_DESTROY_TASK = 0,
-	SPURS_TASKSET_REQUEST_YIELD_TASK = 1,
-	SPURS_TASKSET_REQUEST_WAIT_SIGNAL = 2,
-	SPURS_TASKSET_REQUEST_POLL = 3,
-	SPURS_TASKSET_REQUEST_WAIT_WKL_FLAG = 4,
-	SPURS_TASKSET_REQUEST_SELECT_TASK = 5,
-	SPURS_TASKSET_REQUEST_RECV_WKL_FLAG = 6,
-};
+
 
 // Taskset PM entry point
 bool spursTasksetEntry(spu_thread& spu)
@@ -1363,13 +1346,13 @@ bool spursTasksetSyscallEntry(spu_thread& spu)
 		}
 
 		// Handle the syscall
-		spu.gpr[3]._u32[3] = spursTasksetProcessSyscall(spu, spu.gpr[3]._u32[3], spu.gpr[4]._u32[3]);
-
-		// Resume the previously executing task if the syscall did not cause a context switch
-		fmt::throw_exception("Broken (TODO)");
-		//if (spu.m_is_branch == false) {
-		//    spursTasksetResumeTask(spu);
-		//}
+		bool switched = false;
+		const s32 result = spursTasksetProcessSyscall(spu, spu.gpr[3]._u32[3], spu.gpr[4]._u32[3], switched);
+		if (!switched)
+		{
+			spu.gpr[3]._u32[3] = result;
+			spursTasksetResumeTask(spu);
+		}
 	}
 
 	return false;
@@ -1416,192 +1399,27 @@ s32 spursTasksetProcessRequest(spu_thread& spu, s32 request, u32* taskId, u32* i
 	auto ctxt = spu._ptr<SpursTasksetContext>(0x2700);
 
 	s32 rc = CELL_OK;
-	s32 numNewlyReadyTasks = 0;
-
-	//vm::reservation_op(vm::cast(ctxt->taskset.addr()), 128, [&]()
+	spurs_policy::transition change;
+	const auto line = vm::ptr<spurs_taskset_signal_op>::make(vm::cast(ctxt->taskset.addr()));
+	vm::reservation_op<true>(spu, line, [&](spurs_taskset_signal_op& state)
 	{
-		auto taskset = ctxt->taskset;
-		v128 waiting = vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::waiting));
-		v128 running = vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::running));
-		v128 ready = vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::ready));
-		v128 pready = vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::pending_ready));
-		v128 enabled = vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::enabled));
-		v128 signalled = vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::signalled));
-
-		// Verify taskset state is valid
-		if ((waiting & running) != v128{} || (ready & pready) != v128{} ||
-			(gv_andn(enabled, running | ready | pready | signalled | waiting) != v128{}))
-		{
-			spu_log.error("Invalid taskset state");
-			spursHalt(spu);
-		}
-
-		// Find the number of tasks that have become ready since the last iteration
-		{
-			v128 newlyReadyTasks = gv_andn(ready, signalled | pready);
-
-			numNewlyReadyTasks = utils::popcnt128(newlyReadyTasks._u);
-		}
-
-		v128 readyButNotRunning;
-		u8   selectedTaskId;
-		v128 signalled0 = (signalled & (ready | pready));
-		v128 ready0 = (signalled | ready | pready);
-
-		u128 ctxtTaskIdMask = u128{1} << +(~ctxt->taskId & 127);
-
-		switch (request)
-		{
-		case SPURS_TASKSET_REQUEST_POLL_SIGNAL:
-		{
-			rc = signalled0._u & ctxtTaskIdMask ? 1 : 0;
-			signalled0._u &= ~ctxtTaskIdMask;
-			break;
-		}
-		case SPURS_TASKSET_REQUEST_DESTROY_TASK:
-		{
-			numNewlyReadyTasks--;
-			running._u &= ~ctxtTaskIdMask;
-			enabled._u &= ~ctxtTaskIdMask;
-			signalled0._u &= ~ctxtTaskIdMask;
-			ready0._u &= ~ctxtTaskIdMask;
-			break;
-		}
-		case SPURS_TASKSET_REQUEST_YIELD_TASK:
-		{
-			running._u &= ~ctxtTaskIdMask;
-			waiting._u |= ctxtTaskIdMask;
-			break;
-		}
-		case SPURS_TASKSET_REQUEST_WAIT_SIGNAL:
-		{
-			if (!(signalled0._u & ctxtTaskIdMask))
-			{
-				numNewlyReadyTasks--;
-				running._u &= ~ctxtTaskIdMask;
-				waiting._u |= ctxtTaskIdMask;
-				signalled0._u &= ~ctxtTaskIdMask;
-				ready0._u &= ~ctxtTaskIdMask;
-			}
-			break;
-		}
-		case SPURS_TASKSET_REQUEST_POLL:
-		{
-			readyButNotRunning = gv_andn(running, ready0);
-			if (taskset->wkl_flag_wait_task < CELL_SPURS_MAX_TASK)
-			{
-				readyButNotRunning._u &= ~(u128{1} << (~taskset->wkl_flag_wait_task & 127));
-			}
-
-			rc = readyButNotRunning._u ? 1 : 0;
-			break;
-		}
-		case SPURS_TASKSET_REQUEST_WAIT_WKL_FLAG:
-		{
-			if (taskset->wkl_flag_wait_task == 0x81)
-			{
-				// A workload flag is already pending so consume it
-				taskset->wkl_flag_wait_task = 0x80;
-				rc = 0;
-			}
-			else if (taskset->wkl_flag_wait_task == 0x80)
-			{
-				// No tasks are waiting for the workload flag. Mark this task as waiting for the workload flag.
-				taskset->wkl_flag_wait_task = ctxt->taskId;
-				running._u &= ~ctxtTaskIdMask;
-				waiting._u |= ctxtTaskIdMask;
-				rc = 1;
-				numNewlyReadyTasks--;
-			}
-			else
-			{
-				// Another task is already waiting for the workload signal
-				rc = CELL_SPURS_TASK_ERROR_BUSY;
-			}
-			break;
-		}
-		case SPURS_TASKSET_REQUEST_SELECT_TASK:
-		{
-			readyButNotRunning = gv_andn(running, ready0);
-			if (taskset->wkl_flag_wait_task < CELL_SPURS_MAX_TASK)
-			{
-				readyButNotRunning._u &= ~(u128{1} << (~taskset->wkl_flag_wait_task & 127));
-			}
-
-			// Select a task from the readyButNotRunning set to run. Start from the task after the last scheduled task to ensure fairness.
-			for (selectedTaskId = taskset->last_scheduled_task + 1; selectedTaskId < 128; selectedTaskId++)
-			{
-				if (readyButNotRunning._u & (u128{1} << (~selectedTaskId & 127)))
-				{
-					break;
-				}
-			}
-
-			if (selectedTaskId == 128)
-			{
-				for (selectedTaskId = 0; selectedTaskId < taskset->last_scheduled_task + 1; selectedTaskId++)
-				{
-					if (readyButNotRunning._u & (u128{1} << (~selectedTaskId & 127)))
-					{
-						break;
-					}
-				}
-
-				if (selectedTaskId == taskset->last_scheduled_task + 1)
-				{
-					selectedTaskId = CELL_SPURS_MAX_TASK;
-				}
-			}
-
-			*taskId = selectedTaskId;
-
-			if (selectedTaskId != CELL_SPURS_MAX_TASK)
-			{
-				const u128 selectedTaskIdMask = u128{1} << (~selectedTaskId & 127);
-
-				*isWaiting = waiting._u & selectedTaskIdMask ? 1 : 0;
-				taskset->last_scheduled_task = selectedTaskId;
-				running._u |= selectedTaskIdMask;
-				waiting._u &= ~selectedTaskIdMask;
-			}
-			else
-			{
-				*isWaiting = waiting._u & (u128{1} << 127) ? 1 : 0;
-			}
-
-			break;
-		}
-		case SPURS_TASKSET_REQUEST_RECV_WKL_FLAG:
-		{
-			if (taskset->wkl_flag_wait_task < CELL_SPURS_MAX_TASK)
-			{
-				// There is a task waiting for the workload flag
-				taskset->wkl_flag_wait_task = 0x80;
-				rc = 1;
-				numNewlyReadyTasks++;
-			}
-			else
-			{
-				// No tasks are waiting for the workload flag
-				taskset->wkl_flag_wait_task = 0x81;
-				rc = 0;
-			}
-			break;
-		}
-		default:
-			spu_log.error("Unknown taskset request");
-			spursHalt(spu);
-		}
-
-		// vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::waiting)) = waiting;
-		// vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::running)) = running;
-		// vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::ready)) = ready;
-		// vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::pending_ready)) = v128{};
-		// vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::enabled)) = enabled;
-		// vm::_ref<v128>(ctxt->taskset.addr() + ::offset32(&CellSpursTaskset::signalled)) = signalled;
-
-		std::memcpy(spu._ptr<void>(0x2700), spu._ptr<void>(0x100), 128); // Copy data
-	}//);
+		change = spurs_policy::schedule(state, request, ctxt->taskId, static_cast<s32>(CELL_SPURS_TASK_ERROR_BUSY));
+		if (!change.valid)
+			return false;
+		std::memcpy(spu._ptr<void>(0x2700), &state, sizeof(state));
+		return true;
+	});
+	if (!change.valid)
+	{
+		spursHalt(spu);
+		return CELL_SPURS_TASK_ERROR_STAT;
+	}
+	if (taskId)
+		*taskId = change.selected;
+	if (isWaiting)
+		*isWaiting = change.resume;
+	const s32 numNewlyReadyTasks = change.ready_delta;
+	rc = change.result;
 
 	// Increment the ready count of the workload by the number of tasks that have become ready
 	if (numNewlyReadyTasks)
@@ -1670,13 +1488,20 @@ void spursTasksetOnTaskExit(spu_thread& spu, u64 addr, u32 taskId, s32 exitCode,
 {
 	auto ctxt = spu._ptr<SpursTasksetContext>(0x2700);
 
-	std::memcpy(spu._ptr<void>(0x10000), vm::base(addr & -0x80), (addr & 0x7F) << 11);
+	std::memcpy(spu._ptr<void>(0x10000), vm::base(addr & -0x80), (addr & 0x7F) << 7);
 
 	spu.gpr[3]._u64[1] = ctxt->taskset.addr();
 	spu.gpr[4]._u32[3] = taskId;
 	spu.gpr[5]._u32[3] = exitCode;
 	spu.gpr[6]._u64[1] = args;
 	spu.fast_call(0x10000);
+}
+
+static spurs_policy::task_context spurs_context_layout(const CellSpursTaskset::TaskInfo& info)
+{
+	static_assert(CELL_SPURS_TASK_TOP == 0x3000 && CELL_SPURS_TASK_EXECUTION_CONTEXT_SIZE == 0x400);
+	const auto& words = info.ls_pattern._u32;
+	return {info.context_save_storage_and_alloc_ls_blocks, {words[0], words[1], words[2], words[3]}};
 }
 
 // Save the context of a task
@@ -1692,15 +1517,11 @@ s32 spursTasketSaveTaskContext(spu_thread& spu)
 		return CELL_SPURS_TASK_ERROR_STAT;
 	}
 
-	u32 allocLsBlocks = static_cast<u32>(taskInfo->context_save_storage_and_alloc_ls_blocks & 0x7F);
-	v128 ls_pattern = v128::from64r(taskInfo->ls_pattern._u64[0], taskInfo->ls_pattern._u64[1]);
-
-	const u32 lsBlocks = utils::popcnt128(ls_pattern._u);
-
-	if (lsBlocks > allocLsBlocks)
-	{
+	const auto layout = spurs_context_layout(*taskInfo);
+	if (!layout.valid())
 		return CELL_SPURS_TASK_ERROR_STAT;
-	}
+
+	const v128 ls_pattern = v128::from64r(taskInfo->ls_pattern._u64[0], taskInfo->ls_pattern._u64[1]);
 
 	// Make sure the stack is area is specified in the ls pattern
 	for (auto i = (ctxt->savedContextSp.value()._u32[3]) >> 11; i < 128; i++)
@@ -1718,21 +1539,11 @@ s32 spursTasketSaveTaskContext(spu_thread& spu)
 	ctxt->savedSpuWriteEventMask = static_cast<u32>(spu.get_ch_value(SPU_RdEventMask));
 	ctxt->savedWriteTagGroupQueryMask = static_cast<u32>(spu.get_ch_value(MFC_RdTagMask));
 
-	// Store the processor context
-	const u32 contextSaveStorage = vm::cast(taskInfo->context_save_storage_and_alloc_ls_blocks & -0x80);
-	std::memcpy(vm::base(contextSaveStorage), spu._ptr<void>(0x2C80), 0x380);
-
-	// Save LS context
-	for (auto i = 6; i < 128; i++)
+	if (!layout.transfer([&](u32 lsa, u32 ea, u32 bytes)
 	{
-		if (ls_pattern._u & (u128{1} << (i ^ 127)))
-		{
-			// TODO: Combine DMA requests for consecutive blocks into a single request
-			std::memcpy(vm::base(contextSaveStorage + 0x400 + ((i - 6) << 11)), spu._ptr<void>(CELL_SPURS_TASK_TOP + ((i - 6) << 11)), 0x800);
-		}
-	}
-
-	//spursDmaWaitForCompletion(spu, 1 << ctxt->dmaTagId);
+		return vm::try_access(ea, spu._ptr<void>(lsa), bytes, true);
+	}))
+		return CELL_SPURS_TASK_ERROR_FAULT;
 	return CELL_OK;
 }
 
@@ -1810,7 +1621,7 @@ void spursTasksetDispatch(spu_thread& spu)
 	}
 	else
 	{
-		if (taskset->enable_clear_ls)
+		if (taskset->enable_clear_ls & CELL_SPURS_TASKSET_CLEAR_LS)
 		{
 			std::memset(spu._ptr<void>(CELL_SPURS_TASK_TOP), 0, CELL_SPURS_TASK_BOTTOM - CELL_SPURS_TASK_TOP);
 		}
@@ -1828,19 +1639,14 @@ void spursTasksetDispatch(spu_thread& spu)
 			}
 		}
 
-		// Load saved context from main memory to LS
-		const u32 contextSaveStorage = vm::cast(taskInfo->context_save_storage_and_alloc_ls_blocks & -0x80);
-		std::memcpy(spu._ptr<void>(0x2C80), vm::base(contextSaveStorage), 0x380);
-		for (auto i = 6; i < 128; i++)
+		if (!spurs_context_layout(*taskInfo).transfer([&](u32 lsa, u32 ea, u32 bytes)
 		{
-			if (ls_pattern._u & (u128{1} << (i ^ 127)))
-			{
-				// TODO: Combine DMA requests for consecutive blocks into a single request
-				std::memcpy(spu._ptr<void>(CELL_SPURS_TASK_TOP + ((i - 6) << 11)), vm::base(contextSaveStorage + 0x400 + ((i - 6) << 11)), 0x800);
-			}
+			return vm::try_access(ea, spu._ptr<void>(lsa), bytes, false);
+		}))
+		{
+			spursHalt(spu);
+			return;
 		}
-
-		//spursDmaWaitForCompletion(spu, 1 << ctxt->dmaTagId);
 
 		// Restore saved registers
 		spu.fpscr.Write(ctxt->savedContextFpscr.value());
@@ -1865,7 +1671,7 @@ void spursTasksetDispatch(spu_thread& spu)
 }
 
 // Process a syscall request
-s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args)
+s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args, bool& switched)
 {
 	auto ctxt = spu._ptr<SpursTasksetContext>(0x2700);
 	auto taskset = spu._ptr<CellSpursTaskset>(0x2700);
@@ -1873,10 +1679,8 @@ s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args)
 	// If the 0x10 bit is set in syscallNum then its the 2nd version of the
 	// syscall (e.g. cellSpursYield2 instead of cellSpursYield) and so don't wait
 	// for DMA completion
-	if ((syscallNum & 0x10) == 0)
-	{
-		//spursDmaWaitForCompletion(spu, 0xFFFFFFFF);
-	}
+	if ((syscallNum & 0x10) == 0 && !spursDmaWaitForCompletion(spu, 0xFFFFFFFF))
+		spu_runtime::g_escape(&spu);
 
 	s32 rc = 0;
 	u32 incident = 0;
@@ -1934,12 +1738,14 @@ s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args)
 			//spursHalt(spu);
 		}
 
-		if (spursTasksetPollStatus(spu) || spursTasksetProcessRequest(spu, SPURS_TASKSET_REQUEST_WAIT_WKL_FLAG, nullptr, nullptr) != 1)
+		rc = spursTasketSaveTaskContext(spu);
+		if (rc == CELL_OK)
 		{
-			rc = spursTasketSaveTaskContext(spu);
-			if (rc == CELL_OK)
+			rc = spursTasksetProcessRequest(spu, SPURS_TASKSET_REQUEST_WAIT_WKL_FLAG, nullptr, nullptr);
+			if (rc == 1)
 			{
 				incident = CELL_SPURS_TRACE_TASK_WAIT;
+				rc = CELL_OK;
 			}
 		}
 		break;
@@ -1950,6 +1756,7 @@ s32 spursTasksetProcessSyscall(spu_thread& spu, u32 syscallNum, u32 args)
 
 	if (incident)
 	{
+		switched = true;
 		// Trace - TASK
 		CellSpursTracePacket pkt{};
 		pkt.header.tag = CELL_SPURS_TRACE_TAG_TASK;
@@ -2073,32 +1880,11 @@ void spursJobchainPopUrgentCommand(spu_thread& spu)
 	const auto jc = vm::unsafe_ptr_cast<CellSpursJobChain_x00>(+ctxt->jobChain);
 
 	const bool alterQueue = ctxt->unkFlag0;
-	vm::reservation_op(spu, jc, [&](CellSpursJobChain_x00& op)
+	vm::reservation_op<true>(spu, jc, [&](CellSpursJobChain_x00& op)
 	{
-		const auto ls = reinterpret_cast<CellSpursJobChain_x00*>(ctxt->tempAreaJobChain);
-
-		struct alignas(16) { v128 first, second; } data;
-		std::memcpy(&data, &op.urgentCmds, sizeof(op.urgentCmds));
-
-		if (!alterQueue)
-		{
-			// Read the queue, do not modify it
-		}
-		else
-		{
-			// Move FIFO queue contents one command up
-			data.first._u64[0] = data.first._u64[1];
-			data.first._u64[1] = data.second._u64[0];
-			data.second._u64[0] = data.second._u64[1];
-			data.second._u64[1] = 0;
-		}
-
-		// Writeback
-		std::memcpy(&ls->urgentCmds, &data, sizeof(op.urgentCmds));
-
-		std::memcpy(&ls->isHalted, &op.unk0[0], 1); // Maybe intended to set it to false
-		ls->unk5 = 0;
-		ls->sizeJobDescriptor = op.maxGrabbedJob;
-		std::memcpy(&op, ls, 128);
+		// Keep the fetched command in local store. Only the queue belongs
+		// to this operation, never publish unrelated scratch data to EA.
+		std::memcpy(ctxt->tempAreaJobChain, &op, sizeof(op));
+		return spurs_policy::consume_urgent(op.urgentCmds, alterQueue);
 	});
 }

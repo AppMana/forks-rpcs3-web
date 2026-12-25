@@ -112,12 +112,10 @@ error_code cellNetCtlInit()
 
 	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
 
-	if (nph.is_netctl_init)
+	if (nph.is_netctl_init.exchange(true))
 	{
 		return CELL_NET_CTL_ERROR_NOT_TERMINATED;
 	}
-
-	nph.is_netctl_init = true;
 
 	return CELL_OK;
 }
@@ -245,6 +243,11 @@ error_code cellNetCtlGetInfo(s32 code, vm::ptr<CellNetCtlInfo> info)
 		return CELL_NET_CTL_ERROR_INVALID_ADDR;
 	}
 
+	if (code < CELL_NET_CTL_INFO_DEVICE || code > CELL_NET_CTL_INFO_RESERVED2)
+	{
+		return CELL_NET_CTL_ERROR_INVALID_CODE;
+	}
+
 	if (code == CELL_NET_CTL_INFO_ETHER_ADDR)
 	{
 		memcpy(info->ether_addr.data, nph.get_ether_addr().data(), 6);
@@ -283,7 +286,7 @@ error_code cellNetCtlGetInfo(s32 code, vm::ptr<CellNetCtlInfo> info)
 	case CELL_NET_CTL_INFO_UPNP_CONFIG: info->upnp_config = (nph.get_upnp_status() == SCE_NP_SIGNALING_NETINFO_UPNP_STATUS_VALID) ? CELL_NET_CTL_UPNP_ON : CELL_NET_CTL_UPNP_OFF; break;
 	// case CELL_NET_CTL_INFO_RESERVED1: break;
 	// case CELL_NET_CTL_INFO_RESERVED2: break;
-	default: cellNetCtl.error("Unsupported request: %s", InfoCodeToName(code)); break;
+	default: return CELL_NET_CTL_ERROR_NOT_AVAIL;
 	}
 
 	return CELL_OK;
@@ -399,6 +402,10 @@ error_code cellNetCtlGetNatInfo(vm::ptr<CellNetCtlNatInfo> natInfo)
 	natInfo->nat_type = CELL_NET_CTL_NATINFO_NAT_TYPE_2;
 	natInfo->stun_status = CELL_NET_CTL_NATINFO_STUN_OK;
 	natInfo->upnp_status = nph.get_upnp_status();
+	if (natInfo->size == sizeof(CellNetCtlNatInfo))
+	{
+		natInfo->mapped_addr = 0;
+	}
 
 	return CELL_OK;
 }
@@ -537,20 +544,22 @@ error_code cellGameUpdateCheckStartWithoutDialogAsyncEx(vm::ptr<CellGameUpdateCa
 
 DECLARE(ppu_module_manager::cellNetCtl)("cellNetCtl", []()
 {
-	REG_FUNC(cellNetCtl, cellNetCtlInit);
-	REG_FUNC(cellNetCtl, cellNetCtlTerm);
+	// Keep the title-facing lifecycle and its queries on the same native
+	// network controller backed by np_handler.
+	REG_FUNC(cellNetCtl, cellNetCtlInit).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellNetCtl, cellNetCtlTerm).flag(MFF_WEB_AOT_HLE);
 
-	REG_FUNC(cellNetCtl, cellNetCtlGetState);
+	REG_FUNC(cellNetCtl, cellNetCtlGetState).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellNetCtl, cellNetCtlAddHandler);
 	REG_FUNC(cellNetCtl, cellNetCtlDelHandler);
 
-	REG_FUNC(cellNetCtl, cellNetCtlGetInfo);
+	REG_FUNC(cellNetCtl, cellNetCtlGetInfo).flag(MFF_WEB_AOT_HLE);
 
-	REG_FUNC(cellNetCtl, cellNetCtlNetStartDialogLoadAsync);
+	REG_FUNC(cellNetCtl, cellNetCtlNetStartDialogLoadAsync).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellNetCtl, cellNetCtlNetStartDialogAbortAsync);
-	REG_FUNC(cellNetCtl, cellNetCtlNetStartDialogUnloadAsync);
+	REG_FUNC(cellNetCtl, cellNetCtlNetStartDialogUnloadAsync).flag(MFF_WEB_AOT_HLE);
 
-	REG_FUNC(cellNetCtl, cellNetCtlGetNatInfo);
+	REG_FUNC(cellNetCtl, cellNetCtlGetNatInfo).flag(MFF_WEB_AOT_HLE);
 
 	REG_FUNC(cellNetCtl, cellNetCtlAddHandlerGameInt);
 	REG_FUNC(cellNetCtl, cellNetCtlConnectGameInt);

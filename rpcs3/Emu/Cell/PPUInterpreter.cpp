@@ -51,6 +51,50 @@ void ppubreak(ppu_thread& ppu)
 #define PPU_WRITE_64(addr, value) vm::write64(addr, value);
 #endif
 
+#ifdef RPCS3_WEB
+extern atomic_t<u32> g_ppu_web_watch_address;
+#endif
+
+static inline u32 ppu_watch_address()
+{
+#ifdef RPCS3_WEB
+	return g_ppu_web_watch_address;
+#else
+	static const u32 address = []
+	{
+		const char* value = std::getenv("RPCS3_PPU_WATCH_ADDRESS");
+		return value ? static_cast<u32>(std::strtoul(value, nullptr, 0)) : 0u;
+	}();
+	return address;
+#endif
+}
+
+static inline void ppu_trace_write32(ppu_thread& ppu, u32 addr, u32 value)
+{
+	const u32 watch_address = ppu_watch_address();
+	const u32 old_value = watch_address == addr ? static_cast<u32>(vm::read32(addr)) : value;
+#ifdef RPCS3_HAS_MEMORY_BREAKPOINTS
+	vm::write32(addr, value, &ppu);
+#else
+	vm::write32(addr, value);
+#endif
+	if (watch_address == addr)
+	{
+		std::fprintf(stderr,
+			"RPCS3 PPU watch: address=0x%08x old=0x%08x value=0x%08x pc=0x%08x id=0x%08x lr=0x%08llx "
+			"r0=0x%08llx r1=0x%08llx r3=0x%08llx r4=0x%08llx r5=0x%08llx r24=0x%08llx r25=0x%08llx r29=0x%08llx r30=0x%08llx\n",
+			addr, old_value, value, ppu.cia, ppu.id, static_cast<unsigned long long>(ppu.lr),
+			static_cast<unsigned long long>(ppu.gpr[0]), static_cast<unsigned long long>(ppu.gpr[1]),
+			static_cast<unsigned long long>(ppu.gpr[3]), static_cast<unsigned long long>(ppu.gpr[4]),
+			static_cast<unsigned long long>(ppu.gpr[5]), static_cast<unsigned long long>(ppu.gpr[24]),
+			static_cast<unsigned long long>(ppu.gpr[25]), static_cast<unsigned long long>(ppu.gpr[29]),
+			static_cast<unsigned long long>(ppu.gpr[30]));
+	}
+}
+
+#undef PPU_WRITE_32
+#define PPU_WRITE_32(addr, value) ppu_trace_write32(ppu, (addr), (value));
+
 extern bool is_debugger_present();
 
 extern const ppu_decoder<ppu_itype> g_ppu_itype;
@@ -117,7 +161,7 @@ struct ppu_exec_select
 };
 
 // Switch between inlined interpreter invocation (exec) and builder function
-#if defined(ARCH_X64)
+#if defined(ARCH_X64) && !defined(RPCS3_PORTABLE_PPU_INTERPRETER)
 #define RETURN(...) \
 	if constexpr (Build == 0) { \
 		static_cast<void>(exec); \
@@ -364,7 +408,9 @@ inline void ppu_cr_set(ppu_thread& ppu, u32 field, bool le, bool gt, bool eq, bo
 
 	if (g_cfg.core.ppu_debug) [[unlikely]]
 	{
+#ifndef RPCS3_WEB
 		*reinterpret_cast<u32*>(vm::g_stat_addr + ppu.cia) |= *reinterpret_cast<u32*>(ppu.cr.bits + field * 4);
+#endif
 	}
 }
 
@@ -386,7 +432,9 @@ void ppu_set_cr(ppu_thread& ppu, u32 field, bool le, bool gt, bool eq, bool so)
 
 	if constexpr (((Flags == set_cr_stats) || ...))
 	{
+#ifndef RPCS3_WEB
 		*reinterpret_cast<u32*>(vm::g_stat_addr + ppu.cia) |= *reinterpret_cast<u32*>(ppu.cr.bits + field * 4);
+#endif
 	}
 }
 
@@ -439,7 +487,9 @@ void ppu_set_fpcc(ppu_thread& ppu, f64 a, f64 b, u64 cr_field = 1)
 
 			if (g_cfg.core.ppu_debug) [[unlikely]]
 			{
+#ifndef RPCS3_WEB
 				*reinterpret_cast<u32*>(vm::g_stat_addr + ppu.cia) |= data;
+#endif
 			}
 		}
 	}
@@ -6466,6 +6516,12 @@ auto FCTIW()
 		d = std::bit_cast<f64, s64>(_mm_cvtsi128_si32(res));
 	#elif defined(ARCH_ARM64)
 		d = std::bit_cast<f64, s64>(!(b == b) ? INT32_MIN : vqmovnd_s64(std::bit_cast<f64>(vrndi_f64(std::bit_cast<float64x1_t>(b)))));
+	#else
+		const f64 value = std::nearbyint(b);
+		const s64 result = std::isnan(value) || value <= -0x1p31 ? INT32_MIN
+			: value >= 0x1p31 ? INT32_MAX
+			: static_cast<s32>(value);
+		d = std::bit_cast<f64>(result);
 	#endif
 		ppu_set_fpcc<Flags...>(ppu, 0., 0.); // undefined (TODO)
 	};
@@ -6487,6 +6543,12 @@ auto FCTIWZ()
 		d = std::bit_cast<f64, s64>(_mm_cvtsi128_si32(res));
 	#elif defined(ARCH_ARM64)
 		d = std::bit_cast<f64, s64>(!(b == b) ? INT32_MIN : vqmovnd_s64(std::bit_cast<s64>(vcvt_s64_f64(std::bit_cast<float64x1_t>(b)))));
+	#else
+		const f64 value = std::trunc(b);
+		const s64 result = std::isnan(value) || value <= -0x1p31 ? INT32_MIN
+			: value >= 0x1p31 ? INT32_MAX
+			: static_cast<s32>(value);
+		d = std::bit_cast<f64>(result);
 	#endif
 		ppu_set_fpcc<Flags...>(ppu, 0., 0.); // undefined (TODO)
 	};
@@ -6746,6 +6808,12 @@ auto FCTID()
 		d = std::bit_cast<f64>(_mm_cvtsi128_si64(res));
 	#elif defined(ARCH_ARM64)
 		d = std::bit_cast<f64, s64>(!(b == b) ? f64{INT64_MIN} : std::bit_cast<f64>(vrndi_f64(std::bit_cast<float64x1_t>(b))));
+	#else
+		const f64 value = std::nearbyint(b);
+		const s64 result = std::isnan(value) || value <= -0x1p63 ? INT64_MIN
+			: value >= 0x1p63 ? INT64_MAX
+			: static_cast<s64>(value);
+		d = std::bit_cast<f64>(result);
 	#endif
 		ppu_set_fpcc<Flags...>(ppu, 0., 0.); // undefined (TODO)
 	};
@@ -6767,6 +6835,12 @@ auto FCTIDZ()
 		d = std::bit_cast<f64>(_mm_cvtsi128_si64(res));
 	#elif defined(ARCH_ARM64)
 		d = std::bit_cast<f64>(!(b == b) ? int64x1_t{INT64_MIN} : vcvt_s64_f64(std::bit_cast<float64x1_t>(b)));
+	#else
+		const f64 value = std::trunc(b);
+		const s64 result = std::isnan(value) || value <= -0x1p63 ? INT64_MIN
+			: value >= 0x1p63 ? INT64_MAX
+			: static_cast<s64>(value);
+		d = std::bit_cast<f64>(result);
 	#endif
 		ppu_set_fpcc<Flags...>(ppu, 0., 0.); // undefined (TODO)
 	};
@@ -6814,6 +6888,10 @@ auto UNK()
 				return hle_funcs[index](ppu, op, this_op, nullptr);
 			}
 
+#ifdef RPCS3_WEB
+			extern void ppu_web_dump_last_blocks(const ppu_thread& ppu);
+			ppu_web_dump_last_blocks(ppu);
+#endif
 			fmt::throw_exception("Unknown/Illegal opcode: 0x%08x at 0x%x", op.opcode, ppu.cia);
 		};
 	}

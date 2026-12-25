@@ -313,6 +313,7 @@ void audio_ringbuffer::commit_data(f32* buf, u32 sample_cnt)
 	}
 
 	cb_ringbuf.push(buf, sample_cnt_out * cfg.audio_sample_size);
+	cfg.backend->OnDataEnqueued();
 }
 
 void audio_ringbuffer::play()
@@ -2074,25 +2075,25 @@ DECLARE(ppu_module_manager::cellAudio)("cellAudio", []()
 	REG_VAR(cellAudio, g_audio_buffer).flag(MFF_HIDDEN);
 	REG_VAR(cellAudio, g_audio_indices).flag(MFF_HIDDEN);
 
-	REG_FUNC(cellAudio, cellAudioInit);
-	REG_FUNC(cellAudio, cellAudioPortClose);
-	REG_FUNC(cellAudio, cellAudioPortStop);
-	REG_FUNC(cellAudio, cellAudioGetPortConfig);
-	REG_FUNC(cellAudio, cellAudioPortStart);
-	REG_FUNC(cellAudio, cellAudioQuit);
-	REG_FUNC(cellAudio, cellAudioPortOpen);
+	REG_FUNC(cellAudio, cellAudioInit).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellAudio, cellAudioPortClose).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellAudio, cellAudioPortStop).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellAudio, cellAudioGetPortConfig).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellAudio, cellAudioPortStart).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellAudio, cellAudioQuit).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellAudio, cellAudioPortOpen).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellAudio, cellAudioSetPortLevel);
-	REG_FUNC(cellAudio, cellAudioCreateNotifyEventQueue);
+	REG_FUNC(cellAudio, cellAudioCreateNotifyEventQueue).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellAudio, cellAudioCreateNotifyEventQueueEx);
 	REG_FUNC(cellAudio, cellAudioMiscSetAccessoryVolume);
-	REG_FUNC(cellAudio, cellAudioSetNotifyEventQueue);
+	REG_FUNC(cellAudio, cellAudioSetNotifyEventQueue).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellAudio, cellAudioSetNotifyEventQueueEx);
 	REG_FUNC(cellAudio, cellAudioGetPortTimestamp);
 	REG_FUNC(cellAudio, cellAudioAdd2chData);
 	REG_FUNC(cellAudio, cellAudioAdd6chData);
 	REG_FUNC(cellAudio, cellAudioAddData);
 	REG_FUNC(cellAudio, cellAudioGetPortBlockTag);
-	REG_FUNC(cellAudio, cellAudioRemoveNotifyEventQueue);
+	REG_FUNC(cellAudio, cellAudioRemoveNotifyEventQueue).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellAudio, cellAudioRemoveNotifyEventQueueEx);
 	REG_FUNC(cellAudio, cellAudioSendAck);
 	REG_FUNC(cellAudio, cellAudioSetPersonalDevice);

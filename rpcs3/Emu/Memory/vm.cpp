@@ -10,6 +10,10 @@
 #include "Emu/Cell/SPURecompiler.h"
 #include "Emu/perf_meter.hpp"
 #include <deque>
+#ifdef RPCS3_WEB_MEMORY64
+#include <unistd.h>
+#include <sys/mman.h>
+#endif
 #include <span>
 
 #include "util/vm.hpp"
@@ -23,9 +27,13 @@ LOG_CHANNEL(vm_log, "VM");
 
 void ppu_remove_hle_instructions(u32 addr, u32 size);
 extern bool is_memory_compatible_for_copy_from_executable_optimization(u32 addr, u32 size);
+#ifdef RPCS3_WEB
+extern void ppu_web_dump_current_state(const char* reason);
+#endif
 
 namespace vm
 {
+#ifndef RPCS3_WEB
 	static u8* memory_reserve_4GiB(void* _addr, u64 size = 0x100000000, bool is_memory_mapping = false)
 	{
 		for (u64 addr = reinterpret_cast<u64>(_addr) + 0x100000000; addr < 0x8000'0000'0000; addr += 0x100000000)
@@ -56,9 +64,447 @@ namespace vm
 
 	// For SPU
 	u8* const g_free_addr = g_stat_addr + 0x1'0000'0000;
+#else
+	// These are identity markers for legacy code which distinguishes RPCS3's
+	// desktop aliases by pointer equality. No guest access may add an address
+	// to them on Web; vm::base/get_super_ptr use the page tables below.
+	alignas(16) static u8 g_web_alias_markers[5]{};
+	u8* const g_base_addr = &g_web_alias_markers[0];
+	u8* const g_sudo_addr = &g_web_alias_markers[1];
+	u8* const g_exec_addr = &g_web_alias_markers[2];
+	static u8* const g_hook_addr = &g_web_alias_markers[3];
+	u8* const g_stat_addr = &g_web_alias_markers[4];
+	u8* const g_free_addr = &g_web_alias_markers[4];
+
+	std::array<u8*, 0x100000> g_web_pages{};
+	std::array<u8*, 0x100000> g_web_write_pages{};
+#ifdef RPCS3_WEB_MEMORY64
+	u8* g_web_flat_guest_base = nullptr;
+	extern "C" u8* __rpcs3_guest_flat_base __attribute__((alias("_ZN2vm21g_web_flat_guest_baseE")));
+#endif
+#ifdef RPCS3_STATIC_TITLE_LINK
+	extern "C" std::array<u8*, 0x100000> __rpcs3_guest_pages __attribute__((alias("_ZN2vm11g_web_pagesE")));
+	extern "C" std::array<u8*, 0x100000> __rpcs3_guest_write_pages __attribute__((alias("_ZN2vm17g_web_write_pagesE")));
+#endif
+	std::array<std::atomic<u16>, 0x100000> g_web_write_page_watches{};
+	std::array<u32, 0x100000> g_web_reverse_pages{};
+	// Write version per guest page (web_note_write / web_page_version_sum)
+	std::array<std::atomic<u32>, 0x100000> g_web_page_versions{};
+	std::array<std::atomic<u32>, 0x8000> g_web_version_tracked{};
+	std::array<std::atomic<u64>, web_page_rsrv_pages> g_web_page_rsrv_state{};
+	std::array<std::atomic<u64>, 1024> g_web_flat_rw_64k{};
+	std::array<std::atomic<u64>, 16384> g_web_flat_fast_write_4k{};
+#ifdef RPCS3_WEB
+	extern "C" std::array<std::atomic<u64>, 16384> __rpcs3_flat_fast_write_4k __attribute__((alias("_ZN2vm24g_web_flat_fast_write_4kE")));
+#endif
+	std::array<std::atomic<u32>, 4096> g_web_spu_waiter_addr{};
+
+	void web_refresh_write_page(u32 page) noexcept;
+
+	// Track the single 4 KiB page where the current PPU/SPU thread holds an
+	// active reservation (LWARX/LDARX/GETLLAR). Ensures Rank 1 page-level SPU
+	// DMA bypasses and PPU inline_vm_writes never skip 128-byte reservation
+	// updates on reserved pages.
+	void web_set_thread_rsrv_page(u32 new_raddr) noexcept
+	{
+		struct guard_t
+		{
+			u32 page = umax;
+			void set(u32 new_page) noexcept
+			{
+				if (page == new_page) [[likely]] return;
+				if (page < web_page_rsrv_pages)
+				{
+					const u64 prev = g_web_page_rsrv_state[page].fetch_add(web_page_rsrv_epoch_inc - web_page_rsrv_waiter_inc, std::memory_order_release);
+					if ((prev & web_page_rsrv_waiter_mask) == web_page_rsrv_waiter_inc)
+					{
+						web_refresh_write_page(page);
+					}
+				}
+				page = new_page;
+				if (page < web_page_rsrv_pages)
+				{
+					const u64 prev = g_web_page_rsrv_state[page].fetch_add(web_page_rsrv_waiter_inc | web_page_rsrv_epoch_inc, std::memory_order_seq_cst);
+					if ((prev & web_page_rsrv_waiter_mask) == 0)
+					{
+						web_refresh_write_page(page);
+					}
+				}
+			}
+			~guard_t() { set(umax); }
+		};
+		static thread_local guard_t tl_guard;
+		tl_guard.set(new_raddr ? (new_raddr >> 12) : umax);
+	}
+
+	void web_update_flat_rw_64k(u32 addr, u32 size) noexcept
+	{
+#ifdef RPCS3_WEB_MEMORY64
+		if (!size || !g_web_flat_guest_base) return;
+		const u32 first_blk = addr >> 16;
+		const u32 last_blk = static_cast<u32>((static_cast<u64>(addr) + size - 1) >> 16);
+		for (u32 blk = first_blk; blk <= last_blk && blk < 0x10000u; ++blk)
+		{
+			bool ok = true;
+			const u32 base_page = blk << 4;
+			for (u32 i = 0; i < 16; ++i)
+			{
+				const u32 p = base_page + i;
+				const u8 flags = g_pages[p].load();
+				if (g_web_pages[p] != g_web_flat_guest_base + (static_cast<usz>(p) << 12)
+					|| (flags & (page_readable | page_writable)) != (page_readable | page_writable)
+					|| (flags & page_executable))
+				{
+					ok = false;
+					break;
+				}
+			}
+			const u64 bit = 1ull << (blk & 63);
+			if (ok)
+				g_web_flat_rw_64k[blk >> 6].fetch_or(bit, std::memory_order_release);
+			else
+				g_web_flat_rw_64k[blk >> 6].fetch_and(~bit, std::memory_order_seq_cst);
+		}
+#else
+		(void)addr;
+		(void)size;
+#endif
+	}
+	std::array<std::atomic<u32>, web_spu_active_waiter_cap> g_web_spu_active_waiters{};
+	std::atomic<u32> g_web_spu_active_waiter_overflow{0};
+	std::atomic<u32> g_web_rsx_wait_raddr{0xffff'ffffu};
+	std::atomic<s32*> g_web_rsx_wait_ptr{nullptr};
+
+	void web_register_spu_active_waiter(u32 addr) noexcept
+	{
+		const u32 line = addr & -128u;
+		if (!line) return;
+		for (auto& entry : g_web_spu_active_waiters)
+		{
+			u32 expected = 0;
+			if (entry.compare_exchange_strong(expected, line, std::memory_order_seq_cst, std::memory_order_relaxed))
+			{
+				return;
+			}
+		}
+		g_web_spu_active_waiter_overflow.fetch_add(1, std::memory_order_seq_cst);
+	}
+
+	void web_unregister_spu_active_waiter(u32 addr) noexcept
+	{
+		const u32 line = addr & -128u;
+		if (!line) return;
+		for (auto& entry : g_web_spu_active_waiters)
+		{
+			if (entry.load(std::memory_order_relaxed) == line)
+			{
+				u32 expected = line;
+				if (entry.compare_exchange_strong(expected, 0, std::memory_order_release, std::memory_order_relaxed))
+				{
+					return;
+				}
+			}
+		}
+		g_web_spu_active_waiter_overflow.fetch_sub(1, std::memory_order_release);
+	}
+
+	[[gnu::noinline]] void web_notify_rsx_waiter() noexcept
+	{
+#if defined(__wasm__) || defined(RPCS3_WEB)
+		if (s32* rsx_wait_ptr = g_web_rsx_wait_ptr.load(std::memory_order_acquire))
+		{
+			__builtin_wasm_memory_atomic_notify(rsx_wait_ptr, 1);
+		}
+#endif
+	}
+
+	[[gnu::noinline]] void web_notify_spu_waiter(u32 raddr) noexcept
+	{
+		if (!raddr) return;
+		const u32 line = raddr & -128u;
+		if (g_web_rsx_wait_raddr.load(std::memory_order_relaxed) == line)
+		{
+			web_notify_rsx_waiter();
+		}
+		if (g_web_spu_waiter_addr[web_spu_waiter_slot(line)].load(std::memory_order_relaxed) == 0u)
+		{
+			return;
+		}
+		const u64 ntime = vm::reservation_acquire(line) & -128ull;
+		vm::reservation_notifier_notify(line, ntime);
+		vm::reservation_notifier_notify(line, ntime - 128);
+	}
+
+	void web_watch_write_pages(u32 addr, u32 size) noexcept
+	{
+		if (!size) return;
+		const u32 first = addr >> 12;
+		const u32 last = static_cast<u32>((static_cast<u64>(addr) + size - 1) >> 12);
+		for (u32 page = first; page <= last && page < 0x100000; ++page)
+		{
+			g_web_write_page_watches[page].fetch_or(0x8000u, std::memory_order_seq_cst);
+			__atomic_store_n(&g_web_write_pages[page], nullptr, __ATOMIC_SEQ_CST);
+		}
+	}
+
+	void web_set_write_page_waiter(u32 addr, bool add) noexcept
+	{
+		const u32 page = addr >> 12;
+		if (page >= 0x100000) return;
+		if (add)
+		{
+			g_web_write_page_watches[page].fetch_add(1, std::memory_order_seq_cst);
+			web_refresh_write_page(page);
+		}
+		else
+		{
+			if (g_web_write_page_watches[page].fetch_sub(1, std::memory_order_release) == 1)
+			{
+				web_refresh_write_page(page);
+			}
+		}
+	}
+
+	void web_refresh_write_page(u32 page) noexcept
+	{
+		if (page >= 0x100000) return;
+		u8* const host_page = g_web_pages[page];
+		const u32 flags = g_pages[page].load();
+		const bool watched = g_web_write_page_watches[page].load(std::memory_order_acquire) != 0;
+		const bool reserved = page < web_page_rsrv_pages
+			&& (g_web_page_rsrv_state[page].load(std::memory_order_acquire) & web_page_rsrv_waiter_mask) != 0;
+		const bool fast_w32 = host_page && !(flags & page_executable) && !watched && !reserved;
+		__atomic_store_n(&g_web_write_pages[page], fast_w32 ? host_page : nullptr, __ATOMIC_RELEASE);
+#ifdef RPCS3_WEB_MEMORY64
+		const bool tracked = (g_web_version_tracked[page >> 5].load(std::memory_order_acquire) & (1u << (page & 31))) != 0;
+		const bool flat_ok = fast_w32 && !tracked && page < 0xe0000u && g_web_flat_guest_base
+			&& host_page == g_web_flat_guest_base + (static_cast<u64>(page) << 12);
+		const u64 bit = 1ull << (page & 63);
+		auto& word = g_web_flat_fast_write_4k[page >> 6];
+		if (flat_ok)
+			word.fetch_or(bit, std::memory_order_release);
+		else
+			word.fetch_and(~bit, std::memory_order_seq_cst);
+#endif
+	}
+
+	void web_note_write_slow(u32 addr, u32 size) noexcept
+	{
+		if (!size) return;
+		__atomic_signal_fence(__ATOMIC_ACQ_REL);
+		const u32 first = addr >> 12;
+		const u64 end = static_cast<u64>(addr) + size;
+		const u32 last = static_cast<u32>((end - 1) >> 12);
+		for (u32 page = first; page <= last && page < 0x100000; page++)
+		{
+			if (g_pages[page].load() & page_executable) [[unlikely]]
+			{
+				const u32 start = std::max(addr, page << 12);
+				const u64 stop = std::min(end, static_cast<u64>(page + 1) << 12);
+				ppu_web_code_invalidate(start, static_cast<u32>(stop - start));
+			}
+			web_note_write_page(page);
+		}
+		const u32 first_line = addr & -128u;
+		const u32 last_line = static_cast<u32>((static_cast<u64>(addr) + size - 1)) & -128u;
+		const u32 rsx_wait_raddr = g_web_rsx_wait_raddr.load(std::memory_order_relaxed);
+		if ((rsx_wait_raddr - first_line) <= (last_line - first_line)) [[unlikely]]
+		{
+			web_notify_rsx_waiter();
+		}
+		if (size <= 512)
+		{
+			for (u32 line = first_line;; line += 128u)
+			{
+				if (g_web_spu_waiter_addr[web_spu_waiter_slot(line)].load(std::memory_order_relaxed) != 0u) [[unlikely]]
+				{
+					web_notify_spu_waiter(line);
+				}
+				if (line == last_line) break;
+			}
+		}
+	}
+
+	alignas(4096) u8 g_web_sink_page[0x100000]{};
+
+	void web_note_unmapped(u32 addr) noexcept
+	{
+		static atomic_t<u32> reported{0};
+		if (reported++ < 32)
+		{
+			vm_log.error("Guest access to unmapped memory (sink page): addr=0x%x thread=%s", addr, thread_ctrl::get_name());
+			char reason[96];
+			std::snprintf(reason, sizeof(reason), "guest access to unmapped memory addr=0x%08x", addr);
+			ppu_web_dump_current_state(reason);
+		}
+	}
+
+	void web_track_page_versions(u32 addr, u32 size) noexcept
+	{
+		if (!size) return;
+		const u32 first = addr >> 12;
+		const u32 last = static_cast<u32>((static_cast<u64>(addr) + size - 1) >> 12);
+		for (u32 page = first; page <= last && page < 0x100000; page++)
+		{
+			const u32 bit = 1u << (page & 31);
+			auto& word = g_web_version_tracked[page >> 5];
+			if (!(word.load(std::memory_order_relaxed) & bit)) [[unlikely]]
+			{
+				word.fetch_or(bit, std::memory_order_release);
+				web_refresh_write_page(page);
+			}
+		}
+	}
+
+	u64 web_page_version_sum(u32 addr, u32 size) noexcept
+	{
+		if (!size) return 0;
+		const u32 first = addr >> 12;
+		const u32 last = static_cast<u32>((static_cast<u64>(addr) + size - 1) >> 12);
+		u64 sum = 0;
+		for (u32 page = first; page <= last && page < 0x100000; page++)
+		{
+			const u32 bit = 1u << (page & 31);
+			auto& word = g_web_version_tracked[page >> 5];
+			if (!(word.load(std::memory_order_relaxed) & bit)) [[unlikely]]
+			{
+				word.fetch_or(bit, std::memory_order_release);
+				web_refresh_write_page(page);
+			}
+			sum += g_web_page_versions[page].load(std::memory_order_relaxed);
+		}
+		return sum;
+	}
+	static atomic_t<u32> g_web_mapped_pages{0};
+
+	u32 web_mapped_pages() noexcept
+	{
+		return g_web_mapped_pages;
+	}
+
+	void web_map(u32 addr, u32 size, u8* host_ptr)
+	{
+		ensure(host_ptr);
+		ensure((addr | size | reinterpret_cast<uptr>(host_ptr)) % 4096 == 0);
+
+		for (u32 offset = 0; offset < size; offset += 4096)
+		{
+			const u32 guest_page = (addr + offset) >> 12;
+			u8* host_page = host_ptr + offset;
+			const uptr host_page_index = reinterpret_cast<uptr>(host_page) >> 12;
+
+			ensure(!g_web_pages[guest_page] || g_web_pages[guest_page] == host_page);
+			if (!g_web_pages[guest_page])
+			{
+				g_web_mapped_pages++;
+			}
+			g_web_pages[guest_page] = host_page;
+			web_refresh_write_page(guest_page);
+			g_web_page_versions[guest_page].fetch_add(1, std::memory_order_relaxed);
+
+			// Shared guest aliases can point at the same backing. Keep the first
+			// address as the canonical reverse translation.
+			if (host_page_index < g_web_reverse_pages.size() && !g_web_reverse_pages[host_page_index])
+			{
+				g_web_reverse_pages[host_page_index] = guest_page + 1;
+			}
+		}
+	}
+
+	void web_unmap(u32 addr, u32 size)
+	{
+		ensure((addr | size) % 4096 == 0);
+
+		for (u32 offset = 0; offset < size; offset += 4096)
+		{
+			const u32 guest_page = (addr + offset) >> 12;
+			u8* host_page = std::exchange(g_web_pages[guest_page], nullptr);
+			__atomic_store_n(&g_web_write_pages[guest_page], nullptr, __ATOMIC_RELEASE);
+			g_web_write_page_watches[guest_page].fetch_and(0x7fffu, std::memory_order_relaxed);
+
+			if (!host_page)
+			{
+				continue;
+			}
+
+			g_web_mapped_pages--;
+			g_web_version_tracked[guest_page >> 5].fetch_and(~(1u << (guest_page & 31)), std::memory_order_relaxed);
+			g_web_page_versions[guest_page].fetch_add(1, std::memory_order_relaxed);
+			const uptr host_page_index = reinterpret_cast<uptr>(host_page) >> 12;
+
+			if (host_page_index < g_web_reverse_pages.size() && g_web_reverse_pages[host_page_index] == guest_page + 1)
+			{
+				g_web_reverse_pages[host_page_index] = 0;
+			}
+		}
+	}
+
+	bool web_is_contiguous_slow(u32 addr, u32 size) noexcept
+	{
+		if (!size)
+		{
+			return true;
+		}
+
+		const u64 end = static_cast<u64>(addr) + size;
+		if (end > 0x1'0000'0000ull)
+		{
+			return false;
+		}
+
+		u8* const first = web_base(addr);
+		if (!first)
+		{
+			return false;
+		}
+
+		for (u64 page = (static_cast<u64>(addr) & -0x1000ll) + 0x1000; page < end; page += 0x1000)
+		{
+			if (web_base(static_cast<u32>(page)) != first + (page - addr))
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	bool web_copy_range(u32 addr, void* buffer, u32 size, bool is_write) noexcept
+	{
+		if (static_cast<u64>(addr) + size > 0x1'0000'0000ull)
+		{
+			return false;
+		}
+
+		u8* bytes = static_cast<u8*>(buffer);
+		for (u32 offset = 0; offset < size;)
+		{
+			const u32 current = addr + offset;
+			const u32 chunk = std::min<u32>(size - offset, 0x1000 - (current & 0xfff));
+			u8* guest = web_base(current);
+			if (!guest)
+			{
+				return false;
+			}
+
+			if (is_write)
+			{
+				std::memcpy(guest, bytes + offset, chunk);
+				web_note_write(current, chunk);
+			}
+			else
+			{
+				std::memcpy(bytes + offset, guest, chunk);
+			}
+			offset += chunk;
+		}
+
+		return true;
+	}
+#endif
 
 	// Reservation stats
-	alignas(4096) u8 g_reservations[65536 / 128 * 64]{0};
+	alignas(4096) u8 g_reservations[rsrv_window_bytes / 128 * 64]{0};
 
 	// Pointers to shared memory mirror or zeros for "normal" memory
 	alignas(4096) atomic_t<u64> g_shmem[65536]{0};
@@ -71,6 +517,25 @@ namespace vm
 
 	// Memory mutex: passive locks
 	std::array<atomic_t<cpu_thread*>, g_cfg.core.ppu_threads.max> g_locks{};
+
+#ifdef RPCS3_WEB
+	u32 web_ppu_lock_count() noexcept
+	{
+		return g_cfg.core.ppu_threads;
+	}
+
+	u32 web_ppu_lock_id(u32 index) noexcept
+	{
+		const auto cpu = index < static_cast<u32>(g_cfg.core.ppu_threads) ? +g_locks[index] : nullptr;
+		return cpu ? cpu->id : 0;
+	}
+
+	u32 web_ppu_lock_state(u32 index) noexcept
+	{
+		const auto cpu = index < static_cast<u32>(g_cfg.core.ppu_threads) ? +g_locks[index] : nullptr;
+		return cpu ? static_cast<u32>(+cpu->state) : 0;
+	}
+#endif
 
 	// Range lock slot allocation bits
 	atomic_t<u64, 128> g_range_lock_bits[2]{};
@@ -458,10 +923,20 @@ namespace vm
 			// Which may not be suitable for the code that writer_lock is used at
 			if (!(cpu->state & cpu_flag::wait))
 			{
-				// If lock is not set than it is technically fine, though a bit odd for usage
-				if (g_tls_locked)
+				// If lock is not set than it is technically fine, though a bit odd for usage.
+				// Only this thread's own registration makes it an error: pooled
+				// workers can carry a slot registered by another logical thread,
+				// which passive_lock/temporary_unlock already treat as foreign.
+				if (g_tls_locked && *g_tls_locked == cpu)
 				{
+#ifdef RPCS3_WEB
+					// Sliced web execution can resume a registered thread
+					// mid-call after check_state consumed the flag; restore
+					// it (as reservation_update does) instead of faulting.
+					cpu->state += cpu_flag::wait;
+#else
 					fmt::throw_exception("vm::writer_lock is being used without cpu_flag::wait set by the caller!\nPlease report to the developers.");
+#endif
 				}
 			}
 		}
@@ -624,7 +1099,7 @@ namespace vm
 		return nullptr;
 	}
 
-	u64 reservation_lock_internal(u32 addr, atomic_t<u64>& res)
+	u64 reservation_lock_internal(u32 addr, atomic_t<u64>& res, u8 required_page_flags)
 	{
 		for (u64 i = 0;; i++)
 		{
@@ -644,7 +1119,7 @@ namespace vm
 			else
 			{
 				// TODO: Accurate locking in this case
-				if (!(g_pages[addr / 4096] & page_writable))
+				if ((g_pages[addr / 4096] & required_page_flags) != required_page_flags)
 				{
 					return -1;
 				}
@@ -676,7 +1151,12 @@ namespace vm
 
 			if (auto cpu = get_current_cpu_thread(); cpu && cpu->state)
 			{
+				// A PPU reservation caller may still need vm::writer_lock after this retry.
+				// check_state can clear its wait flag while processing contention.
+				const bool preserve_wait = cpu->get_class() == thread_class::ppu && !!(cpu->state & cpu_flag::wait);
 				cpu->check_state();
+				if (preserve_wait)
+					cpu->state += cpu_flag::wait;
 			}
 			else if (i < 15)
 			{
@@ -829,6 +1309,32 @@ namespace vm
 			return true;
 		};
 
+		#ifdef RPCS3_WEB_MEMORY64
+		ensure(shm);
+		const u32 guard_size = bflags & stack_guarded ? 4096 : 0;
+		const u32 mapped_addr = addr - guard_size;
+		const u32 mapped_size = size + guard_size * 2;
+		u8* backing = shm->get();
+		if (!backing && g_web_flat_guest_base)
+		{
+			backing = g_web_flat_guest_base + mapped_addr;
+			std::memset(backing, 0, mapped_size);
+			shm->bind_external_web(backing);
+		}
+		else if (!backing)
+		{
+			backing = ensure(shm->map_self());
+		}
+		web_map(mapped_addr, mapped_size, backing);
+		#elif defined(RPCS3_WEB)
+		// Each guest allocation owns compact Wasm backing. Stack guard storage is
+		// retained around the visible mapping so diagnostics and savestates keep
+		// their existing layout, while access is rejected by g_pages.
+		ensure(shm);
+		const u32 guard_size = bflags & stack_guarded ? 4096 : 0;
+		u8* const backing = ensure(shm->map_self());
+		web_map(addr - guard_size, size + guard_size * 2, backing);
+		#else
 		if (is_noop)
 		{
 		}
@@ -844,7 +1350,9 @@ namespace vm
 		{
 			fmt::throw_exception("Memory mapping failed (addr=0x%x, size=0x%x, flags=0x%x): %s", addr, size, flags, map_error);
 		}
+		#endif
 
+		#ifndef RPCS3_WEB
 		if (flags & page_executable && !is_noop)
 		{
 			// TODO (dead code)
@@ -855,6 +1363,7 @@ namespace vm
 				utils::memory_commit(g_stat_addr + addr, size);
 			}
 		}
+		#endif
 
 		for (u32 i = addr / 4096; i < addr / 4096 + size / 4096; i++)
 		{
@@ -932,7 +1441,7 @@ namespace vm
 					if ((old_val ^ start_value) & (page_readable | page_writable))
 					{
 						const auto protection = start_value & page_writable ? utils::protection::rw : (start_value & page_readable ? utils::protection::ro : utils::protection::no);
-						utils::memory_protect(g_base_addr + start * 4096, page_size, protection);
+						utils::memory_protect(vm::base(start * 4096), page_size, protection);
 					}
 
 					range_lock->release(0);
@@ -1017,6 +1526,9 @@ namespace vm
 		ppu_remove_hle_instructions(addr, size);
 
 		// Actually unmap memory
+#ifdef RPCS3_WEB
+		web_unmap(addr, size);
+#else
 		if (is_block_termination && (!shm || is_noop))
 		{
 			// We can skip it if the block is freed
@@ -1047,6 +1559,7 @@ namespace vm
 				utils::memory_decommit(g_stat_addr + addr, size);
 			}
 		}
+#endif
 
 		range_lock->release(0);
 		return size;
@@ -1144,7 +1657,7 @@ namespace vm
 		ensure(addr % 4096 == 0);
 		ensure(size % 4096 == 0);
 
-		if (!utils::memory_lock(g_sudo_addr + addr, size))
+		if (!utils::memory_lock(vm::get_super_ptr(addr), size))
 		{
 			vm_log.error("Failed to lock sudo memory (addr=0x%x, size=0x%x). Consider increasing your system limits.", addr, size);
 		}
@@ -1246,8 +1759,8 @@ namespace vm
 			};
 
 			const u32 enda = addr + size - 4096;
-			fill64(g_sudo_addr + addr, "STACKGRD"_u64, 4096 / sizeof(u64));
-			fill64(g_sudo_addr + enda, "UNDERFLO"_u64, 4096 / sizeof(u64));
+			fill64(vm::get_super_ptr(addr), "STACKGRD"_u64, 4096 / sizeof(u64));
+			fill64(vm::get_super_ptr(enda), "UNDERFLO"_u64, 4096 / sizeof(u64));
 		}
 
 		// Add entry
@@ -1287,6 +1800,10 @@ namespace vm
 		, size(size)
 		, flags(process_block_flags(flags))
 	{
+		// Desktop RPCS3 sparsely maps an entire address-location backing here.
+		// On Web, leaving m_common empty makes each actual guest allocation own
+		// a compact shm buffer, avoiding 256 MiB reservations for empty regions.
+#ifndef RPCS3_WEB
 		if (this->flags & preallocated)
 		{
 			std::string map_error;
@@ -1312,6 +1829,7 @@ namespace vm
 				fmt::throw_exception("Memory mapping failed (addr=0x%x, size=0x%x, flags=0x%x): %s", addr, size, flags, map_error);
 			}
 		}
+#endif
 	}
 
 	bool block_t::unmap(std::vector<std::pair<u64, u64>>* unmapped)
@@ -1399,7 +1917,17 @@ namespace vm
 			shm = *src;
 		else
 		{
+			// Desktop RPCS3 keeps the complete 256 MiB RSX video aperture in one
+			// contiguous preallocated mapping. Preserve that tail on Wasm as well:
+			// optimized RSX/SPU copies may legally operate through a host pointer
+			// near the reported local-memory limit even though only the requested
+			// guest pages are published in the software page table.
+#ifdef RPCS3_WEB
+			const u32 backing_size = this->addr == rsx::constants::local_mem_base ? this->size : size;
+			shm = std::make_shared<utils::shm>(backing_size);
+#else
 			shm = std::make_shared<utils::shm>(size);
+#endif
 		}
 
 		const u32 max = (this->addr + this->size - size) & (0 - align);
@@ -1478,7 +2006,14 @@ namespace vm
 			shm = *src;
 		else
 		{
+			// Match the desktop backend's contiguous 256 MiB RSX aperture while
+			// publishing only the guest-requested pages through web_map().
+#ifdef RPCS3_WEB
+			const u32 backing_size = this->addr == rsx::constants::local_mem_base ? this->size : size;
+			shm = std::make_shared<utils::shm>(backing_size);
+#else
 			shm = std::make_shared<utils::shm>(size);
+#endif
 		}
 
 		vm::writer_lock lock;
@@ -1547,8 +2082,12 @@ namespace vm
 			// Clear stack guards
 			if (flags & stack_guarded)
 			{
-				std::memset(g_sudo_addr + addr - 4096, 0, 4096);
-				std::memset(g_sudo_addr + addr + size, 0, 4096);
+				std::memset(vm::get_super_ptr(addr - 4096), 0, 4096);
+				std::memset(vm::get_super_ptr(addr + size), 0, 4096);
+#ifdef RPCS3_WEB
+				web_unmap(addr - 4096, 4096);
+				web_unmap(addr + size, 4096);
+#endif
 			}
 
 			// Remove entry
@@ -1790,12 +2329,14 @@ namespace vm
 		, size(ar)
 		, flags(ar)
 	{
+#ifndef RPCS3_WEB
 		if (flags & preallocated)
 		{
 			m_common = std::make_shared<utils::shm>(size, fmt::format("_block_x%08x", addr));
 			m_common->map_critical(vm::base(addr), this->flags & page_size_4k && utils::get_page_size() > 4096 ? utils::protection::rw : utils::protection::no);
 			m_common->map_critical(vm::get_super_ptr(addr));
 		}
+#endif
 
 		std::shared_ptr<utils::shm> null_shm;
 
@@ -1840,7 +2381,13 @@ namespace vm
 
 			// Map the memory through the same method as alloc() and falloc()
 			// Copy the shared handle unconditionally
+#ifdef RPCS3_WEB
+			ensure(try_alloc(addr0, pflags, size0, ::as_rvalue(flags & preallocated
+				? std::make_shared<utils::shm>(this->addr == rsx::constants::local_mem_base ? this->size : size0)
+				: shared[ar.pop<usz>()])));
+#else
 			ensure(try_alloc(addr0, pflags, size0, ::as_rvalue(flags & preallocated ? null_shm : shared[ar.pop<usz>()])));
+#endif
 
 			if (flags & preallocated)
 			{
@@ -2102,7 +2649,7 @@ namespace vm
 	{
 		if (vm::check_addr(addr, is_write ? page_writable : page_readable, size))
 		{
-			void* src = vm::g_sudo_addr + addr;
+			void* src = vm::get_super_ptr(addr);
 			void* dst = ptr;
 
 			if (is_write)
@@ -2121,11 +2668,20 @@ namespace vm
 					case 16: atomic_storage<u128>::release(*static_cast<u128*>(dst), *static_cast<u128*>(src)); break;
 					}
 
+					note_write(addr, size);
 					return true;
 				}
 			}
 
+#ifdef RPCS3_WEB
+			if (!web_is_contiguous(addr, size))
+			{
+				return web_copy_range(addr, ptr, size, is_write);
+			}
+#endif
+
 			std::memcpy(dst, src, size);
+			if (is_write) note_write(addr, size);
 			return true;
 		}
 
@@ -2211,6 +2767,36 @@ namespace vm
 
 		void init()
 		{
+#ifdef RPCS3_WEB_MEMORY64
+			if (!g_web_flat_guest_base)
+			{
+				// Reserve one contiguous 4 GiB flat guest address space directly via sbrk
+				// (bypasses mimalloc's single-object cap; Wasm64 linear memory is zero-initialized
+				// and OS-demand-paged, so no memset is needed).
+				constexpr usz arena_size = 0x100000000ULL;
+				void* cur = sbrk(0);
+				if (cur != reinterpret_cast<void*>(-1))
+				{
+					const usz addr = reinterpret_cast<usz>(cur);
+					const usz pad = (0x10000 - (addr & 0xffff)) & 0xffff;
+					void* res = sbrk(static_cast<std::ptrdiff_t>(pad + arena_size));
+					if (res != reinterpret_cast<void*>(-1))
+					{
+						g_web_flat_guest_base = reinterpret_cast<u8*>(addr + pad);
+					}
+				}
+				ensure(g_web_flat_guest_base);
+			}
+			vm_log.notice("Guest memory uses flat 4 GiB Memory64 arena at %p", g_web_flat_guest_base);
+			std::memset(&g_web_pages, 0, sizeof(g_web_pages));
+			std::memset(&g_web_write_pages, 0, sizeof(g_web_write_pages));
+			std::memset(&g_web_reverse_pages, 0, sizeof(g_web_reverse_pages));
+#elif defined(RPCS3_WEB)
+			vm_log.notice("Guest memory uses sparse 4 KiB Wasm32 translation tables (no 4/8 GiB host aliases)");
+			std::memset(&g_web_pages, 0, sizeof(g_web_pages));
+		std::memset(&g_web_write_pages, 0, sizeof(g_web_write_pages));
+			std::memset(&g_web_reverse_pages, 0, sizeof(g_web_reverse_pages));
+#else
 			vm_log.notice("Guest memory bases address ranges:\n"
 			"vm::g_base_addr = %p - %p\n"
 			"vm::g_sudo_addr = %p - %p\n"
@@ -2224,6 +2810,7 @@ namespace vm
 			g_hook_addr, g_hook_addr + 0x800000000 - 1,
 			g_stat_addr, g_stat_addr + 0xffff'ffff,
 			g_reservations, g_reservations + sizeof(g_reservations) - 1);
+#endif
 
 			std::memset(&g_pages, 0, sizeof(g_pages));
 
@@ -2243,10 +2830,12 @@ namespace vm
 			std::memset(g_range_lock_set, 0, sizeof(g_range_lock_set));
 			std::memset(g_range_lock_bits, 0, sizeof(g_range_lock_bits));
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(RPCS3_WEB)
 			utils::memory_release(g_hook_addr, 0x800000000);
 #endif
+#ifndef RPCS3_WEB
 			ensure(s_hook.map(g_hook_addr, utils::protection::rw, true));
+#endif
 		}
 	}
 
@@ -2267,6 +2856,7 @@ namespace vm
 			g_locations.clear();
 		}
 
+#ifndef RPCS3_WEB
 		utils::memory_decommit(g_exec_addr, 0x200000000);
 		utils::memory_decommit(g_stat_addr, 0x100000000);
 
@@ -2275,6 +2865,11 @@ namespace vm
 		ensure(utils::memory_reserve(0x800000000, g_hook_addr));
 #else
 		utils::memory_decommit(g_hook_addr, 0x800000000);
+#endif
+#else
+		std::memset(&g_web_pages, 0, sizeof(g_web_pages));
+		std::memset(&g_web_write_pages, 0, sizeof(g_web_write_pages));
+		std::memset(&g_web_reverse_pages, 0, sizeof(g_web_reverse_pages));
 #endif
 
 		std::memset(g_range_lock_set, 0, sizeof(g_range_lock_set));

@@ -110,12 +110,12 @@ namespace rsx
 		}
 	}
 
-	void dma_manager::copy(void *dst, void *src, u32 length) const
+	void dma_manager::copy(void *dst, void *src, u32 length, u32 guest_addr) const
 	{
 		if (length <= max_immediate_transfer_size || !g_cfg.video.multithreaded_rsx)
 		{
-			const u32 vm_addr = vm::try_get_addr(src).first;
-			rsx::reservation_lock<true, 1> rsx_lock(vm_addr, length, g_cfg.video.strict_rendering_mode && vm_addr);
+			const u32 vm_addr = g_cfg.video.strict_rendering_mode ? (guest_addr ? guest_addr : vm::try_get_addr(src).first) : 0;
+			rsx::reservation_lock<true, 1> rsx_lock(vm_addr, length, vm_addr != 0);
 			std::memcpy(dst, src, length);
 		}
 		else
@@ -124,6 +124,31 @@ namespace rsx
 			m_thread->m_work_queue.push(dst, src, length);
 		}
 	}
+
+#ifdef RPCS3_WEB
+	void dma_manager::copy_from_guest(void* dst, u32 src, u32 length) const
+	{
+		if (!length) return;
+
+		// Translate the guest range before copying. Adjacent guest pages can
+		// have unrelated backing addresses in Wasm linear memory.
+		if (auto* page = vm::g_web_pages[src >> 12])
+		{
+			const u32 offset = src & 0xfff;
+			if (length <= 0x1000 - offset || vm::web_is_contiguous(src, length))
+			{
+				copy(dst, page + offset, length, src);
+				return;
+			}
+		}
+
+		rsx::reservation_lock<true, 1> rsx_lock(src, length, g_cfg.video.strict_rendering_mode && src);
+		if (!vm::web_copy_range(src, dst, length, false)) [[unlikely]]
+		{
+			fmt::throw_exception("RSX vertex stream reads unmapped guest memory (address=0x%x, length=0x%x)", src, length);
+		}
+	}
+#endif
 
 	// Vertex utilities
 	void dma_manager::emulate_as_indexed(void *dst, rsx::primitive_type primitive, u32 count)

@@ -229,6 +229,7 @@ namespace rsx
 
 		// I hate this flag, but until hle is closer to lle, its needed
 		bool isHLE{ false };
+		bool replaying_capture{ false };
 		bool serialized = false;
 
 		u32 flip_status = CELL_GCM_DISPLAY_FLIP_STATUS_DONE;
@@ -306,6 +307,7 @@ namespace rsx
 		vm::ptr<void(u32)> vblank_handler = vm::null;
 		vm::ptr<void(u32)> queue_handler = vm::null;
 		atomic_t<u64> vblank_count{0};
+		double flip_vblank_wait_started = 0;
 		bool capture_current_frame = false;
 
 		u64 vblank_at_flip = umax;
@@ -336,6 +338,21 @@ namespace rsx
 
 		thread() : thread(static_cast<utils::serial*>(nullptr)) {}
 
+		struct saved_color_buffer
+		{
+			u32 address = 0;
+			u32 pitch = 0;
+			u32 width = 0;
+			u32 height = 0;
+			surface_color_format format{};
+			surface_raster_type raster{};
+			std::vector<u8> pixels;
+
+			void save(utils::serial& ar);
+		};
+		std::vector<saved_color_buffer> saved_color_buffers;
+		atomic_t<bool> saving_renderer_state{false};
+
 		virtual void on_task();
 		virtual void on_exit();
 
@@ -352,6 +369,7 @@ namespace rsx
 		thread(const thread&) = delete;
 		thread& operator=(const thread&) = delete;
 		void save(utils::serial& ar);
+		void set_saving_renderer_state(bool enabled) { saving_renderer_state.store(enabled); }
 
 		virtual void clear_surface(u32 /*arg*/) {}
 		virtual void begin();
@@ -384,6 +402,9 @@ namespace rsx
 		// sync
 		void sync();
 		flags32_t read_barrier(u32 memory_address, u32 memory_range, bool unconditional);
+#ifdef RPCS3_WEB
+		void trace_memory_transfer(const char* engine, u32 src, u32 src_size, u32 dst, u32 dst_size, u32 src_pitch, u32 dst_pitch);
+#endif
 		virtual void write_barrier(u32 /*memory_address*/, u32 /*memory_range*/) {}
 		virtual void sync_hint(FIFO::interrupt_hint hint, reports::sync_hint_payload_t payload);
 		virtual bool release_GCM_label(u32 /*type*/, u32 /*address*/, u32 /*value*/) { return false; }

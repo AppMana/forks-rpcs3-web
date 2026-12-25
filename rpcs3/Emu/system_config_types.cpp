@@ -27,6 +27,9 @@ void fmt_class_string<video_renderer>::format(std::string& out, u64 arg)
 		case video_renderer::null: return "Null";
 		case video_renderer::opengl: return "OpenGL";
 		case video_renderer::vulkan: return "Vulkan";
+#ifdef RPCS3_WEB
+		case video_renderer::webgpu: return "WebGPU";
+#endif
 		}
 
 		return unknown;
@@ -132,6 +135,9 @@ void fmt_class_string<audio_renderer>::format(std::string& out, u64 arg)
 		case audio_renderer::cubeb: return "Cubeb";
 #ifdef HAVE_FAUDIO
 		case audio_renderer::faudio: return "FAudio";
+#endif
+#ifdef RPCS3_WEB
+		case audio_renderer::webaudio: return "WebAudio";
 #endif
 		}
 

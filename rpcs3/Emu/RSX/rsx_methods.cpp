@@ -39,6 +39,15 @@ namespace rsx
 
 	void flip_command(context* ctx, u32, u32 arg)
 	{
+		if (RSX(ctx)->replaying_capture)
+		{
+			// Captures can contain an HLE flip even though replay opens an LLE context.
+			RSX(ctx)->reset();
+			RSX(ctx)->on_frame_end(arg);
+			RSX(ctx)->request_emu_flip(arg);
+			return;
+		}
+
 		ensure(RSX(ctx)->isHLE);
 
 		if (RSX(ctx)->vblank_at_flip != umax)
@@ -62,7 +71,9 @@ namespace rsx
 		RSX(ctx)->reset();
 		RSX(ctx)->on_frame_end(arg);
 		RSX(ctx)->request_emu_flip(arg);
-		vm::_ptr<atomic_t<u128>>(RSX(ctx)->label_addr + 0x10)->store(u128{});
+		const u32 flip_label = RSX(ctx)->label_addr + 0x10;
+		vm::_ptr<atomic_t<u128>>(flip_label)->store(u128{});
+		vm::note_write(flip_label, sizeof(u128));
 	}
 
 	void user_command(context* ctx, u32, u32 arg)

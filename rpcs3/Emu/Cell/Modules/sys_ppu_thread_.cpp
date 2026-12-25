@@ -1,9 +1,11 @@
 #include "stdafx.h"
 #include "Emu/Cell/PPUModule.h"
+#include "Emu/Cell/timers.hpp"
 #include "Emu/Cell/lv2/sys_ppu_thread.h"
 #include "Emu/Cell/lv2/sys_interrupt.h"
 #include "Emu/Cell/lv2/sys_lwmutex.h"
 #include "Emu/Cell/lv2/sys_mutex.h"
+#include "util/vm.hpp"
 #include "sysPrxForUser.h"
 
 LOG_CHANNEL(sysPrxForUser);
@@ -14,24 +16,118 @@ vm::gvar<u32> g_ppu_exit_mutex; // sys_process_exit2 mutex
 vm::gvar<u32> g_ppu_once_mutex;
 vm::gvar<sys_lwmutex_t> g_ppu_prx_lwm;
 
-static u32 s_tls_addr = 0; // TLS image address
-static u32 s_tls_file = 0; // TLS image size
-static u32 s_tls_zero = 0; // TLS zeroed area size (TLS mem size - TLS image size)
-static u32 s_tls_size = 0; // Size of TLS area per thread
-static u32 s_tls_area = 0; // Start of TLS memory area
-static u32 s_tls_max = 0; // Max number of threads
-static std::unique_ptr<atomic_t<bool>[]> s_tls_map; // I'd like to make it std::vector but it won't work
+struct ppu_tls_allocator
+{
+	static constexpr u32 header_size = 0x30;
+	static constexpr u32 pool_size = 0x40000;
+	static constexpr u32 thread_pointer_offset = 0x7000 + header_size;
+
+	u32 image_addr = 0;
+	u32 image_size = 0;
+	u32 slot_size = 0;
+	u32 pool = 0;
+	std::unique_ptr<atomic_t<bool>[]> used;
+
+	u32 capacity() const
+	{
+		return pool && slot_size ? (pool_size - header_size) / slot_size : 0;
+	}
+
+	u32 slot_index(u32 addr) const
+	{
+		if (!pool || !slot_size || addr < pool + header_size)
+			return umax;
+		const u32 offset = addr - pool - header_size;
+		const u32 index = offset / slot_size;
+		return index < capacity() && offset % slot_size == 0 ? index : umax;
+	}
+
+	void set_pool(u32 base)
+	{
+		pool = base;
+		used = std::make_unique<atomic_t<bool>[]>(capacity());
+	}
+
+	void set_image(u32 addr, u32 file_size, u32 memory_size)
+	{
+		ensure(file_size <= memory_size && memory_size <= u32{umax} - header_size);
+		image_addr = addr;
+		image_size = file_size;
+		slot_size = memory_size + header_size;
+	}
+};
+
+void serialize_ppu_tls(utils::serial& ar)
+{
+	if (!ar.is_writing())
+		g_fxo->need<ppu_tls_allocator>();
+
+	auto& tls = g_fxo->get<ppu_tls_allocator>();
+	ar(tls.image_addr, tls.image_size, tls.slot_size, tls.pool);
+	if (!ar.is_writing())
+	{
+		ensure(!tls.slot_size || (tls.slot_size >= tls.header_size && tls.image_size <= tls.slot_size - tls.header_size));
+		tls.set_pool(tls.pool);
+	}
+	for (u32 i = 0; i < tls.capacity(); ++i)
+	{
+		bool used = ar.is_writing() && tls.used[i].load();
+		ar(used);
+		if (!ar.is_writing())
+			tls.used[i] = used;
+	}
+}
+
+void restore_legacy_ppu_tls(u32 image_addr, u32 image_size, u32 memory_size)
+{
+	auto& tls = g_fxo->get<ppu_tls_allocator>();
+	// The HLE TLS initializer creates the private process-exit mutex. Games
+	// that initialized TLS in guest firmware use their own allocator instead.
+	if (tls.slot_size || !g_ppu_exit_mutex || !*g_ppu_exit_mutex)
+		return;
+
+	tls.set_image(image_addr, image_size, memory_size);
+	std::vector<u32> live_slots;
+	idm::select<named_thread<ppu_thread>>([&](u32, ppu_thread& ppu)
+	{
+		const auto joiner = ppu.joiner.load();
+		if (joiner != ppu_join_status::zombie && joiner != ppu_join_status::exited &&
+			ppu.gpr[13] >= tls.thread_pointer_offset && ppu.gpr[13] <= u32{umax})
+			live_slots.push_back(static_cast<u32>(ppu.gpr[13]) - tls.thread_pointer_offset);
+	});
+
+	const auto memory = vm::get(vm::main);
+	for (const u32 slot : live_slots)
+	{
+		const auto [base, allocation] = memory->peek(slot, tls.slot_size);
+		if (!allocation || allocation->size() != tls.pool_size || slot < base + tls.header_size ||
+			(slot - base - tls.header_size) % tls.slot_size)
+			continue;
+
+		// Standalone allocations begin at their mapping base. Only the shared
+		// pool reserves a prefix before its first aligned TLS slot.
+		if (!tls.pool)
+			tls.set_pool(base);
+		ensure(tls.pool == base);
+		if (const u32 index = tls.slot_index(slot); index != umax)
+			tls.used[index] = true;
+	}
+}
 
 static u32 ppu_alloc_tls()
 {
+	auto& tls = g_fxo->get<ppu_tls_allocator>();
+	if (!tls.slot_size)
+		return 0;
+
 	u32 addr = 0;
 
-	for (u32 i = 0; i < s_tls_max; i++)
+	for (u32 i = 0; i < tls.capacity(); i++)
 	{
-		if (!s_tls_map[i] && s_tls_map[i].exchange(true) == false)
+		if (!tls.used[i] && tls.used[i].exchange(true) == false)
 		{
 			// Default (small) TLS allocation
-			addr = s_tls_area + i * s_tls_size;
+			addr = tls.pool + tls.header_size + i * tls.slot_size;
 			break;
 		}
 	}
@@ -39,28 +135,31 @@ static u32 ppu_alloc_tls()
 	if (!addr)
 	{
 		// Alternative (big) TLS allocation
-		addr = vm::alloc(s_tls_size, vm::main);
+		addr = vm::alloc(tls.slot_size, vm::main);
+		if (!addr)
+			return 0;
 	}
 
-	std::memset(vm::base(addr), 0, 0x30); // Clear system area (TODO)
-	std::memcpy(vm::base(addr + 0x30), vm::base(s_tls_addr), s_tls_file); // Copy TLS image
-	std::memset(vm::base(addr + 0x30 + s_tls_file), 0, s_tls_zero); // Clear the rest
+	std::memset(vm::base(addr), 0, tls.header_size);
+	if (tls.image_size)
+		std::memcpy(vm::base(addr + tls.header_size), vm::base(tls.image_addr), tls.image_size);
+	std::memset(vm::base(addr + tls.header_size + tls.image_size), 0, tls.slot_size - tls.header_size - tls.image_size);
 	return addr;
 }
 
 static void ppu_free_tls(u32 addr)
 {
-	// Calculate TLS position
-	const u32 i = (addr - s_tls_area) / s_tls_size;
+	auto& tls = g_fxo->get<ppu_tls_allocator>();
+	const u32 i = tls.slot_index(addr);
 
-	if (addr < s_tls_area || i >= s_tls_max || (addr - s_tls_area) % s_tls_size)
+	if (i == umax)
 	{
 		// Alternative TLS allocation detected
 		ensure(vm::dealloc(addr, vm::main));
 		return;
 	}
 
-	if (s_tls_map[i].exchange(false) == false)
+	if (tls.used[i].exchange(false) == false)
 	{
 		sysPrxForUser.error("ppu_free_tls(0x%x): deallocation failed", addr);
 		return;
@@ -74,19 +173,17 @@ void sys_initialize_tls(ppu_thread& ppu, u64 main_thread_id, u32 tls_seg_addr, u
 	// Uninitialized TLS expected.
 	if (ppu.gpr[13] != 0) return;
 
+	ppu.state += cpu_flag::wait;
+
 	// Initialize TLS memory
-	s_tls_addr = tls_seg_addr;
-	s_tls_file = tls_seg_size;
-	s_tls_zero = tls_mem_size - tls_seg_size;
-	s_tls_size = tls_mem_size + 0x30; // 0x30 is system area size
-	s_tls_area = vm::alloc(0x40000, vm::main) + 0x30;
-	s_tls_max  = (0x40000 - 0x30) / s_tls_size;
-	s_tls_map  = std::make_unique<atomic_t<bool>[]>(s_tls_max);
+	auto& tls = g_fxo->get<ppu_tls_allocator>();
+	tls.set_image(tls_seg_addr, tls_seg_size, tls_mem_size);
+	tls.set_pool(ensure(vm::alloc(tls.pool_size, vm::main)));
 
 	// Allocate TLS for main thread
-	ppu.gpr[13] = ppu_alloc_tls() + 0x7000 + 0x30;
+	ppu.gpr[13] = ensure(ppu_alloc_tls()) + tls.thread_pointer_offset;
 
-	sysPrxForUser.notice("TLS initialized (addr=0x%x, size=0x%x, max=0x%x)", s_tls_area - 0x30, s_tls_size, s_tls_max);
+	sysPrxForUser.notice("TLS initialized (addr=0x%x, size=0x%x, max=0x%x)", tls.pool, tls.slot_size, tls.capacity());
 
 	// TODO
 	g_spu_printf_agcb = vm::null;
@@ -119,6 +216,13 @@ void sys_initialize_tls(ppu_thread& ppu, u64 main_thread_id, u32 tls_seg_addr, u
 	lwa->name_u64   = "_lv2prx\0"_u64;
 	sys_lwmutex_create(ppu, g_ppu_prx_lwm, lwa);
 	// TODO: missing prx initialization
+#ifdef RPCS3_WEB
+	extern error_code sysmoduleInitializeWeb(ppu_thread& ppu);
+	if (const error_code result = sysmoduleInitializeWeb(ppu); result != CELL_OK)
+	{
+		sysPrxForUser.error("Failed to initialize browser HLE sysmodule mutex: 0x%x", result + 0u);
+	}
+#endif
 }
 
 error_code sys_ppu_thread_create(ppu_thread& ppu, vm::ptr<u64> thread_id, u32 entry, u64 arg, s32 prio, u32 stacksize, u64 flags, vm::cptr<char> threadname)
@@ -127,6 +231,11 @@ error_code sys_ppu_thread_create(ppu_thread& ppu, vm::ptr<u64> thread_id, u32 en
 
 	sysPrxForUser.warning("sys_ppu_thread_create(thread_id=*0x%x, entry=0x%x, arg=0x%llx, prio=%d, stacksize=0x%x, flags=0x%llx, threadname=%s)",
 		thread_id, entry, arg, prio, stacksize, flags, threadname);
+
+	if (!thread_id)
+	{
+		return CELL_ENOMEM;
+	}
 
 	// Allocate TLS
 	const u32 tls_addr = ppu_alloc_tls();
@@ -137,8 +246,9 @@ error_code sys_ppu_thread_create(ppu_thread& ppu, vm::ptr<u64> thread_id, u32 en
 	}
 
 	// Call the syscall
-	if (error_code res = _sys_ppu_thread_create(ppu, thread_id, vm::make_var(ppu_thread_param_t{ vm::cast(entry), tls_addr + 0x7030 }), arg, 0, prio, stacksize, flags, threadname))
+	if (error_code res = _sys_ppu_thread_create(ppu, thread_id, vm::make_var(ppu_thread_param_t{ vm::cast(entry), tls_addr + ppu_tls_allocator::thread_pointer_offset }), arg, 0, prio, stacksize, flags, threadname))
 	{
+		ppu_free_tls(tls_addr);
 		return res;
 	}
 
@@ -160,7 +270,43 @@ error_code sys_ppu_thread_get_id(ppu_thread& ppu, vm::ptr<u64> thread_id)
 {
 	sysPrxForUser.trace("sys_ppu_thread_get_id(thread_id=*0x%x)", thread_id);
 
+	if (!thread_id) [[unlikely]]
+	{
+		return CELL_EFAULT;
+	}
+
 	*thread_id = ppu.id;
+
+#ifdef RPCS3_WEB
+	// Games such as LittleBigPlanet 2 poll async job queues on worker threads via a
+	// non-sleeping loop (__0x30bc74 -> __0x30b534(0) -> sys_ppu_thread_get_id) that
+	// neither sleeps nor yields when called off the queue-owner thread, burning 100%
+	// CPU and starving the 2 LV2 ONPROC PPU slots. Detect rapid back-to-back calls
+	// on the same thread and briefly sleep in LV2 so the owner thread can run.
+	thread_local u64 tl_last_get_id_time = 0;
+	thread_local u32 tl_get_id_streak = 0;
+	const u64 now = get_system_time();
+	if (now - tl_last_get_id_time < 100)
+	{
+		if (++tl_get_id_streak >= 4)
+		{
+			if (!ppu.test_stopped())
+			{
+				ppu.state += cpu_flag::wait;
+				lv2_obj::sleep(ppu, 500);
+				lv2_obj::wait_timeout(500, &ppu, true, true);
+				static_cast<void>(ppu.test_stopped());
+			}
+			tl_last_get_id_time = get_system_time();
+			return CELL_OK;
+		}
+	}
+	else
+	{
+		tl_get_id_streak = 1;
+	}
+	tl_last_get_id_time = now;
+#endif
 
 	return CELL_OK;
 }
@@ -183,7 +329,7 @@ void sys_ppu_thread_exit(ppu_thread& ppu, u64 val)
 	ensure(!sys_lwmutex_unlock(ppu, g_ppu_atexit_lwm));
 
 	// Deallocate TLS
-	ppu_free_tls(vm::cast(ppu.gpr[13]) - 0x7030);
+	ppu_free_tls(vm::cast(ppu.gpr[13]) - ppu_tls_allocator::thread_pointer_offset);
 
 	// Call the syscall
 	_sys_ppu_thread_exit(ppu, val);
@@ -263,7 +409,7 @@ error_code sys_interrupt_thread_disestablish(ppu_thread& ppu, u32 ih)
 	}
 
 	// Deallocate TLS
-	ppu_free_tls(vm::cast(*r13) - 0x7030);
+	ppu_free_tls(vm::cast(*r13) - ppu_tls_allocator::thread_pointer_offset);
 	return CELL_OK;
 }
 
@@ -276,10 +422,14 @@ void sysPrxForUser_sys_ppu_thread_init()
 	REG_VAR(sysPrxForUser, g_ppu_prx_lwm).flag(MFF_HIDDEN);
 	REG_VAR(sysPrxForUser, g_ppu_exit_mutex).flag(MFF_HIDDEN);
 
-	REG_FUNC(sysPrxForUser, sys_initialize_tls).args = {"main_thread_id", "tls_seg_addr", "tls_seg_size", "tls_mem_size"}; // Test
-	REG_FUNC(sysPrxForUser, sys_ppu_thread_create);
-	REG_FUNC(sysPrxForUser, sys_ppu_thread_get_id);
-	REG_FUNC(sysPrxForUser, sys_ppu_thread_exit);
+	REG_FUNC(sysPrxForUser, sys_initialize_tls).flag(MFF_WEB_AOT_HLE).args = {"main_thread_id", "tls_seg_addr", "tls_seg_size", "tls_mem_size"};
+	REG_FUNC(sysPrxForUser, sys_ppu_thread_create).flag(MFF_WEB_AOT_HLE);
+#ifdef RPCS3_WEB
+	REG_FUNC(sysPrxForUser, sys_ppu_thread_get_id).flag(MFF_FORCED_HLE);
+#else
+	REG_FUNC(sysPrxForUser, sys_ppu_thread_get_id).flag(MFF_WEB_AOT_HLE);
+#endif
+	REG_FUNC(sysPrxForUser, sys_ppu_thread_exit).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sysPrxForUser, sys_ppu_thread_once);
 	REG_FUNC(sysPrxForUser, sys_ppu_thread_register_atexit);
 	REG_FUNC(sysPrxForUser, sys_ppu_thread_unregister_atexit);

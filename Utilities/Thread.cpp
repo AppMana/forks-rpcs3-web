@@ -9,6 +9,12 @@
 #include "Thread.h"
 #include "Utilities/JIT.h"
 #include <cfenv>
+#include <map>
+#include <mutex>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten/stack.h>
+#endif
 
 #ifdef ARCH_ARM64
 #include "Emu/CPU/Backends/AArch64/AArch64Signal.h"
@@ -136,7 +142,11 @@ std::string dump_useful_thread_info()
 #ifndef _WIN32
 bool IsDebuggerPresent()
 {
-#if defined(__APPLE__) || defined(__DragonFly__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+#if defined(__EMSCRIPTEN__)
+	// Browser developer tools do not expose a synchronous debugger-attached
+	// query to WebAssembly.
+	return false;
+#elif defined(__APPLE__) || defined(__DragonFly__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
 	int mib[] = {
 		CTL_KERN,
 		KERN_PROC,
@@ -2518,6 +2528,13 @@ const bool s_exception_handler_set = []() -> bool
 	return true;
 }();
 
+#elif defined(__EMSCRIPTEN__)
+
+// Wasm cannot install a native fault-context handler or resume a faulting
+// instruction after mutating registers. The web VM backend performs explicit
+// guest-address validation instead.
+const bool s_exception_handler_set = true;
+
 #else
 
 static void signal_handler(int /*sig*/, siginfo_t* info, void* uct) noexcept
@@ -2742,6 +2759,169 @@ const bool s_terminate_handler_set = []() -> bool
 
 thread_local DECLARE(thread_ctrl::g_tls_this_thread) = nullptr;
 
+#ifdef RPCS3_WEB
+volatile u32 g_rpcs3_web_spawn_pending[3] = {0, 0, 0};
+
+namespace
+{
+	// Browser thread telemetry. Emscripten pthreads are Web Workers with fixed
+	// heap-allocated stacks, so live/peak counts and per-thread stack
+	// high-water marks are the measurements that size the Mobile Safari worker
+	// pool and DEFAULT_PTHREAD_STACK_SIZE instead of guessing.
+	atomic_t<u32> g_web_threads_live{0};
+	atomic_t<u32> g_web_threads_peak{0};
+	atomic_t<u32> g_web_threads_started{0};
+	atomic_t<u32> g_web_stack_paint{1};
+	atomic_t<u64> g_web_stack_max_used{0};
+	constexpr u8 g_web_stack_pattern = 0xa5;
+	constexpr uptr g_web_stack_paint_margin = 4096;
+	// Emscripten keeps its stack-overflow cookie in the lowest words of the
+	// stack; leave that region untouched.
+	constexpr uptr g_web_stack_cookie_bytes = 16;
+	thread_local bool g_tls_web_stack_painted = false;
+	std::mutex g_web_stack_mutex;
+	std::map<std::string, std::pair<u64, u64>> g_web_stack_usage; // name -> {max used bytes, stack size}
+	std::map<const thread_base*, std::string> g_web_live_threads;
+
+	void web_thread_started(const thread_base* thread, const std::string& name)
+	{
+		{
+			std::lock_guard lock(g_web_stack_mutex);
+			g_web_live_threads[thread] = name;
+		}
+		g_web_threads_started++;
+		const u32 live = ++g_web_threads_live;
+		g_web_threads_peak.fetch_op([&](u32& peak)
+		{
+			if (peak < live)
+			{
+				peak = live;
+				return true;
+			}
+			return false;
+		});
+	}
+
+	// Fill the unused part of this thread's stack with a pattern so the exit
+	// scan can report exactly how deep the thread went.
+	void web_stack_paint()
+	{
+		if (!g_web_stack_paint)
+		{
+			return;
+		}
+
+		const uptr base = emscripten_stack_get_base();
+		const uptr end = emscripten_stack_get_end();
+		const uptr current = emscripten_stack_get_current();
+
+		const uptr paint_begin = end + g_web_stack_cookie_bytes;
+		if (base <= end || current <= paint_begin + g_web_stack_paint_margin || current > base)
+		{
+			return;
+		}
+
+		std::memset(reinterpret_cast<void*>(paint_begin), g_web_stack_pattern, current - g_web_stack_paint_margin - paint_begin);
+		g_tls_web_stack_painted = true;
+	}
+
+	void web_stack_record(const std::string& name)
+	{
+		const uptr base = emscripten_stack_get_base();
+		const uptr end = emscripten_stack_get_end();
+		u64 used = 0;
+
+		if (g_tls_web_stack_painted && base > end + g_web_stack_cookie_bytes)
+		{
+			const uptr scan_begin = end + g_web_stack_cookie_bytes;
+			const u8* bytes = reinterpret_cast<const u8*>(scan_begin);
+			uptr first_touched = base;
+
+			for (uptr offset = 0; offset < base - scan_begin; offset++)
+			{
+				if (bytes[offset] != g_web_stack_pattern)
+				{
+					first_touched = scan_begin + offset;
+					break;
+				}
+			}
+
+			used = base - first_touched;
+			g_tls_web_stack_painted = false;
+		}
+
+		g_web_stack_max_used.fetch_op([&](u64& value)
+		{
+			if (value < used)
+			{
+				value = used;
+				return true;
+			}
+			return false;
+		});
+
+		std::lock_guard lock(g_web_stack_mutex);
+		auto& entry = g_web_stack_usage[name];
+		entry.first = std::max(entry.first, used);
+		entry.second = base > end ? base - end : 0;
+	}
+
+	void web_thread_exited(const thread_base* thread)
+	{
+		std::lock_guard lock(g_web_stack_mutex);
+		g_web_live_threads.erase(thread);
+	}
+}
+
+std::string thread_ctrl::web_live_thread_names()
+{
+	std::string names;
+	std::lock_guard lock(g_web_stack_mutex);
+	for (const auto& [thread, name] : g_web_live_threads)
+	{
+		names += name;
+		names += '\n';
+	}
+	return names;
+}
+
+u32 thread_ctrl::web_live_threads()
+{
+	return g_web_threads_live;
+}
+
+u32 thread_ctrl::web_peak_threads()
+{
+	return g_web_threads_peak;
+}
+
+u32 thread_ctrl::web_started_threads()
+{
+	return g_web_threads_started;
+}
+
+u64 thread_ctrl::web_stack_max_used()
+{
+	return g_web_stack_max_used;
+}
+
+void thread_ctrl::web_set_stack_paint(bool enabled)
+{
+	g_web_stack_paint = enabled ? 1 : 0;
+}
+
+std::string thread_ctrl::web_stack_report()
+{
+	std::string report;
+	std::lock_guard lock(g_web_stack_mutex);
+	for (const auto& [name, usage] : g_web_stack_usage)
+	{
+		fmt::append(report, "%s\t%u\t%u\n", name, usage.first, usage.second);
+	}
+	return report;
+}
+#endif
+
 thread_local DECLARE(thread_ctrl::g_tls_error_callback) = nullptr;
 
 DECLARE(thread_ctrl::g_native_core_layout) { native_core_arrangement::undefined };
@@ -2773,7 +2953,37 @@ void thread_base::start()
 	ensure(pthread_create(&thread_id, &attrs, entry_point, this) == 0);
 #else
 	pthread_t thread_id{};
+#ifdef RPCS3_WEB
+	// The direct WebGPU backend needs the RSX thread on the pool worker that holds the GPU
+	// device; PPU and SPU threads are routed to pre-populated role workers so general service
+	// threads do not deserialize the title's AOT bundles.
+	if (const auto name = m_tname.load())
+	{
+		if (*name == "rsx::thread")
+		{
+			__atomic_store_n(&g_rpcs3_web_spawn_pending[0], 1u, __ATOMIC_SEQ_CST);
+		}
+		else if (name->starts_with("PPU["))
+		{
+			__atomic_add_fetch(&g_rpcs3_web_spawn_pending[1], 1u, __ATOMIC_SEQ_CST);
+		}
+		else if (name->starts_with("SPU[") || name->starts_with("RawSPU[") || name->starts_with("Iso["))
+		{
+			__atomic_add_fetch(&g_rpcs3_web_spawn_pending[2], 1u, __ATOMIC_SEQ_CST);
+		}
+	}
+#endif
 	ensure(pthread_create(&thread_id, nullptr, entry_point, this) == 0);
+#ifdef RPCS3_WEB
+	if (const auto name = m_tname.load())
+	{
+		web_thread_started(this, *name);
+	}
+	else
+	{
+		web_thread_started(this, "");
+	}
+#endif
 #endif
 
 #ifndef _WIN32
@@ -2799,6 +3009,8 @@ void thread_base::initialize(void (*error_cb)())
 	[[maybe_unused]] u64 new_tid = 0;
 #elif defined(ANDROID)
 	const u64 new_tid = pthread_self();
+#elif defined(__EMSCRIPTEN__)
+	const u64 new_tid = static_cast<u64>(pthread_self());
 #else
 	const u64 new_tid = reinterpret_cast<u64>(pthread_self());
 #endif
@@ -2814,6 +3026,10 @@ void thread_base::initialize(void (*error_cb)())
 
 	thread_ctrl::g_tls_error_callback = error_cb;
 
+#ifdef RPCS3_WEB
+	web_stack_paint();
+#endif
+
 	g_tls_log_prefix = []
 	{
 		return thread_ctrl::get_name_cached();
@@ -2821,6 +3037,30 @@ void thread_base::initialize(void (*error_cb)())
 
 	atomic_wait_engine::set_wait_callback([](const void*, u64 attempts, u64 stamp0) -> bool
 	{
+	#ifdef __EMSCRIPTEN__
+		static thread_local bool s_servicing_memory_safe_point = false;
+
+		// Web futex waits are periodically re-entered because Emscripten cannot
+		// alert a worker blocked on an unrelated futex. Service a pending memory
+		// safe point here, before a contended host mutex can indefinitely retain
+		// the PPU's passive VM lock. check_state() may itself wait on an RPCS3
+		// mutex, so suppress callback re-entry for the complete safe-point call.
+		if (attempts != umax && !s_servicing_memory_safe_point)
+		{
+			if (cpu_thread* cpu = cpu_thread::get_current(); cpu)
+			{
+				const auto state = +cpu->state;
+				if (state & cpu_flag::memory && !(state & cpu_flag::wait) && !is_stopped(state))
+				{
+					s_servicing_memory_safe_point = true;
+					cpu->check_state();
+					s_servicing_memory_safe_point = false;
+				}
+			}
+		}
+	#endif
+
+#ifndef __EMSCRIPTEN__
 		if (attempts == umax)
 		{
 			g_tls_wait_time += utils::get_tsc() - stamp0;
@@ -2829,8 +3069,26 @@ void thread_base::initialize(void (*error_cb)())
 		{
 			g_tls_wait_fail += attempts - 1;
 		}
+#else
+		static_cast<void>(stamp0);
+#endif
 
 		return true;
+	});
+
+	// Web only: narrow the 1 kHz futex polling ceiling to guest CPU threads
+	// that still owe the VM writer a safe-point acknowledgement. The closure
+	// answers at call time on the waiting thread, where g_tls_this_thread is
+	// set during guest execution. Non-guest service threads do not participate
+	// in VM safe-points and must not wake at 1 kHz.
+	atomic_wait_engine::set_interruptible_callback([]() -> bool
+	{
+		if (const auto cpu = cpu_thread::get_current())
+		{
+			const auto state = +cpu->state;
+			return (state & cpu_flag::memory) || !(state & cpu_flag::wait);
+		}
+		return false;
 	});
 
 	set_name(thread_ctrl::get_name_cached());
@@ -2873,7 +3131,11 @@ void thread_base::set_name(std::string name)
 	}();
 #endif
 
-#if defined(__APPLE__)
+#if defined(__EMSCRIPTEN__)
+	// Web Workers have host-visible names assigned by the JS worker runtime,
+	// but Emscripten does not currently provide pthread_setname_np.
+	(void)name;
+#elif defined(__APPLE__)
 	name.resize(std::min<usz>(15, name.size()));
 	pthread_setname_np(name.c_str());
 #elif defined(__DragonFly__) || defined(__FreeBSD__) || defined(__OpenBSD__)
@@ -2949,6 +3211,16 @@ u64 thread_base::finalize(thread_state result_state) noexcept
 		g_tls_wait_fail);
 
 	atomic_wait_engine::set_wait_callback(nullptr);
+	atomic_wait_engine::set_interruptible_callback(nullptr);
+
+#ifdef RPCS3_WEB
+	if (const auto name = m_tname.load())
+	{
+		web_stack_record(*name);
+	}
+	web_thread_exited(this);
+	--g_web_threads_live;
+#endif
 
 	// Avoid race with the destructor
 	const u64 _self = m_thread;
@@ -2985,6 +3257,9 @@ thread_base::native_entry thread_base::finalize(u64 _self) noexcept
 
 #ifdef _WIN32
 	_endthreadex(0);
+#elif defined(__EMSCRIPTEN__)
+	thread_ctrl::g_tls_this_thread = nullptr;
+	return nullptr;
 #else
 	pthread_exit(nullptr);
 #endif
@@ -3170,7 +3445,7 @@ void thread_ctrl::wait_for_accurate(u64 usec)
 		fmt::throw_exception("thread_ctrl::wait_for_accurate: unsupported amount");
 	}
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__EMSCRIPTEN__)
 	return wait_for(usec, false);
 #else
 	using namespace std::chrono_literals;
@@ -3253,6 +3528,8 @@ thread_base::~thread_base() noexcept
 		CloseHandle(handle0);
 #elif defined(ANDROID)
 		pthread_join(m_thread.load(), nullptr);
+#elif defined(__EMSCRIPTEN__)
+		pthread_join(static_cast<pthread_t>(m_thread.load()), nullptr);
 #else
 		pthread_join(reinterpret_cast<pthread_t>(m_thread.load()), nullptr);
 #endif
@@ -3327,8 +3604,10 @@ u64 thread_base::get_cycles()
 #else
 	clockid_t _clock;
 	struct timespec thread_time;
-#ifdef ANDROID
+#if defined(ANDROID)
 	pthread_t thread_id = handle;
+#elif defined(__EMSCRIPTEN__)
+	pthread_t thread_id = static_cast<pthread_t>(handle);
 #else
 	pthread_t thread_id = reinterpret_cast<pthread_t>(handle);
 #endif
@@ -3466,6 +3745,7 @@ void thread_ctrl::set_name(std::string name)
 		reason = reason_buf;
 	}
 
+	std::fprintf(stderr, "RPCS3 thread fatal error: %.*s\n", static_cast<int>(reason.size()), reason.data());
 	sig_log.fatal("Thread terminated due to fatal error: %s", reason);
 
 	logs::listener::sync_all();
@@ -3820,7 +4100,11 @@ u64 thread_ctrl::get_affinity_mask(thread_class group)
 
 void thread_ctrl::set_native_priority(int priority)
 {
-#ifdef _WIN32
+#if defined(__EMSCRIPTEN__)
+	// Browsers intentionally do not expose native scheduler priorities. RPCS3's
+	// own queues and synchronization still determine emulation ordering.
+	(void)priority;
+#elif defined(_WIN32)
 	HANDLE _this_thread = GetCurrentThread();
 	INT native_priority = THREAD_PRIORITY_NORMAL;
 
@@ -3985,6 +4269,11 @@ std::pair<void*, usz> thread_ctrl::get_thread_stack()
 	GetCurrentThreadStackLimits(&_min, &_max);
 	const usz ssize = _max - _min;
 	const auto saddr = reinterpret_cast<void*>(_min);
+#elif defined(__EMSCRIPTEN__)
+	const uptr stack_base = emscripten_stack_get_base();
+	const uptr stack_end = emscripten_stack_get_end();
+	void* saddr = reinterpret_cast<void*>(stack_end);
+	usz ssize = stack_base >= stack_end ? stack_base - stack_end : 0;
 #else
 	void* saddr = 0;
 	usz ssize = 0;

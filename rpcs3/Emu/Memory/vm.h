@@ -34,7 +34,188 @@ namespace vm
 	extern u8* const g_exec_addr;
 	extern u8* const g_stat_addr;
 	extern u8* const g_free_addr;
+#ifdef RPCS3_WEB
+	// Use a 1 MiB reservation window (8192 slots) in the browser to cut 64 KiB
+	// false-aliasing lock contention across SPU DMA and PPU workers.
+	constexpr u32 rsrv_window_bytes = 1048576;
+	constexpr u32 rsrv_addr_mask = rsrv_window_bytes - 128;
+	extern u8 g_reservations[rsrv_window_bytes / 128 * 64];
+#else
+	constexpr u32 rsrv_window_bytes = 65536;
+	constexpr u32 rsrv_addr_mask = 0xff80;
 	extern u8 g_reservations[65536 / 128 * 64];
+#endif
+
+#ifdef RPCS3_WEB
+	extern std::array<atomic_t<u8>, 0x100000000 / 4096> g_pages;
+	// Browser Wasm32 cannot reserve RPCS3's native 4/8 GiB host aliases.
+	// Translate the PS3's u32 address space through 4 KiB forward/reverse page
+	// tables into compact, demand-allocated WebAssembly linear memory.
+	extern std::array<u8*, 0x100000> g_web_pages;
+#ifdef RPCS3_WEB_MEMORY64
+	// Under Memory64 (i64 linear memory, Safari 27.3+ / Chrome), guest reads can
+	// address a flat sparse 4 GiB window directly with zero 4 KiB page-table lookup.
+	extern u8* g_web_flat_guest_base;
+#endif
+	// Soft write-watch page table mirroring g_web_pages. Non-null only for writable,
+	// non-executable pages with no active RSX cache watch or SPU/RSX reservation waiter.
+	extern std::array<u8*, 0x100000> g_web_write_pages;
+	extern std::array<std::atomic<u16>, 0x100000> g_web_write_page_watches;
+	void web_watch_write_pages(u32 addr, u32 size) noexcept;
+	void web_set_write_page_waiter(u32 addr, bool add) noexcept;
+	void web_refresh_write_page(u32 page) noexcept;
+	extern std::array<u32, 0x100000> g_web_reverse_pages;
+	void web_map(u32 addr, u32 size, u8* host_ptr);
+	void web_unmap(u32 addr, u32 size);
+	u32 web_mapped_pages() noexcept;
+	bool web_is_contiguous_slow(u32 addr, u32 size) noexcept;
+	inline bool web_is_contiguous(u32 addr, u32 size) noexcept
+	{
+		if (!size) [[unlikely]] return true;
+		const u32 last_addr = addr + size - 1;
+		if (last_addr < addr) [[unlikely]] return false;
+		const u32 first_page = addr >> 12;
+		const u32 last_page = last_addr >> 12;
+		if (first_page == last_page) [[likely]]
+		{
+			return g_web_pages[first_page] != nullptr;
+		}
+		if (last_page == first_page + 1) [[likely]]
+		{
+			u8* const p0 = g_web_pages[first_page];
+			return p0 && g_web_pages[last_page] == p0 + 0x1000;
+		}
+		return web_is_contiguous_slow(addr, size);
+	}
+	bool web_copy_range(u32 addr, void* buffer, u32 size, bool is_write) noexcept;
+
+	// Guest page write versions. The web build has no page protection, so every guest write
+	// path bumps the version of the pages it touches; consumers that cache guest contents
+	// (the RSX texture cache) compare the versions of their pages instead of trapping writes.
+	extern std::array<std::atomic<u32>, 0x100000> g_web_page_versions;
+	// Pages whose write versions a consumer actually reads (RSX texture, shader and
+	// vertex-stream caches). Consumers set these bits before reading
+	// web_page_version_sum; write paths bump the version only for tracked pages, so
+	// the common guest store pays a read-mostly bitmap load instead of an atomic
+	// RMW on a version line shared by every writer thread.
+	extern std::array<std::atomic<u32>, 0x8000> g_web_version_tracked;
+	void web_track_page_versions(u32 addr, u32 size) noexcept;
+	// Two-level per-4 KiB page-epoch / active-reservation bypass table covering the hot
+	// 512 MiB guest range (0x00000000..0x20000000). Bit layout:
+	//   [63:24] epoch (40 bits)
+	//   [23:12] active_ll_or_waiter refcount (12 bits)
+	//   [11:0]  active_dma_writers refcount (12 bits)
+	static constexpr u32 web_page_rsrv_pages = 0x40000;
+	static constexpr u64 web_page_rsrv_writer_mask = 0xfffull;
+	static constexpr u64 web_page_rsrv_waiter_inc = 1ull << 12;
+	static constexpr u64 web_page_rsrv_waiter_mask = 0xfffull << 12;
+	static constexpr u64 web_page_rsrv_epoch_inc = 1ull << 24;
+	extern std::array<std::atomic<u64>, web_page_rsrv_pages> g_web_page_rsrv_state;
+	// 8 KiB summary bitmap for Memory64 flat 4 GiB guest DMA fast path:
+	// 1 bit per 64 KiB block across 4 GiB (0x10000 blocks / 64 = 1024 words).
+	// Bit is 1 iff all 16 4 KiB pages are mapped contiguously RW at g_web_flat_guest_base + (p << 12).
+	extern std::array<std::atomic<u64>, 1024> g_web_flat_rw_64k;
+	// 128 KiB L2-resident 1-bit-per-4 KiB-page fast-write bitmap for Memory64
+	// flat inline PPU stores. Bit p is 1 iff page p is mapped RW in the flat
+	// guest arena, non-executable, untracked by RSX caches, non-MMIO, and has
+	// zero active SPU/RSX write watches.
+	extern std::array<std::atomic<u64>, 16384> g_web_flat_fast_write_4k;
+	void web_update_flat_rw_64k(u32 addr, u32 size) noexcept;
+	extern std::array<std::atomic<u32>, 4096> g_web_spu_waiter_addr;
+	// Exact active-waiter table alongside the 4096-slot hash filter so unrelated
+	// writes colliding on a slot skip reservation_notifier_notify in O(1).
+	static constexpr u32 web_spu_active_waiter_cap = 8;
+	extern std::array<std::atomic<u32>, web_spu_active_waiter_cap> g_web_spu_active_waiters;
+	extern std::atomic<u32> g_web_spu_active_waiter_overflow;
+	void web_register_spu_active_waiter(u32 addr) noexcept;
+	void web_unregister_spu_active_waiter(u32 addr) noexcept;
+	extern std::atomic<u32> g_web_rsx_wait_raddr;
+	extern std::atomic<s32*> g_web_rsx_wait_ptr;
+	inline constexpr u32 web_spu_waiter_slot(u32 addr) noexcept
+	{
+		return ((addr >> 7) ^ (addr >> 16) ^ (addr >> 24)) & 0xfffu;
+	}
+	void web_notify_spu_waiter(u32 raddr) noexcept;
+	void web_notify_rsx_waiter() noexcept;
+#ifdef RPCS3_WEB
+	// Implemented by the PPU runtime tier. Called only for writes that touch a
+	// page marked executable, so generated/self-modified guest code cannot keep
+	// dispatching to stale compiled blocks.
+	void ppu_web_code_invalidate(u32 addr, u32 size) noexcept;
+#endif
+	inline void web_note_write_page(u32 page) noexcept
+	{
+		if (page < 0x100000) [[likely]]
+		{
+			if (g_web_version_tracked[page >> 5].load(std::memory_order_relaxed) & (1u << (page & 31))) [[unlikely]]
+			{
+				g_web_page_versions[page].fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+	}
+	inline void web_note_write_addr(u32 addr, u32 size = 1, bool notify_waiters = true) noexcept
+	{
+		__atomic_signal_fence(__ATOMIC_ACQ_REL);
+		const u32 page = addr >> 12;
+#ifdef RPCS3_WEB
+		if (g_pages[page].load() & (1u << 2)) [[unlikely]]
+		{
+			ppu_web_code_invalidate(addr, size);
+		}
+#endif
+		web_note_write_page(page);
+		if (!notify_waiters)
+		{
+			return;
+		}
+		const u32 raddr = addr & -128u;
+		const bool spu_waiting = g_web_spu_waiter_addr[web_spu_waiter_slot(addr)].load(std::memory_order_relaxed) != 0;
+		const bool rsx_waiting = g_web_rsx_wait_raddr.load(std::memory_order_relaxed) == raddr;
+		if (spu_waiting | rsx_waiting) [[unlikely]]
+		{
+			web_notify_spu_waiter(raddr);
+		}
+	}
+	void web_note_write_slow(u32 addr, u32 size) noexcept;
+	inline void web_note_write(u32 addr, u32 size) noexcept
+	{
+		if (!size) [[unlikely]] return;
+		const u32 end = addr + size - 1;
+		if ((addr ^ end) < 0x80) [[likely]]
+		{
+			web_note_write_addr(addr, size);
+			return;
+		}
+		web_note_write_slow(addr, size);
+	}
+	u64 web_page_version_sum(u32 addr, u32 size) noexcept;
+
+	inline u8* web_base(u32 addr) noexcept
+	{
+		if (u8* page = g_web_pages[addr >> 12])
+		{
+			return page + (addr & 0xfff);
+		}
+
+		return nullptr;
+	}
+
+	// Host pointer for guest accesses. An unmapped guest page aliases a sink page: native RPCS3
+	// faults on such an access and recovers, wasm cannot, so the access lands in scratch memory
+	// instead of at wasm address 0 (Emscripten's heap sentinel). The first accesses are logged.
+	extern u8 g_web_sink_page[0x100000];
+	void web_note_unmapped(u32 addr) noexcept;
+	inline u8* web_ptr(u32 addr) noexcept
+	{
+		if (u8* page = g_web_pages[addr >> 12]) [[likely]]
+		{
+			return page + (addr & 0xfff);
+		}
+
+		web_note_unmapped(addr);
+		return g_web_sink_page + (addr & 0xfff);
+	}
+#endif
 
 	static constexpr u64 g_exec_addr_seg_offset = 0x2'0000'0000ULL;
 
@@ -227,6 +408,35 @@ namespace vm
 	// Super memory is allowed as well
 	inline std::pair<vm::addr_t, bool> try_get_addr(const void* real_ptr)
 	{
+#ifdef RPCS3_WEB
+		const uptr ptr = reinterpret_cast<uptr>(real_ptr);
+#ifdef RPCS3_WEB_MEMORY64
+		if (g_web_flat_guest_base)
+		{
+			const uptr base = reinterpret_cast<uptr>(g_web_flat_guest_base);
+			if (ptr >= base && ptr - base < 0x100000000ULL)
+			{
+				const u32 guest_addr = static_cast<u32>(ptr - base);
+				if (g_web_pages[guest_addr >> 12] == reinterpret_cast<const u8*>(ptr & ~uptr{0xfff}))
+				{
+					return {vm::addr_t{guest_addr}, true};
+				}
+			}
+		}
+#endif
+		const uptr host_page_index = ptr >> 12;
+		if (host_page_index < g_web_reverse_pages.size())
+		{
+			const u32 page = g_web_reverse_pages[host_page_index];
+
+			if (page)
+			{
+				return {vm::addr_t{static_cast<u32>(((page - 1) << 12) | (ptr & 0xfff))}, true};
+			}
+		}
+
+		return {};
+#else
 		const std::make_unsigned_t<std::ptrdiff_t> diff = static_cast<const u8*>(real_ptr) - g_base_addr;
 
 		if (diff <= u64{u32{umax}} * 2 + 1)
@@ -235,12 +445,17 @@ namespace vm
 		}
 
 		return {};
+#endif
 	}
 
 	// Unsafe convert host ptr to PS3 VM address (clamp with 4GiB alignment assumption)
 	inline vm::addr_t get_addr(const void* ptr)
 	{
+#ifdef RPCS3_WEB
+		return try_get_addr(ptr).first;
+#else
 		return vm::addr_t{static_cast<u32>(uptr(ptr))};
+#endif
 	}
 
 	template<typename T> requires (std::is_integral_v<decltype(+T{})> && (sizeof(+T{}) > 4 || std::is_signed_v<decltype(+T{})>))
@@ -259,12 +474,20 @@ namespace vm
 	template <typename T> requires (std::is_integral_v<decltype(+T{})>)
 	inline void* base(T addr)
 	{
+#ifdef RPCS3_WEB
+		return web_ptr(static_cast<u32>(vm::cast(addr)));
+#else
 		return g_base_addr + static_cast<u32>(vm::cast(addr));
+#endif
 	}
 
 	inline const u8& read8(u32 addr)
 	{
+#ifdef RPCS3_WEB
+		return *web_ptr(addr);
+#else
 		return g_base_addr[addr];
+#endif
 	}
 
 #ifdef RPCS3_HAS_MEMORY_BREAKPOINTS
@@ -273,7 +496,12 @@ namespace vm
 	inline void write8(u32 addr, u8 value)
 #endif
 	{
+#ifdef RPCS3_WEB
+		*web_ptr(addr) = value;
+		web_note_write(addr, 1);
+#else
 		g_base_addr[addr] = value;
+#endif
 
 #ifdef RPCS3_HAS_MEMORY_BREAKPOINTS
 		if (ppu && g_breakpoint_handler.HasBreakpoint(addr, breakpoint_types::bp_write))
@@ -306,7 +534,11 @@ namespace vm
 		template <typename T = u8>
 		inline to_be_t<T>* get_super_ptr(u32 addr)
 		{
+#ifdef RPCS3_WEB
+			return reinterpret_cast<to_be_t<T>*>(web_ptr(addr));
+#else
 			return reinterpret_cast<to_be_t<T>*>(g_sudo_addr + addr);
+#endif
 		}
 
 		inline const be_t<u16>& read16(u32 addr)
@@ -327,6 +559,9 @@ namespace vm
 			if constexpr (!std::is_void_v<T>)
 			{
 				*_ptr<dest_t>(addr) = value;
+#ifdef RPCS3_WEB
+				web_note_write(addr, sizeof(dest_t));
+#endif
 			}
 
 #ifdef RPCS3_HAS_MEMORY_BREAKPOINTS
@@ -368,6 +603,16 @@ namespace vm
 	}
 
 	void close();
+
+	// Records a guest write for the page write versions (no-op outside the web build)
+	inline void note_write(u32 addr, u32 size) noexcept
+	{
+#ifdef RPCS3_WEB
+		web_note_write(addr, size);
+#else
+		(void)addr; (void)size;
+#endif
+	}
 
 	void load(utils::serial& ar);
 	void save(utils::serial& ar);

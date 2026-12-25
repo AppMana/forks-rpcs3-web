@@ -11,6 +11,10 @@
 #include "Utilities/bit_set.h"
 #include "PPUOpcodes.h"
 
+#ifdef RPCS3_WEB
+#include "Emu/Memory/vm.h"
+#endif
+
 // PPU Function Attributes
 enum class ppu_attr : u8
 {
@@ -106,6 +110,35 @@ struct ppu_segment
 	void* ptr{};
 };
 
+#ifdef RPCS3_WEB
+struct ppu_spurs_firmware_resources
+{
+	u32 policy_module = 0;
+	u32 policy_size = 0;
+	u32 workload_class = 0;
+	u32 shutdown_callback = 0;
+	u32 exception_callback = 0;
+	u32 exit_code_program = 0;
+	u32 exit_code_size = 0;
+	u32 job_policy_module = 0;
+	u32 job_policy_size = 0;
+	u32 job_workload_class = 0;
+	u32 job_exception_callback = 0;
+	u32 system_workload = 0;
+	u32 system_workload_size = 0;
+	u32 kernel1 = 0;
+	u32 kernel2 = 0;
+	u32 handler_entry = 0;
+	u32 event_helper_entry = 0;
+	u32 default_system_workload_pc = 0;
+	u32 default_system_workload_id = 0;
+	u32 stop_default_system_workload_pc = 0;
+	u32 toc = 0;
+};
+
+std::shared_ptr<const ppu_spurs_firmware_resources> ppu_web_find_spurs_firmware_resources(u32 export_opd = 0);
+#endif
+
 struct ppua_reg_mask_t
 {
 	u64 mask;
@@ -136,7 +169,11 @@ struct ppu_module : public Type
 	std::vector<ppu_reloc> relocs{}; // Relocations
 	std::vector<ppu_segment> segs{}; // Segments
 	std::vector<ppu_segment> secs{}; // Segment sections
+#ifdef RPCS3_WEB
+	mutable std::shared_ptr<const ppu_spurs_firmware_resources> spurs_firmware_resources;
+#endif
 	std::vector<ppu_function> funcs{}; // Function list
+	std::vector<ppu_function> functions{}; // Whole-function CFG snapshot (blocks retained) for AOT lifting
 	std::vector<u32> applied_patches; // Patch addresses
 	std::deque<std::shared_ptr<void>> allocations; // Segment memory allocations
 	std::map<u32, u32> addr_to_seg_index; // address->segment ordered translator map
@@ -218,6 +255,16 @@ struct ppu_module : public Type
 
 		if (seg_size >= std::max<usz>(size_bytes, 1) && addr <= utils::align<u32>(seg_addr + seg_size, 0x10000) - size_bytes)
 		{
+#ifdef RPCS3_WEB
+			// Loaded modules are represented by compact guest allocations rather
+			// than a 4 GiB linear alias. Translate every guest address instead of
+			// adding its sparse offset to the first segment pointer.
+			const auto [mapped_addr, is_guest_memory] = vm::try_get_addr(seg.ptr);
+			if (is_guest_memory && static_cast<u32>(mapped_addr) == seg_addr)
+			{
+				return reinterpret_cast<to_be_t<T>*>(vm::base(addr));
+			}
+#endif
 			return reinterpret_cast<to_be_t<T>*>(static_cast<u8*>(seg.ptr) + (addr - seg_addr));
 		}
 

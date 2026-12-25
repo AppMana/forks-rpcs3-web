@@ -67,7 +67,10 @@ namespace rsx
 
 		// General tranport
 		void copy(void *dst, std::vector<u8>& src, u32 length) const;
-		void copy(void *dst, void *src, u32 length) const;
+		void copy(void *dst, void *src, u32 length, u32 guest_addr = 0) const;
+#ifdef RPCS3_WEB
+		void copy_from_guest(void* dst, u32 src, u32 length) const;
+#endif
 
 		// Vertex utilities
 		void emulate_as_indexed(void *dst, rsx::primitive_type primitive, u32 count);

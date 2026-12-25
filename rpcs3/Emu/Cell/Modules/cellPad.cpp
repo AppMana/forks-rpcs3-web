@@ -254,6 +254,19 @@ extern void pad_state_notify_state_change(usz index, u32 state)
 	send_sys_io_connect_event(index, state);
 }
 
+static void sync_injected_pad_if_active(pad_thread* handler)
+{
+	if (injected_pad::active() && handler)
+	{
+		handler->sync_injected_pad_locked();
+		const auto& pads = handler->GetPads();
+		if (pads[0] && !pads[0]->is_fake_pad && pads[0]->is_connected())
+		{
+			cellPad_NotifyStateChange(0, CELL_PAD_STATUS_CONNECTED, false);
+		}
+	}
+}
+
 error_code cellPadInit(ppu_thread& ppu, u32 max_connect)
 {
 	cellPad.warning("cellPadInit(max_connect=%d)", max_connect);
@@ -275,11 +288,12 @@ error_code cellPadInit(ppu_thread& ppu, u32 max_connect)
 	config.reported_info = {};
 
 	const auto handler = pad::get_pad_thread();
+	sync_injected_pad_if_active(handler);
 	const auto& pads = handler->GetPads();
 
 	for (usz i = 0; i < config.get_max_connect(); ++i)
 	{
-		if (!pads[i]->is_fake_pad && pads[i]->is_connected())
+		if (pads[i] && !pads[i]->is_fake_pad && pads[i]->is_connected())
 		{
 			send_sys_io_connect_event(i, CELL_PAD_STATUS_CONNECTED);
 		}
@@ -341,6 +355,7 @@ error_code cellPadClearBuf(u32 port_no)
 		return CELL_PAD_ERROR_NO_DEVICE;
 
 	const auto handler = pad::get_pad_thread();
+	sync_injected_pad_if_active(handler);
 	const auto& pads = handler->GetPads();
 	const auto& pad = pads[port_no];
 
@@ -356,6 +371,7 @@ void pad_get_data(u32 port_no, CellPadData* data, bool get_periph_data = false)
 {
 	auto& config = g_fxo->get<pad_info>();
 	const auto handler = pad::get_pad_thread();
+	sync_injected_pad_if_active(handler);
 	const auto& pad = handler->GetPads()[port_no];
 	const PadInfo& rinfo = handler->GetInfo();
 
@@ -699,24 +715,34 @@ error_code cellPadGetData(u32 port_no, vm::ptr<CellPadData> data)
 	std::lock_guard lock(pad::g_pad_mutex);
 
 	auto& config = g_fxo->get<pad_info>();
+	const auto delivery_sequence = port_no == 0 ? injected_pad::delivery_sequence() : std::nullopt;
+	const auto unavailable = [&](error_code result)
+	{
+		if (delivery_sequence)
+			injected_pad::record_delivery(*delivery_sequence, nullptr);
+		return result;
+	};
 
 	if (!config.max_connect)
-		return CELL_PAD_ERROR_UNINITIALIZED;
+		return unavailable(CELL_PAD_ERROR_UNINITIALIZED);
 
 	if (port_no >= CELL_MAX_PADS || !data)
 		return CELL_PAD_ERROR_INVALID_PARAMETER;
 
 	if (port_no >= config.get_max_connect())
-		return CELL_PAD_ERROR_NO_DEVICE;
+		return unavailable(CELL_PAD_ERROR_NO_DEVICE);
 
 	const auto handler = pad::get_pad_thread();
+	sync_injected_pad_if_active(handler);
 	const auto& pads = handler->GetPads();
 	const auto& pad = pads[port_no];
 
 	if (pad->is_fake_pad || !config.is_reportedly_connected(port_no) || !pad->is_connected())
-		return not_an_error(CELL_PAD_ERROR_NO_DEVICE);
+		return unavailable(not_an_error(CELL_PAD_ERROR_NO_DEVICE));
 
 	pad_get_data(port_no, data.get_ptr());
+	if (delivery_sequence)
+		injected_pad::record_delivery(*delivery_sequence, data.get_ptr());
 
 	if (g_cfg.io.pad_debug_overlay && !g_cfg.video.debug_overlay && port_no == 0)
 	{
@@ -741,6 +767,7 @@ error_code cellPadPeriphGetInfo(vm::ptr<CellPadPeriphInfo> info)
 		return CELL_PAD_ERROR_INVALID_PARAMETER;
 
 	const auto handler = pad::get_pad_thread();
+	sync_injected_pad_if_active(handler);
 	const PadInfo& rinfo = handler->GetInfo();
 
 	std::memset(info.get_ptr(), 0, sizeof(CellPadPeriphInfo));
@@ -925,6 +952,7 @@ error_code cellPadGetInfo(vm::ptr<CellPadInfo> info)
 	std::memset(info.get_ptr(), 0, sizeof(CellPadInfo));
 
 	const auto handler = pad::get_pad_thread();
+	sync_injected_pad_if_active(handler);
 	const PadInfo& rinfo = handler->GetInfo();
 	info->max_connect = config.max_connect;
 	info->system_info = rinfo.system_info;
@@ -970,6 +998,7 @@ error_code cellPadGetInfo2(vm::ptr<CellPadInfo2> info)
 	std::memset(info.get_ptr(), 0, sizeof(CellPadInfo2));
 
 	const auto handler = pad::get_pad_thread();
+	sync_injected_pad_if_active(handler);
 	const PadInfo& rinfo = handler->GetInfo();
 	info->max_connect = config.get_max_connect(); // Here it is forcibly clamped
 	info->system_info = rinfo.system_info;
@@ -1319,18 +1348,18 @@ s32 sys_io_3733EA3C(u32 port_no, vm::ptr<u32> device_type, vm::ptr<CellPadData> 
 
 void cellPad_init()
 {
-	REG_FUNC(sys_io, cellPadInit);
-	REG_FUNC(sys_io, cellPadEnd);
+	REG_FUNC(sys_io, cellPadInit).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(sys_io, cellPadEnd).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellPadClearBuf);
-	REG_FUNC(sys_io, cellPadGetData);
+	REG_FUNC(sys_io, cellPadGetData).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellPadGetRawData); //
 	REG_FUNC(sys_io, cellPadGetDataExtra);
-	REG_FUNC(sys_io, cellPadSetActDirect);
+	REG_FUNC(sys_io, cellPadSetActDirect).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellPadGetInfo); //
 	REG_FUNC(sys_io, cellPadGetInfo2);
-	REG_FUNC(sys_io, cellPadPeriphGetInfo);
+	REG_FUNC(sys_io, cellPadPeriphGetInfo).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellPadPeriphGetData);
-	REG_FUNC(sys_io, cellPadSetPortSetting);
+	REG_FUNC(sys_io, cellPadSetPortSetting).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellPadInfoPressMode); //
 	REG_FUNC(sys_io, cellPadInfoSensorMode); //
 	REG_FUNC(sys_io, cellPadSetPressMode); //

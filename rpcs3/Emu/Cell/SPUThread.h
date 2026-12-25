@@ -788,6 +788,9 @@ public:
 
 	// Thread name
 	atomic_ptr<std::string> spu_tname;
+#ifdef ARCH_WASM32
+	u64 spu_tname_abi_pad = 0;
+#endif
 
 	std::unique_ptr<class spu_recompiler_base> jit; // Recompiler instance
 
@@ -876,6 +879,9 @@ public:
 	u32 get_ch_count(u32 ch);
 	s64 get_ch_value(u32 ch);
 	bool set_ch_value(u32 ch, u32 value);
+	u32 get_ch_count_impl(u32 ch);
+	s64 get_ch_value_impl(u32 ch);
+	bool set_ch_value_impl(u32 ch, u32 value);
 	bool stop_and_signal(u32 code);
 	void halt();
 
@@ -971,6 +977,19 @@ public:
 			return static_cast<std::conditional_t<std::is_void_v<Func>, Func, decltype(_this->group)>>(_this->group)->prio.atomic_op(std::move(func));
 		}
 	} prio{ this };
+
+	// Placed at the end of spu_thread to preserve ABI offsets checked by static_assert.
+	struct spu_web_put_wc_line
+	{
+		u32 ea_line = 0;
+		u8 tag = 0;
+		bool valid = false;
+		u64 dirty[2]{};
+		alignas(16) u8 data[128]{};
+	};
+	spu_web_put_wc_line web_put_wc[8]{};
+	u8 web_put_wc_cursor = 0;
+	void web_flush_put_wc(u32 match_ea_line = 0) noexcept;
 };
 
 class spu_function_logger

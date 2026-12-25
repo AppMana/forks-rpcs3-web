@@ -1191,6 +1191,7 @@ error_code sys_net_bnet_socket(ppu_thread& ppu, lv2_socket_family family, lv2_so
 	if (family != SYS_NET_AF_INET)
 	{
 		sys_net.error("sys_net_bnet_socket(): unknown family (%d)", family);
+		return -SYS_NET_EAFNOSUPPORT;
 	}
 
 	if (type != SYS_NET_SOCK_STREAM && type != SYS_NET_SOCK_DGRAM && type != SYS_NET_SOCK_RAW && type != SYS_NET_SOCK_DGRAM_P2P && type != SYS_NET_SOCK_STREAM_P2P)
@@ -1206,6 +1207,9 @@ error_code sys_net_bnet_socket(ppu_thread& ppu, lv2_socket_family family, lv2_so
 	case SYS_NET_SOCK_STREAM:
 	case SYS_NET_SOCK_DGRAM:
 	{
+		if (protocol != SYS_NET_IPPROTO_IP && protocol != SYS_NET_IPPROTO_TCP && protocol != SYS_NET_IPPROTO_UDP)
+			return -SYS_NET_EPROTONOSUPPORT;
+
 		auto lv2_native = make_shared<lv2_socket_native>(family, type, protocol);
 		if (s32 result = lv2_native->create_socket(); result < 0)
 		{

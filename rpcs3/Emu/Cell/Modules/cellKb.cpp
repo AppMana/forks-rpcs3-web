@@ -361,6 +361,7 @@ error_code cellKbRead(u32 port_no, vm::ptr<CellKbData> data)
 
 	KbData& current_data = consumer.GetData(port_no);
 
+	s32 key_count = 0;
 	if (current_info.is_null_handler || (current_info.info & CELL_KB_INFO_INTERCEPTED) || !is_input_allowed())
 	{
 		data->led = 0;
@@ -371,12 +372,13 @@ error_code cellKbRead(u32 port_no, vm::ptr<CellKbData> data)
 	{
 		data->led = current_data.led;
 		data->mkey = current_data.mkey;
-		data->len = std::min<s32>(CELL_KB_MAX_KEYCODES, current_data.len);
+		key_count = std::clamp<s32>(current_data.len, 0, CELL_KB_MAX_KEYCODES);
+		data->len = key_count;
 	}
 
 	if (current_data.len > 0)
 	{
-		for (s32 i = 0; i < current_data.len; i++)
+		for (s32 i = 0; i < key_count; i++)
 		{
 			data->keycode[i] = current_data.buttons[i].m_keyCode;
 		}
@@ -523,14 +525,14 @@ error_code cellKbGetConfiguration(u32 port_no, vm::ptr<CellKbConfig> config)
 
 void cellKb_init()
 {
-	REG_FUNC(sys_io, cellKbInit);
-	REG_FUNC(sys_io, cellKbEnd);
+	REG_FUNC(sys_io, cellKbInit).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(sys_io, cellKbEnd).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellKbClearBuf);
 	REG_FUNC(sys_io, cellKbCnvRawCode);
-	REG_FUNC(sys_io, cellKbGetInfo);
-	REG_FUNC(sys_io, cellKbRead);
-	REG_FUNC(sys_io, cellKbSetCodeType);
+	REG_FUNC(sys_io, cellKbGetInfo).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(sys_io, cellKbRead).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(sys_io, cellKbSetCodeType).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_io, cellKbSetLEDStatus);
-	REG_FUNC(sys_io, cellKbSetReadMode);
-	REG_FUNC(sys_io, cellKbGetConfiguration);
+	REG_FUNC(sys_io, cellKbSetReadMode).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(sys_io, cellKbGetConfiguration).flag(MFF_WEB_AOT_HLE);
 }

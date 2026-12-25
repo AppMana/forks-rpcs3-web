@@ -171,6 +171,9 @@ namespace rsx
 			u32 read_put() const;
 
 			void read(register_pair& data);
+#ifdef RPCS3_WEB
+			void wait_for_guest_write(u32 put_addr) const;
+#endif
 			inline bool read_unsafe(register_pair& data);
 			bool skip_methods(u32 count);
 		};

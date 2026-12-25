@@ -10,12 +10,34 @@
     "dev": "vite --host 0.0.0.0",
     "build": "npm run prepare:assets && tsc --noEmit && vite build",
     "build:core": "bash scripts/build-core.sh",
+    "build:runtime": "bash scripts/build-rpcs3-core.sh",
+    "commercial:headless": "node scripts/run-hardware-acceptance.mjs",
+    "ppu:aot": "node scripts/compile-ppu-ir-to-wasm.mjs",
+    "ppu:aot:fixture": "node scripts/build-ppu-aot-fixture.mjs",
+    "ppu:aot:bundle": "node scripts/build-ppu-aot-bundle.mjs",
+    "ppu:aot:index": "node scripts/update-local-aot-index.mjs",
+    "spu:aot:bundle": "node scripts/build-spu-aot-bundle.mjs",
+    "spu:aot:fixture": "node scripts/build-spu-aot-fixture.mjs",
+    "dispatch:build": "node scripts/build-dispatch-fixture.mjs",
+    "dispatch:native": "node scripts/run-dispatch-conformance.mjs",
+    "storage:inspect": "node scripts/inspect-opfs.mjs",
+    "storage:import-host": "node scripts/import-host-opfs.mjs",
+    "compare:frame": "node scripts/compare-native-webgpu-frame.mjs",
     "preview": "vite preview --host 0.0.0.0",
     "test": "vitest run",
     "test:e2e": "playwright test",
     "test:e2e:gpu": "playwright test --config playwright.gpu.config.ts",
+    "test:packet-fixture": "playwright test --config playwright.gpu.config.ts packet-replay.spec.ts",
+    "test:units:browser": "npm run build && playwright test browser-units.spec.ts",
     "device:wip": "node scripts/run-wip-device.mjs",
-    "check": "npm test && npm run build"
+    "device:runtime": "node scripts/run-full-runtime-device.mjs",
+    "device:units": "node scripts/run-unit-device.mjs",
+    "check": "npm test && npm run build",
+    "device:origin": "node scripts/run-origin-device.mjs",
+    "device:library": "node scripts/run-library-device.mjs",
+    "library:serve": "node scripts/serve-library.mjs",
+    "library:sha256-wasm": "bash scripts/build-sha256-wasm.sh",
+    "hardware:run": "node scripts/run-hardware-acceptance.mjs"
   },
   "dependencies": {
     "coi-serviceworker": "0.1.7"
@@ -23,10 +45,13 @@
   "devDependencies": {
     "@playwright/test": "1.62.1",
     "@types/node": "24.3.0",
+    "@types/pngjs": "^6.0.5",
     "@webgpu/types": "0.1.64",
+    "pngjs": "^7.0.0",
     "typescript": "5.9.2",
     "vite": "7.3.6",
-    "vitest": "3.2.7"
+    "vitest": "3.2.7",
+    "webgpu": "^0.6.2"
   },
   "engines": {
     "node": ">=22"

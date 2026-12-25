@@ -338,25 +338,36 @@ error_code cellFsChown()
 
 error_code cellFsGetFreeSize(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<u32> block_size, vm::ptr<u64> block_count)
 {
-	cellFs.todo("cellFsGetFreeSize(path=%s, block_size=*0x%x, block_count=*0x%x)", path, block_size, block_count);
+	cellFs.trace("cellFsGetFreeSize(path=%s, block_size=*0x%x, block_count=*0x%x)", path, block_size, block_count);
+	if (block_size)
+	{
+		*block_size = 0;
+	}
+	if (block_count)
+	{
+		*block_count = 0;
+	}
 
 	if (!path || !block_size || !block_count)
 	{
 		return CELL_EFAULT;
 	}
 
-	*block_size = 0;
-	*block_count = 0;
-
-	vm::var<lv2_file_c0000002> op;
-	op->_vtable = vm::cast(0xfae12000);
-	op->op = 0xC0000002;
-	op->out_code = 0x80010003;
-	op->path = path;
-
 	if (!std::strncmp(path.get_ptr(), "/dev_hdd0", 9))
 	{
-		sys_fs_fcntl(ppu, -1, 0xC0000002, op, sizeof(*op));
+		vm::var<lv2_file_c0000002> op;
+		op->_vtable = vm::cast(0xfae12000);
+		op->op = 0xC0000002;
+		op->out_code = CELL_ENOSYS;
+		op->path = path;
+		if (auto error = sys_fs_fcntl(ppu, -1, 0xC0000002, op, sizeof(*op)))
+		{
+			return error;
+		}
+		if (const s32 error = op->out_code)
+		{
+			return CellError(error);
+		}
 		*block_count = op->out_block_count;
 		*block_size = op->out_block_size;
 	}
@@ -639,12 +650,12 @@ error_code cellFsAllocateFileAreaWithoutZeroFill(ppu_thread& ppu, vm::cptr<char>
 	ctrl->size = ctrl.size();
 	ctrl->_x4  = 0x10;
 	ctrl->_x8  = 0x20;
+	ctrl->_xc  = 0;
 
 	ctrl->file_path = path;
 	ctrl->file_size = size;
 	ctrl->out_code  = CELL_ENOSYS;
 
-	// TODO
 	if (s32 rc = sys_fs_fcntl(ppu, -1, 0xe0000017, ctrl, ctrl->size))
 	{
 		return not_an_error(rc);
@@ -1059,7 +1070,7 @@ DECLARE(ppu_module_manager::cellFs)("sys_fs", []()
 	REG_FUNC(sys_fs, cellFsAllocateFileAreaByFdWithInitialData);
 	REG_FUNC(sys_fs, cellFsAllocateFileAreaByFdWithoutZeroFill);
 	REG_FUNC(sys_fs, cellFsAllocateFileAreaWithInitialData);
-	REG_FUNC(sys_fs, cellFsAllocateFileAreaWithoutZeroFill);
+	REG_FUNC(sys_fs, cellFsAllocateFileAreaWithoutZeroFill).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_fs, cellFsArcadeHddSerialNumber);
 	REG_FUNC(sys_fs, cellFsChangeFileSizeByFdWithoutAllocation);
 	REG_FUNC(sys_fs, cellFsChangeFileSizeWithoutAllocation);
@@ -1072,14 +1083,14 @@ DECLARE(ppu_module_manager::cellFs)("sys_fs", []()
 	REG_FUNC(sys_fs, cellFsFGetBlockSize).flag(MFF_PERFECT);
 	REG_FUNC(sys_fs, cellFsFGetBlockSize2);
 	REG_FUNC(sys_fs, cellFsFstat).flags = MFF_PERFECT;
-	REG_FUNC(sys_fs, cellFsFsync);
+	REG_FUNC(sys_fs, cellFsFsync).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_fs, cellFsFtruncate).flag(MFF_PERFECT);
 	REG_FUNC(sys_fs, cellFsGetBlockSize);
 	REG_FUNC(sys_fs, cellFsGetBlockSize2);
-	REG_FUNC(sys_fs, cellFsGetDirectoryEntries);
+	REG_FUNC(sys_fs, cellFsGetDirectoryEntries).flag(MFF_PERFECT);
 	REG_FUNC(sys_fs, cellFsGetDirent);
 	REG_FUNC(sys_fs, cellFsGetDirentCount);
-	REG_FUNC(sys_fs, cellFsGetFreeSize);
+	REG_FUNC(sys_fs, cellFsGetFreeSize).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_fs, cellFsGetPath);
 	REG_FUNC(sys_fs, cellFsLink);
 	REG_FUNC(sys_fs, cellFsLseek).flag(MFF_PERFECT);
@@ -1091,25 +1102,25 @@ DECLARE(ppu_module_manager::cellFs)("sys_fs", []()
 	REG_FUNC(sys_fs, cellFsLsnUnlock);
 	REG_FUNC(sys_fs, cellFsMappedAllocate);
 	REG_FUNC(sys_fs, cellFsMappedFree);
-	REG_FUNC(sys_fs, cellFsMkdir);
-	REG_FUNC(sys_fs, cellFsOpen);
+	REG_FUNC(sys_fs, cellFsMkdir).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(sys_fs, cellFsOpen).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_fs, cellFsOpen2);
-	REG_FUNC(sys_fs, cellFsOpendir);
+	REG_FUNC(sys_fs, cellFsOpendir).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_fs, cellFsRead).flag(MFF_PERFECT);
 	REG_FUNC(sys_fs, cellFsReaddir).flag(MFF_PERFECT);
 	REG_FUNC(sys_fs, cellFsReadWithOffset);
 	REG_FUNC(sys_fs, cellFsRegisterConversionCallback);
-	REG_FUNC(sys_fs, cellFsRename);
-	REG_FUNC(sys_fs, cellFsRmdir);
-	REG_FUNC(sys_fs, cellFsSdataOpen);
-	REG_FUNC(sys_fs, cellFsSdataOpenByFd);
+	REG_FUNC(sys_fs, cellFsRename).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(sys_fs, cellFsRmdir).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(sys_fs, cellFsSdataOpen).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(sys_fs, cellFsSdataOpenByFd).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_fs, cellFsSdataOpenWithVersion);
 	REG_FUNC(sys_fs, cellFsSetAttribute);
 	REG_FUNC(sys_fs, cellFsSetDefaultContainer);
 	REG_FUNC(sys_fs, cellFsSetDiscReadRetrySetting);
 	REG_FUNC(sys_fs, cellFsSetIoBuffer);
 	REG_FUNC(sys_fs, cellFsSetIoBufferFromDefaultContainer);
-	REG_FUNC(sys_fs, cellFsStat);
+	REG_FUNC(sys_fs, cellFsStat).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_fs, cellFsStRead);
 	REG_FUNC(sys_fs, cellFsStReadFinish);
 	REG_FUNC(sys_fs, cellFsStReadGetCurrentAddr);
@@ -1125,7 +1136,7 @@ DECLARE(ppu_module_manager::cellFs)("sys_fs", []()
 	REG_FUNC(sys_fs, cellFsSymbolicLink);
 	REG_FUNC(sys_fs, cellFsTruncate);
 	REG_FUNC(sys_fs, cellFsTruncate2);
-	REG_FUNC(sys_fs, cellFsUnlink);
+	REG_FUNC(sys_fs, cellFsUnlink).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(sys_fs, cellFsUnregisterL10nCallbacks);
 	REG_FUNC(sys_fs, cellFsUtime);
 	REG_FUNC(sys_fs, cellFsWrite).flag(MFF_PERFECT);

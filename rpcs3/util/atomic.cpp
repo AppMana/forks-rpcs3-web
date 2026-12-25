@@ -2,8 +2,14 @@
 
 #if defined(__linux__) || defined(__APPLE__)
 #define USE_FUTEX
+#elif defined(__EMSCRIPTEN__)
+#define USE_WEB_FUTEX
 #elif !defined(_WIN32)
 #define USE_STD
+#endif
+
+#ifdef USE_WEB_FUTEX
+#include <emscripten/threading.h>
 #endif
 
 #ifdef _MSC_VER
@@ -50,6 +56,51 @@ static bool has_waitv()
 #include <array>
 #include <random>
 #include <climits>
+#include <mutex>
+
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
+namespace utils
+{
+	static std::mutex& atomic16_mutex(const void* ptr) noexcept
+	{
+		static std::mutex locks[256];
+		return locks[(reinterpret_cast<uptr>(ptr) >> 4) & 255];
+	}
+
+	void atomic_load16_web(void* out, const void* src) noexcept
+	{
+		std::lock_guard lock(atomic16_mutex(src));
+		std::memcpy(out, src, 16);
+	}
+
+	void atomic_store16_web(void* dest, const void* value) noexcept
+	{
+		std::lock_guard lock(atomic16_mutex(dest));
+		std::memcpy(dest, value, 16);
+	}
+
+	bool atomic_compare_exchange16_web(void* dest, void* expected, const void* desired) noexcept
+	{
+		std::lock_guard lock(atomic16_mutex(dest));
+
+		if (std::memcmp(dest, expected, 16) == 0)
+		{
+			std::memcpy(dest, desired, 16);
+			return true;
+		}
+
+		std::memcpy(expected, dest, 16);
+		return false;
+	}
+
+	void atomic_exchange16_web(void* out, void* dest, const void* value) noexcept
+	{
+		std::lock_guard lock(atomic16_mutex(dest));
+		std::memcpy(out, dest, 16);
+		std::memcpy(dest, value, 16);
+	}
+}
+#endif
 
 #ifdef __linux__
 #include <pthread.h>
@@ -77,6 +128,12 @@ static thread_local bool(*s_tls_wait_cb)(const void* data, u64 attempts, u64 sta
 
 // Callback for wait() function for a second custon condition, commonly passed with timeout
 static thread_local bool(*s_tls_one_time_wait_cb)(u64 attempts) = nullptr;
+
+// Web only: answers "does the current guest thread still owe the VM writer a
+// safe-point acknowledgement?" Null/unregistered means "do not know" and the
+// wait keeps its 1 ms polling ceiling (the conservative default for every
+// non-guest thread such as the RSX or pad workers).
+static thread_local bool (*s_tls_interruptible_cb)() = nullptr;
 
 // Compare data in memory with old value, and return true if they are equal
 static NEVER_INLINE bool ptr_cmp(const void* data, u32 old, atomic_wait::info* ext = nullptr)
@@ -162,6 +219,15 @@ namespace
 	// Essentially a fat semaphore
 	struct alignas(64) cond_handle
 	{
+#ifdef ARCH_WASM32
+		struct alignas(8) fat_ptr
+		{
+			uptr ptr{};
+			u32 ref_ctr{};
+
+			auto operator<=>(const fat_ptr& other) const = default;
+		};
+#else
 		struct fat_ptr
 		{
 			u64 ptr{};
@@ -170,6 +236,7 @@ namespace
 
 			auto operator<=>(const fat_ptr& other) const = default;
 		};
+#endif
 
 		atomic_t<fat_ptr> ptr_ref;
 		u64 tid;
@@ -208,7 +275,7 @@ namespace
 			mtx.init(mtx);
 #endif
 
-			ensure(ptr_ref.exchange(fat_ptr{iptr, 0, 1}) == fat_ptr{});
+			ensure(ptr_ref.exchange(fat_ptr{.ptr = iptr, .ref_ctr = 1}) == fat_ptr{});
 		}
 
 		void destroy()
@@ -291,6 +358,10 @@ namespace
 #ifdef USE_FUTEX
 			// Use "wake all" arg for robustness, only 1 thread is expected
 			futex(&sync, FUTEX_WAKE_PRIVATE, 0x7fff'ffff);
+#elif defined(USE_WEB_FUTEX)
+			// Each cond slot is waited on by a single worker pthread; notify inline via
+			// Wasm memory.atomic.notify instead of emscripten_futex_wake(..., INT_MAX).
+			__builtin_wasm_memory_atomic_notify(reinterpret_cast<int*>(&sync), 1);
 #elif defined(USE_STD)
 			// Not super efficient: locking is required to avoid lost notifications
 			mtx->lock();
@@ -314,6 +385,9 @@ namespace
 		{
 #if defined(USE_FUTEX)
 			return false;
+#elif defined(USE_WEB_FUTEX)
+			__builtin_wasm_memory_atomic_notify(reinterpret_cast<int*>(&sync), 1);
+			return true;
 #elif defined(USE_STD)
 			// Optimistic non-blocking path
 			if (mtx->try_lock())
@@ -395,7 +469,7 @@ namespace
 				if (cond_id)
 				{
 					// Set fake refctr
-					s_cond_list[cond_id].ptr_ref.release(cond_handle::fat_ptr{0, 0, 1});
+					s_cond_list[cond_id].ptr_ref.release(cond_handle::fat_ptr{.ptr = 0, .ref_ctr = 1});
 					cond_free(cond_id, -1);
 				}
 			}
@@ -415,7 +489,7 @@ static u32 cond_alloc(uptr iptr, u32 tls_slot = -1)
 	{
 		// Fast reinitialize
 		const u32 id = std::exchange(*ptls, 0);
-		s_cond_list[id].ptr_ref.release(cond_handle::fat_ptr{iptr, 0, 1});
+		s_cond_list[id].ptr_ref.release(cond_handle::fat_ptr{.ptr = iptr, .ref_ctr = 1});
 		return id;
 	}
 
@@ -609,6 +683,19 @@ static cond_handle* cond_id_lock(u32 cond_id, uptr iptr = 0)
 
 namespace
 {
+#ifdef ARCH_WASM32
+	struct alignas(8) slot_allocator
+	{
+		u64 maxc: 5; // Collision counter
+		u64 maxd: 11; // Distance counter
+		u64 bits: 24; // Allocated bits
+		u64 prio: 8; // Reserved
+
+		u64 ref : 16; // Ref counter
+	};
+
+	static_assert(sizeof(slot_allocator) == 8);
+#else
 	struct alignas(16) slot_allocator
 	{
 		u64 maxc: 5; // Collision counter
@@ -621,6 +708,7 @@ namespace
 	};
 
 	static_assert(sizeof(slot_allocator) == 16);
+#endif
 
 	// Need to spare 16 bits for ref counter
 	static constexpr u64 max_threads = 24;
@@ -703,6 +791,9 @@ namespace
 
 u64 utils::get_unique_tsc()
 {
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
+	return s_min_tsc.add_fetch(1);
+#else
 	const u64 stamp0 = utils::get_tsc();
 
 	if (!s_min_tsc.fetch_op([=](u64& tsc)
@@ -727,6 +818,7 @@ u64 utils::get_unique_tsc()
 	}
 
 	return stamp0;
+#endif
 }
 
 atomic_t<u16>* root_info::slot_alloc(uptr ptr) noexcept
@@ -746,10 +838,12 @@ atomic_t<u16>* root_info::slot_alloc(uptr ptr) noexcept
 				return nullptr;
 			}
 
+#ifndef ARCH_WASM32
 			if (bits.iptr == 0)
 				bits.iptr = ptr;
 			if (bits.maxc == 0 && bits.iptr != ptr && bits.ref)
 				bits.maxc = 1;
+#endif
 			if (bits.maxd < limit)
 				bits.maxd = limit;
 
@@ -1050,7 +1144,7 @@ atomic_wait_engine::wait(const void* data, u32 old_value, u64 timeout, atomic_wa
 #endif
 
 	// Can skip unqueue process if true
-#if defined(USE_FUTEX) || defined(USE_STD)
+#if defined(USE_FUTEX) || defined(USE_WEB_FUTEX) || defined(USE_STD)
 	constexpr bool fallback = true;
 #else
 	bool fallback = false;
@@ -1086,6 +1180,53 @@ atomic_wait_engine::wait(const void* data, u32 old_value, u64 timeout, atomic_wa
 		else
 		{
 			futex(&cond->sync, FUTEX_WAIT_PRIVATE, val, timeout + 1 ? &ts : nullptr);
+		}
+#elif defined(USE_WEB_FUTEX)
+		const u32 val = cond->sync;
+
+		if (val > 1) [[unlikely]]
+		{
+			if (!cond->set_sleep())
+			{
+				break;
+			}
+		}
+		else
+		{
+			// A browser cannot interrupt a worker waiting on this futex when an
+			// unrelated thread-control atomic is notified, so waiter threads
+			// historically re-entered every ~1 ms to acknowledge VM safe points.
+			// Keep that 1 ms ceiling for any thread with a one-time waiter
+			// constraint (e.g. the SPU reservation line, which needs periodic
+			// re-entry), and for guest threads that still owe the VM writer
+			// (memory flagged, or not in a pure `wait` sleep). Pure sleeper
+			// threads sleep for their full finite asked timeout (stop latency is
+			// bounded by the guest's own sleep length and any same-atomic state
+			// change wakes them at once); infinite asks are capped at 10 ms so a
+			// cooperative stop stays within a short bound.
+			// Hybrid spin before entering browser futex sleep: catches short
+			// SPURS/mutex handoffs without paying OS/V8 park+wake latency.
+			bool woke_by_spin = false;
+			for (u32 spin = 0; spin < 64; ++spin)
+			{
+				if (cond->sync.load() != val)
+				{
+					woke_by_spin = true;
+					break;
+				}
+				__asm__ volatile("" ::: "memory");
+			}
+			if (!woke_by_spin)
+			{
+				const bool owed = s_tls_one_time_wait_cb != nullptr
+					|| (s_tls_interruptible_cb ? s_tls_interruptible_cb() : true);
+				const double requested_ms = timeout + 1 ? static_cast<double>(timeout) / 1'000'000.0 : 10.0;
+				const double timeout_ms = owed ? std::min(requested_ms, 1.0) : requested_ms;
+				const s64 timeout_ns = static_cast<s64>(std::max(0.0, timeout_ms) * 1'000'000.0);
+				// Inline Wasm memory.atomic.wait32 avoids Emscripten's C/JS wrapper
+				// on worker threads (matches __builtin_wasm_memory_atomic_notify).
+				__builtin_wasm_memory_atomic_wait32(reinterpret_cast<int*>(&cond->sync), static_cast<int>(val), timeout_ns);
+			}
 		}
 #elif defined(USE_STD)
 		if (cond->sync > 1) [[unlikely]]
@@ -1211,7 +1352,9 @@ atomic_wait_engine::wait(const void* data, u32 old_value, u64 timeout, atomic_wa
 
 	root_info::slot_free(iptr, slot, 0);
 
+#ifndef __EMSCRIPTEN__
 	s_tls_wait_cb(data, -1, stamp0);
+#endif
 	s_tls_one_time_wait_cb = nullptr;
 }
 
@@ -1282,6 +1425,11 @@ void atomic_wait_engine::set_wait_callback(bool(*cb)(const void*, u64, u64))
 void atomic_wait_engine::set_one_time_use_wait_callback(bool(*cb)(u64 progress))
 {
 	s_tls_one_time_wait_cb = cb;
+}
+
+void atomic_wait_engine::set_interruptible_callback(bool (*cb)())
+{
+	s_tls_interruptible_cb = cb;
 }
 
 void atomic_wait_engine::notify_one(const void* data)
@@ -1399,7 +1547,11 @@ namespace atomic_wait
 			const auto root = &s_hashtable[i];
 			const auto slot = root->bits.load();
 
+#ifdef ARCH_WASM32
+			if (cb(i, static_cast<u32>(slot.ref), 0, static_cast<u32>(slot.maxc)))
+#else
 			if (cb(i, static_cast<u32>(slot.ref), slot.iptr, static_cast<u32>(slot.maxc)))
+#endif
 			{
 				break;
 			}

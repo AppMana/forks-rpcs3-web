@@ -28,6 +28,9 @@ namespace rsx
 
 		std::array<push_buffer_vertex_info, 16> m_vertex_push_buffers;
 		rsx::simple_array<u32> m_element_push_buffer;
+#ifdef RPCS3_WEB
+		mutable rsx::simple_array<std::byte> m_index_staging;
+#endif
 
 		struct
 		{

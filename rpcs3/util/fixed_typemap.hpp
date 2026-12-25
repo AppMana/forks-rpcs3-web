@@ -282,7 +282,7 @@ namespace stx
 				return a.first < b.first;
 			});
 
-			const auto info_before = m_info;
+			[[maybe_unused]] const auto info_before = m_info;
 
 			for (pos = 0; pos < type_count; pos++)
 			{
@@ -317,7 +317,11 @@ namespace stx
 				func();
 			}
 
-			// Launch threads
+			// Launch threads. Browser builds launch the same set as native builds:
+			// lv2 services such as the timer thread (periodic sys_timer events
+			// that drive game input polling), cell audio, USB and NP handlers are
+			// guest-visible semantics, so retaining them changes game behaviour.
+			// The worker budget is managed by the pthread pool policy instead.
 			for (auto it = m_info; it != info_before; it--)
 			{
 				if (auto op = (*std::prev(it))->thread_op)

@@ -74,18 +74,45 @@ function renderGameStatus(value: GameStatus): void {
     : "");
 }
 
+function activeGamepad(): Gamepad | undefined {
+  const pads = navigator.getGamepads?.();
+  if (!pads) return undefined;
+  for (const pad of pads) {
+    if (pad && pad.connected) return pad;
+  }
+  return undefined;
+}
+
+function syncGamepadVisibility(): void {
+  const controls = document.querySelector<HTMLElement>(".controls");
+  if (!controls) return;
+  const connected = activeGamepad() !== undefined;
+  controls.hidden = connected;
+  controls.setAttribute("aria-hidden", connected ? "true" : "false");
+}
+
 function sendPad(): void {
   if (!gameWorker) return;
   let digital1 = touchDigital1;
   let digital2 = touchDigital2;
-  const pad = navigator.getGamepads?.()[0];
+  const pad = activeGamepad();
   if (pad) {
-    if (pad.buttons[12]?.pressed || (pad.axes[1] ?? 0) < -0.5) digital1 |= 0x10;
-    if (pad.buttons[13]?.pressed || (pad.axes[1] ?? 0) > 0.5) digital1 |= 0x40;
-    if (pad.buttons[14]?.pressed || (pad.axes[0] ?? 0) < -0.5) digital1 |= 0x80;
-    if (pad.buttons[15]?.pressed || (pad.axes[0] ?? 0) > 0.5) digital1 |= 0x20;
-    if (pad.buttons[9]?.pressed) digital1 |= 0x08;
-    if (pad.buttons[0]?.pressed) digital2 |= 0x40;
+    if (pad.buttons[12]?.pressed || (pad.axes[1] ?? 0) < -0.5) digital1 |= 0x10; // Up
+    if (pad.buttons[13]?.pressed || (pad.axes[1] ?? 0) > 0.5) digital1 |= 0x40;  // Down
+    if (pad.buttons[14]?.pressed || (pad.axes[0] ?? 0) < -0.5) digital1 |= 0x80; // Left
+    if (pad.buttons[15]?.pressed || (pad.axes[0] ?? 0) > 0.5) digital1 |= 0x20;  // Right
+    if (pad.buttons[9]?.pressed) digital1 |= 0x08;  // Start / Menu
+    if (pad.buttons[8]?.pressed) digital1 |= 0x01;  // Select / View
+    if (pad.buttons[10]?.pressed) digital1 |= 0x02; // L3
+    if (pad.buttons[11]?.pressed) digital1 |= 0x04; // R3
+    if (pad.buttons[0]?.pressed) digital2 |= 0x40;  // A -> Cross
+    if (pad.buttons[1]?.pressed) digital2 |= 0x20;  // B -> Circle
+    if (pad.buttons[2]?.pressed) digital2 |= 0x80;  // X -> Square
+    if (pad.buttons[3]?.pressed) digital2 |= 0x10;  // Y -> Triangle
+    if (pad.buttons[4]?.pressed) digital2 |= 0x04;  // LB -> L1
+    if (pad.buttons[5]?.pressed) digital2 |= 0x08;  // RB -> R1
+    if (pad.buttons[6]?.pressed) digital2 |= 0x01;  // LT -> L2
+    if (pad.buttons[7]?.pressed) digital2 |= 0x02;  // RT -> R2
   }
   gameWorker.postMessage({
     type: "pad", digital1, digital2,
@@ -244,7 +271,17 @@ for (const eventName of ["keydown", "keyup"] as const) window.addEventListener(e
   touchDigital2 = pressed ? touchDigital2 | mapped[1] : touchDigital2 & ~mapped[1];
   sendPad();
 });
+window.addEventListener("gamepadconnected", () => {
+  syncGamepadVisibility();
+  sendPad();
+});
+window.addEventListener("gamepaddisconnected", () => {
+  syncGamepadVisibility();
+  sendPad();
+});
+syncGamepadVisibility();
 const pollGamepad = () => {
+  syncGamepadVisibility();
   sendPad();
   window.requestAnimationFrame(pollGamepad);
 };

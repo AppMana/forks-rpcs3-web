@@ -29,6 +29,10 @@ if(USE_ASAN)
     set_source_files_properties(../../Utilities/Thread.cpp PROPERTIES COMPILE_DEFINITIONS USE_ASAN)
 endif()
 
+if(RPCS3_PORTABLE_PPU_INTERPRETER)
+    set_source_files_properties(Cell/PPUInterpreter.cpp PROPERTIES COMPILE_DEFINITIONS RPCS3_PORTABLE_PPU_INTERPRETER)
+endif()
+
 # GCC overemits weak type information when using LTO
 # This causes an issue with LLVM 22 which is build without RTTI
 # Issue is specifically related to vfs::ProxyFileSystem
@@ -55,6 +59,18 @@ target_include_directories(rpcs3_emu
         ${CMAKE_CURRENT_SOURCE_DIR}/..
 )
 
+if(RPCS3_WEB)
+	# Emscripten maps the SSE intrinsic API used by RPCS3's mature interpreter
+	# vector helpers to Wasm SIMD instructions.  This does not enable any x86
+	# JIT backend.
+	target_compile_options(rpcs3_emu PRIVATE -msimd128 -msse4.1)
+	target_compile_definitions(rpcs3_emu PRIVATE RPCS3_WEB_INTERPRETER_ONLY=1)
+endif()
+
+if(RPCS3_PORTABLE_SPU_INTERPRETER)
+	target_compile_definitions(rpcs3_emu PRIVATE RPCS3_PORTABLE_SPU_INTERPRETER=1)
+endif()
+
 target_include_directories(rpcs3_emu
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty
@@ -69,7 +85,6 @@ target_sources(rpcs3_emu PRIVATE
     ../util/video_provider.cpp
     ../util/logs.cpp
     ../util/yaml.cpp
-    ../util/vm_native.cpp
     ../util/dyn_lib.cpp
     ../util/sysinfo.cpp
     ../util/cpu_stats.cpp
@@ -80,8 +95,6 @@ target_sources(rpcs3_emu PRIVATE
     ../../Utilities/Config.cpp
     ../../Utilities/date_time.cpp
     ../../Utilities/File.cpp
-    ../../Utilities/JITASM.cpp
-    ../../Utilities/JITLLVM.cpp
     ../../Utilities/LUrlParser.cpp
     ../../Utilities/mutex.cpp
     ../../Utilities/rXml.cpp
@@ -93,6 +106,28 @@ target_sources(rpcs3_emu PRIVATE
     ../../Utilities/Thread.cpp
     ../../Utilities/version.cpp
 )
+
+if(RPCS3_WEB)
+	target_sources(rpcs3_emu PRIVATE
+		../util/vm_web.cpp
+		../util/sched_web.cpp
+		../rpcs3_version.cpp
+		../Input/mouse_gyro_handler.cpp
+		../Input/pad_thread.cpp
+		../Input/product_info.cpp
+		../Input/ps_move_config.cpp
+		../Input/ps_move_tracker.cpp
+		Io/libusb_web.cpp)
+else()
+	target_sources(rpcs3_emu PRIVATE ../util/vm_native.cpp)
+endif()
+
+if(NOT RPCS3_WEB)
+	target_sources(rpcs3_emu PRIVATE
+		../../Utilities/JITASM.cpp
+		../../Utilities/JITLLVM.cpp
+	)
+endif()
 if(APPLE)
     target_sources(rpcs3_emu PRIVATE
         ../../darwin/util/sysinfo_darwin.mm
@@ -144,15 +179,23 @@ target_sources(rpcs3_emu PRIVATE
     ../Loader/TRP.cpp
 )
 
-# Audio
+# Audio & Host Platform Services
 target_sources(rpcs3_emu PRIVATE
+    Host/HostPlatform.cpp
     Audio/audio_resampler.cpp
     Audio/audio_utils.cpp
     Audio/AudioDumper.cpp
     Audio/AudioBackend.cpp
-    Audio/Cubeb/CubebBackend.cpp
-    Audio/Cubeb/cubeb_enumerator.cpp
+    Audio/Null/NullAudioBackend.cpp
+    Audio/WebAudio/WebAudioBackend.cpp
 )
+
+if(NOT RPCS3_WEB)
+	target_sources(rpcs3_emu PRIVATE
+		Audio/Cubeb/CubebBackend.cpp
+		Audio/Cubeb/cubeb_enumerator.cpp
+	)
+endif()
 
 if(USE_FAUDIO)
     find_package(SDL3)
@@ -187,14 +230,10 @@ target_sources(rpcs3_emu PRIVATE
     Cell/PPUInterpreter.cpp
     Cell/PPUModule.cpp
     Cell/PPUThread.cpp
-    Cell/PPUTranslator.cpp
     Cell/RawSPUThread.cpp
     Cell/SPUAnalyser.cpp
-    Cell/SPUASMJITRecompiler.cpp
     Cell/SPUDisAsm.cpp
     Cell/SPUInterpreter.cpp
-    Cell/SPUCommonRecompiler.cpp
-    Cell/SPULLVMRecompiler.cpp
     Cell/SPUThread.cpp
     Cell/lv2/lv2.cpp
     Cell/lv2/sys_bdemu.cpp
@@ -391,6 +430,23 @@ target_sources(rpcs3_emu PRIVATE
     Cell/Modules/libfs_utility_init.cpp
 )
 
+if(RPCS3_WEB)
+	# SPUCommonRecompiler.cpp contributes only its analysis half on the web (see the RPCS3_WEB guards there)
+	# PPUWebRecompiler.cpp is the runtime PPU tier's registry and thread; the translation itself runs
+	# in the compiler module (web/host/rpcs3_ppu_llvm_main.cpp), so the runtime never links LLVM
+	target_sources(rpcs3_emu PRIVATE Cell/SPUWebRuntime.cpp Cell/SPUWebNoLlvm.cpp Cell/SPUCommonRecompiler.cpp Cell/SPUWasmRecompiler.cpp Cell/PPUWebRecompiler.cpp)
+else()
+	target_sources(rpcs3_emu PRIVATE
+		Cell/PPUTranslator.cpp
+		Cell/SPUASMJITRecompiler.cpp
+		Cell/SPUCommonRecompiler.cpp
+		Cell/SPULLVMRecompiler.cpp
+	)
+	if(RPCS3_PORTABLE_SPU_INTERPRETER)
+		target_sources(rpcs3_emu PRIVATE Cell/SPUWebRuntime.cpp Cell/SPUWebNoLlvm.cpp)
+	endif()
+endif()
+
 if(NOT MSVC)
     set_source_files_properties(Cell/PPUTranslator.cpp PROPERTIES
         COMPILE_FLAGS -fno-rtti
@@ -583,7 +639,19 @@ target_sources(rpcs3_emu PRIVATE
     RSX/rsx_vertex_data.cpp
 )
 
-if(NOT ANDROID AND NOT APPLE)
+if(RPCS3_WEB)
+    target_sources(rpcs3_emu PRIVATE
+        RSX/WG/WebGPUCommand.cpp
+        RSX/WG/WebGPUHost.cpp
+        RSX/WG/WebGPUGSRender.cpp
+        RSX/WG/WebGPURenderTargets.cpp
+        RSX/WG/WebGPUDirectGSRender.cpp
+    )
+    # webgpu.h from Dawn's Emscripten bindings (compile: include path; the link step adds the port library)
+    target_compile_options(rpcs3_emu PRIVATE "--use-port=emdawnwebgpu")
+endif()
+
+if(NOT ANDROID AND NOT APPLE AND NOT RPCS3_WEB)
     target_sources(rpcs3_emu PRIVATE
         RSX/GL/GLCommonDecompiler.cpp
         RSX/GL/GLCompute.cpp

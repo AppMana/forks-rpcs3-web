@@ -540,6 +540,36 @@ lv2_fs_object::lv2_fs_object(utils::serial& ar, bool)
 
 u64 lv2_file::op_read(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt_pos)
 {
+#ifdef RPCS3_WEB
+	// Wasm32 maps guest pages independently. Adjacent guest addresses are not
+	// guaranteed to have adjacent host backing, so never expose a multi-page
+	// guest pointer to native file I/O.
+	u64 result = 0;
+
+	while (result < size && result <= 0xffff'ffffull - buf.addr())
+	{
+		const u32 addr = buf.addr() + static_cast<u32>(result);
+		const u64 block = std::min<u64>(size - result, 0x1000 - (addr & 0xfff));
+
+		if (!vm::check_addr(addr, vm::page_writable, static_cast<u32>(block)))
+		{
+			break;
+		}
+
+		const u64 nread = opt_pos == umax
+			? file.read(vm::get_super_ptr(addr), block)
+			: file.read_at(opt_pos + result, vm::get_super_ptr(addr), block);
+		result += nread;
+
+		if (nread < block)
+		{
+			break;
+		}
+	}
+
+	vm::note_write(buf.addr(), static_cast<u32>(result));
+	return result;
+#else
 	if (u64 region = buf.addr() >> 28, region_end = (buf.addr() + size) >> 28;
 		size < u32{umax} && region == region_end && (region == 0 || region == 0xD) && vm::check_addr(buf.addr(), vm::page_writable, static_cast<u32>(size)))
 	{
@@ -568,10 +598,35 @@ u64 lv2_file::op_read(const fs::file& file, vm::ptr<void> buf, u64 size, u64 opt
 	}
 
 	return result;
+#endif
 }
 
 u64 lv2_file::op_write(const fs::file& file, vm::cptr<void> buf, u64 size)
 {
+#ifdef RPCS3_WEB
+	u64 result = 0;
+
+	while (result < size && result <= 0xffff'ffffull - buf.addr())
+	{
+		const u32 addr = buf.addr() + static_cast<u32>(result);
+		const u64 block = std::min<u64>(size - result, 0x1000 - (addr & 0xfff));
+
+		if (!vm::check_addr(addr, vm::page_readable, static_cast<u32>(block)))
+		{
+			break;
+		}
+
+		const u64 nwrite = file.write(vm::get_super_ptr(addr), block);
+		result += nwrite;
+
+		if (nwrite < block)
+		{
+			break;
+		}
+	}
+
+	return result;
+#else
 	if (u64 region = buf.addr() >> 28, region_end = (buf.addr() + size) >> 28;
 		size < u32{umax} && region == region_end && (region == 0 || region == 0xD) && vm::check_addr(buf.addr(), vm::page_readable, static_cast<u32>(size)))
 	{
@@ -599,6 +654,7 @@ u64 lv2_file::op_write(const fs::file& file, vm::cptr<void> buf, u64 size)
 	}
 
 	return result;
+#endif
 }
 
 lv2_file::lv2_file(utils::serial& ar)
@@ -649,7 +705,11 @@ lv2_file::lv2_file(utils::serial& ar)
 	{
 		sys_fs.error("Failed to load \'%s\' file for savestates (res=%s, vpath=\'%s\', real-path=\'%s\', type=%s, flags=0x%x)", name.data(), res.error, retrieve_real, real_path, type, flags);
 		ar.pos += sizeof(u64);
-		ensure(!!g_cfg.savestate.state_inspection_mode);
+		if (!g_cfg.savestate.state_inspection_mode)
+		{
+			fmt::throw_exception("Savestate file descriptor could not reopen guest path '%s' (host path '%s', error %s)",
+				retrieve_real, real_path, res.error);
+		}
 		return;
 	}
 	else
@@ -1223,7 +1283,12 @@ error_code sys_fs_open(ppu_thread& ppu, vm::cptr<char> path, s32 flags, vm::ptr<
 		return {path_error, vpath};
 	}
 
-	auto [error, ppath, real, file, type] = lv2_file::open(vpath, flags, mode, arg.get_ptr(), size);
+	if (size == 8 && !arg)
+	{
+		return CELL_EFAULT;
+	}
+
+	auto [error, ppath, real, file, type] = lv2_file::open(vpath, flags, mode, size == 8 ? arg.get_ptr() : nullptr, size);
 
 	if (error)
 	{
@@ -2338,14 +2403,23 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 		return CELL_EMFILE;
 	}
 
-	case 0xc0000002: // cellFsGetFreeSize (TODO)
+	case 0xc0000002: // cellFsGetFreeSize
 	{
 		const auto arg = vm::static_ptr_cast<lv2_file_c0000002>(_arg);
+		if (_size < arg.size())
+		{
+			return CELL_EINVAL;
+		}
+		if (!arg)
+		{
+			return CELL_EFAULT;
+		}
 
 		const auto& mp = g_fxo->get<lv2_fs_mount_info_map>().lookup("/dev_hdd0");
 
 		arg->out_block_size = mp->block_size;
 		arg->out_block_count = (40ull * 1024 * 1024 * 1024 - 1) / mp->block_size; // Read explanation in cellHddGameCheck
+		arg->out_code = CELL_OK;
 		return CELL_OK;
 	}
 
@@ -2725,7 +2799,12 @@ error_code sys_fs_fcntl(ppu_thread& ppu, u32 fd, u32 op, vm::ptr<void> _arg, u32
 	{
 		const auto arg = vm::static_ptr_cast<lv2_file_e0000017>(_arg);
 
-		if (_size < arg->size || arg->_x4 != 0x10u || arg->_x8 != 0x20u)
+		if (!arg)
+		{
+			return CELL_EFAULT;
+		}
+
+		if (_size < arg.size() || arg->size < arg.size() || _size < arg->size || arg->_x4 != 0x10u || arg->_x8 != 0x20u)
 		{
 			return CELL_EINVAL;
 		}

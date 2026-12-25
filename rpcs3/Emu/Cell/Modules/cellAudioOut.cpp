@@ -578,8 +578,8 @@ error_code cellAudioOutUnregisterCallback(u32 slot)
 void cellSysutil_AudioOut_init()
 {
 	REG_FUNC(cellSysutil, cellAudioOutGetState);
-	REG_FUNC(cellSysutil, cellAudioOutConfigure);
-	REG_FUNC(cellSysutil, cellAudioOutGetSoundAvailability);
+	REG_FUNC(cellSysutil, cellAudioOutConfigure).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellSysutil, cellAudioOutGetSoundAvailability).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellSysutil, cellAudioOutGetSoundAvailability2);
 	REG_FUNC(cellSysutil, cellAudioOutGetDeviceInfo);
 	REG_FUNC(cellSysutil, cellAudioOutGetNumberOfDevice);

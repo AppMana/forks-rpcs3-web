@@ -1,5 +1,7 @@
 #include "stdafx.h"
 #include "VKGSRender.h"
+#include "Utilities/File.h"
+#include "Utilities/FrameTiming.h"
 #include "vkutils/buffer_object.h"
 #include "vkutils/memory.h"
 #include "Emu/RSX/Overlays/overlay_manager.h"
@@ -17,6 +19,29 @@ extern atomic_t<recording_mode> g_recording_mode;
 
 namespace
 {
+	void save_benchmark_presentation(const char* path, const std::vector<u8>& pixels, u32 width, u32 height, bool is_bgra)
+	{
+		fs::pending_file capture(path);
+		if (!capture.file)
+		{
+			rsx_log.error("Cannot open benchmark presentation file %s", path);
+			return;
+		}
+
+		std::vector<u8> rgb(pixels.size() / 4 * 3);
+		for (usz src = 0, dst = 0; src < pixels.size(); src += 4, dst += 3)
+		{
+			rgb[dst] = pixels[src + (is_bgra ? 2 : 0)];
+			rgb[dst + 1] = pixels[src + 1];
+			rgb[dst + 2] = pixels[src + (is_bgra ? 0 : 2)];
+		}
+
+		const auto header = fmt::format("P6\n%u %u\n255\n", width, height);
+		if (capture.file.write(header.data(), header.size()) != header.size() ||
+			capture.file.write(rgb.data(), rgb.size()) != rgb.size() || !capture.commit(false))
+			rsx_log.error("Cannot commit benchmark presentation file %s", path);
+	}
+
 	VkFormat RSX_display_format_to_vk_format(u8 format)
 	{
 		switch (format)
@@ -658,9 +683,29 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
 	rsx::simple_array<vk::viewable_image*> calibration_src;
 
 	const bool has_overlay = (m_overlay_manager && m_overlay_manager->has_visible());
-	const bool user_asked_for_screenshot = g_user_asked_for_screenshot.exchange(false);
+	// Let the desktop renderer serve as a deterministic image oracle for the web
+	// backend without automating a keyboard shortcut. This still uses RPCS3's
+	// normal Vulkan readback and screenshot path.
+	static const u64 automated_capture_frame = []
+	{
+		const char* value = ::getenv("RPCS3_WEB_CAPTURE_FRAME");
+		return value && *value ? std::strtoull(value, nullptr, 10) : 0;
+	}();
+	static u64 presented_frame_count = 0;
+	const bool automated_screenshot = image_to_flip && automated_capture_frame && ++presented_frame_count == automated_capture_frame;
+	static const u64 benchmark_presentation_frame = []
+	{
+		const char* value = ::getenv("RPCS3_CAPTURE_PRESENTATION_FRAME");
+		return value && *value ? std::strtoull(value, nullptr, 10) : 0;
+	}();
+	static const char* const benchmark_presentation_path = ::getenv("RPCS3_BENCHMARK_PRESENTATION_PATH");
+	// The common RSX flip callback advances the guest counter after present.
+	const bool benchmark_presentation = image_to_flip && info.emu_flip && benchmark_presentation_frame &&
+		benchmark_presentation_path && utils::frame_timing::enabled.load(std::memory_order_acquire) &&
+		benchmark_presentation_frame == u64{utils::frame_timing::position()} + 1;
+	const bool user_asked_for_screenshot = g_user_asked_for_screenshot.exchange(false) || automated_screenshot;
 	const bool user_is_recording = (g_recording_mode != recording_mode::stopped && m_frame->can_consume_frame());
-	const bool need_media_capture = user_asked_for_screenshot || user_is_recording;
+	const bool need_media_capture = user_asked_for_screenshot || user_is_recording || benchmark_presentation;
 
 	const auto render_overlays = [&](vk::framebuffer_holder* fbo, const areau& area)
 	{
@@ -704,7 +749,7 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
 
 		vk::image* image_to_copy = image_to_flip;
 
-		if (g_cfg.video.record_with_overlays && has_overlay)
+		if (g_cfg.video.record_with_overlays && has_overlay && (user_asked_for_screenshot || user_is_recording))
 		{
 			const auto key = vk::get_renderpass_key(m_swapchain->get_surface_format());
 			single_target_pass = vk::get_renderpass(*m_device, key);
@@ -760,11 +805,14 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
 
 		const bool is_bgra = image_to_copy->format() == VK_FORMAT_B8G8R8A8_UNORM;
 
+		if (benchmark_presentation)
+			save_benchmark_presentation(benchmark_presentation_path, sshot_frame, buffer_width, buffer_height, is_bgra);
+
 		if (user_asked_for_screenshot)
 		{
 			m_frame->take_screenshot(std::move(sshot_frame), buffer_width, buffer_height, is_bgra);
 		}
-		else
+		else if (user_is_recording)
 		{
 			m_frame->present_frame(std::move(sshot_frame), buffer_width * 4, buffer_width, buffer_height, is_bgra);
 		}

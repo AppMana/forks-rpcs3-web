@@ -15,9 +15,15 @@
 #include "Emu/system_progress.hpp"
 #include "Emu/system_utils.hpp"
 #include "Emu/System.h"
+#include "Utilities/PPUCodegenPolicy.h"
 #include "PPUThread.h"
+#include "PPUWasmDispatch.h"
 #include "PPUInterpreter.h"
 #include "PPUAnalyser.h"
+#include "PPUFirmwareScope.h"
+#include "SPUDescriptorProbe.h"
+#include "Modules/FiberContext.h"
+#include "Utilities/FiberFirmwareAbi.h"
 #include "PPUModule.h"
 #include "PPUDisAsm.h"
 #include "SPURecompiler.h"
@@ -41,9 +47,6 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
-#include <llvm/Analysis/LoopAnalysisManager.h>
-#include <llvm/Passes/PassBuilder.h>
-#include <llvm/Transforms/Scalar/EarlyCSE.h>
 #ifdef _MSC_VER
 #pragma warning(pop)
 #else
@@ -51,13 +54,25 @@
 #endif
 
 #include "PPUTranslator.h"
+#include "Utilities/LLVMOptimization.h"
 #endif
 
 #include <cfenv>
+#include <chrono>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <span>
 #include <optional>
 #include <charconv>
+#include <unordered_map>
+#include <thread>
+#ifndef RPCS3_WEB
+#include "Utilities/FrameTiming.h"
+#endif
+#ifdef RPCS3_WEB
+#include <emscripten/emscripten.h>
+#endif
 
 #include "util/asm.hpp"
 #include "util/vm.hpp"
@@ -153,6 +168,46 @@ void fmt_class_string<typename ppu_thread::syscall_history_t>::format(std::strin
 extern const ppu_decoder<ppu_itype> g_ppu_itype{};
 extern const ppu_decoder<ppu_iname> g_ppu_iname{};
 
+#ifdef RPCS3_WEB
+// Low-frequency progress telemetry for the browser host.  This is deliberately
+// batched in the interpreter loop so acceptance diagnostics do not put an
+// atomic operation on every guest instruction.
+atomic_t<u64> g_ppu_web_instruction_count{0};
+extern "C" int rpcs3_web_ppu_aot_worker_ready();
+extern "C" u32 rpcs3_web_ppu_hot_sync();
+extern "C" u32 rpcs3_web_ppu_hot_count();
+extern "C" u32 rpcs3_web_ppu_hot_ensure(u32 target_index, u32* out_span);
+extern u32 web_hot_table_base();
+atomic_t<u32> g_ppu_web_last_pc{0};
+atomic_t<u32> g_ppu_web_trace_pc{0};
+atomic_t<u32> g_ppu_web_trace_extra_pcs[7]{};
+atomic_t<u32> g_ppu_web_trace_extra_count{0};
+atomic_t<u32> g_ppu_web_trace_hits{0};
+atomic_t<u32> g_ppu_web_trace_delay_pc{0};
+atomic_t<u32> g_ppu_web_trace_delay_hits{0};
+atomic_t<u32> g_ppu_web_trace_delay_ms{0};
+atomic_t<u32> g_ppu_web_watch_address{0};
+atomic_t<u64> g_ppu_web_watch_access_sequence{0};
+static atomic_t<u32> g_ppu_web_descriptor_publish_pc{0};
+static atomic_t<u32> g_ppu_web_descriptor_publish_register{0};
+static atomic_t<u32> g_ppu_web_descriptor_publish_offset{0};
+static atomic_t<u32> g_ppu_web_descriptor_source_stack_offset{umax};
+
+void spu_web_record_descriptor_publish(u32 address, u32 pc, u32 thread_id, u32 source_pointer_slot, u32 source_offset);
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_ppu_descriptor_publish_source_stack(u32 offset)
+{
+	g_ppu_web_descriptor_source_stack_offset = offset;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_ppu_descriptor_publish_watch(u32 pc, u32 reg, u32 offset)
+{
+	g_ppu_web_descriptor_publish_register = reg & 31;
+	g_ppu_web_descriptor_publish_offset = offset;
+	g_ppu_web_descriptor_publish_pc = pc;
+}
+#endif
+
 template <>
 bool serialize<ppu_thread::cr_bits>(utils::serial& ar, typename ppu_thread::cr_bits& o)
 {
@@ -169,6 +224,19 @@ bool serialize<ppu_thread::cr_bits>(utils::serial& ar, typename ppu_thread::cr_b
 }
 
 extern void ppu_initialize();
+#if defined(RPCS3_WEB_INTERPRETER_ONLY)
+extern void ppu_web_jit_register_module(const ppu_module<lv2_obj>& info);
+extern void ppu_web_recomp_module_sync(const ppu_module<lv2_obj>& info);
+extern bool ppu_web_jit_compile_sync(u32 addr);
+extern u32 ppu_web_codegen_fail_closed();
+extern atomic_t<bool> g_web_strict_aot;
+extern std::optional<u32> ppu_web_find_forced_import_hle(u32 faddr, u32 fnid, u32 export_opd, bool& fixed, bool& allow_transfer, bool& uses_spurs);
+extern u32 ppu_web_find_import_export(u32 faddr, u32 fnid);
+extern void sys_initialize_tls(ppu_thread&, u64, u32, u32, u32);
+extern std::string ppu_web_describe_import(u32 stub, u32 descriptor);
+extern u32 ppu_web_auto_recomp_enabled();
+namespace vm { void web_set_thread_rsrv_page(u32 new_raddr) noexcept; }
+#endif
 extern void ppu_finalize(const ppu_module<lv2_obj>& info, bool force_mem_release = false);
 extern bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only = false, u64 file_size = 0);
 static void ppu_initialize2(class jit_compiler& jit, const ppu_module<lv2_obj>& module_part, const std::string& cache_path, const std::string& obj_name);
@@ -181,6 +249,7 @@ static void ppu_break(ppu_thread&, ppu_opcode_t, be_t<u32>*, ppu_intrp_func*);
 
 extern void do_cell_atomic_128_store(u32 addr, const void* to_write);
 
+#if !defined(RPCS3_WEB_INTERPRETER_ONLY)
 const auto ppu_gateway = build_function_asm<void(*)(ppu_thread*)>("ppu_gateway", [](native_asm& c, auto& args)
 {
 	// Gateway for PPU, converts from native to GHC calling convention, also saves RSP value for escape
@@ -466,8 +535,28 @@ const auto ppu_recompiler_fallback_ghc = build_function_asm<void(*)(ppu_thread& 
 	c.embedUInt64(reinterpret_cast<u64>(ppu_escape));
 });
 #endif
+#else
+namespace
+{
+	[[noreturn]] void ppu_web_gateway(ppu_thread*)
+	{
+		utils::trap();
+	}
+
+	[[noreturn]] void ppu_web_escape(ppu_thread*)
+	{
+		utils::trap();
+	}
+}
+
+const auto ppu_gateway = &ppu_web_gateway;
+void (*const ppu_escape)(ppu_thread*) = &ppu_web_escape;
+void ppu_recompiler_fallback(ppu_thread& ppu);
+const auto ppu_recompiler_fallback_ghc = static_cast<void(*)(ppu_thread&)>(nullptr);
+#endif
 
 // Get pointer to executable cache
+#if !defined(RPCS3_WEB_INTERPRETER_ONLY)
 static inline u8* ppu_ptr(u32 addr)
 {
 	return vm::g_exec_addr + u64{addr} * 2;
@@ -477,11 +566,795 @@ static inline u8* ppu_seg_ptr(u32 addr)
 {
 	return vm::g_exec_addr + vm::g_exec_addr_seg_offset + (addr >> 1);
 }
+#endif
 
+static ppu_intrp_func_t ppu_cache(u32 addr);
+
+#if defined(RPCS3_WEB_INTERPRETER_ONLY)
+namespace
+{
+	struct ppu_web_dispatch_page
+	{
+		// Wasm function table index of the compiled block that starts at each guest word (0 = none).
+		// First member: compiled blocks resolve cross-module targets by reading it at offset 0 of the page.
+		// Only an ahead-of-time bundle is published here. A bundle built before the runtime tier existed
+		// reads this word and calls whatever it finds, so nothing that is not a table index may reach it.
+		std::atomic<u32> aot[0x10000 / sizeof(u32)]{};
+		// The runtime tier's state for the same guest word: a table index, or the count of interpreter
+		// entries it has seen before compiling one. Blocks the tier's own compiler builds read it at a
+		// fixed offset from the page (PPUTranslator::WasmCallThroughTable); an older block does not know
+		// it exists and reaches a tier block through the interpreter instead.
+		std::atomic<u32> jit[0x10000 / sizeof(u32)]{};
+		std::atomic<ppu_intrp_func_t> hooks[0x10000 / sizeof(u32)]{};
+		std::atomic<u64> decoded[0x10000 / sizeof(u32)]{};
+
+		ppu_intrp_func_t hook_raw(u32 slot) const noexcept { return *reinterpret_cast<const ppu_intrp_func_t*>(&hooks[slot]); }
+		u32 aot_raw(u32 slot) const noexcept { return *reinterpret_cast<const u32*>(&aot[slot]); }
+		u32 jit_raw(u32 slot) const noexcept { return *reinterpret_cast<const u32*>(&jit[slot]); }
+	};
+
+	static_assert(offsetof(ppu_web_dispatch_page, jit) == 0x10000, "compiled blocks read the tier's slots at this offset from the page");
+
+	struct ppu_web_dispatch_directory
+	{
+		std::array<std::atomic<ppu_web_dispatch_page*>, 0x10000> pages{};
+		// Runtime seg0 base address (0 for fixed EBOOT/ELF, prx.segs[0].addr for relocatable shared .wasm .sprx)
+		// per 64 KiB guest page; compiled blocks load next_seg0 at m_exec + 0x40000 + ((pc >> 16) * 4).
+		std::array<std::atomic<u32>, 0x10000> page_seg0{};
+	};
+#ifdef __wasm32__
+	static_assert(offsetof(ppu_web_dispatch_directory, page_seg0) == 0x40000, "compiled blocks read page_seg0 at +0x40000 from m_exec");
+#elif defined(__wasm64__)
+	static_assert(offsetof(ppu_web_dispatch_directory, page_seg0) == 0x80000, "compiled blocks read page_seg0 at +0x80000 from m_exec on wasm64");
+#endif
+
+	ppu_web_dispatch_directory s_ppu_web_dispatch_dir{};
+	std::mutex s_ppu_web_dispatch_mutex;
+
+	inline ppu_web_dispatch_page* ppu_web_dispatch_page_fast(u32 page_idx) noexcept
+	{
+		return *reinterpret_cast<ppu_web_dispatch_page* const*>(&s_ppu_web_dispatch_dir.pages[page_idx]);
+	}
+
+	inline u32 ppu_web_dispatch_seg0_fast(u32 page_idx) noexcept
+	{
+		return *reinterpret_cast<const u32*>(&s_ppu_web_dispatch_dir.page_seg0[page_idx]);
+	}
+
+	ppu_web_dispatch_page* ppu_web_dispatch_page_for(u32 addr, bool create)
+	{
+		auto& page_slot = s_ppu_web_dispatch_dir.pages[addr >> 16];
+		auto page = *reinterpret_cast<ppu_web_dispatch_page* const*>(&page_slot);
+		if (!page && create)
+		{
+			std::lock_guard lock(s_ppu_web_dispatch_mutex);
+			page = page_slot.load(std::memory_order_relaxed);
+			if (!page)
+			{
+				page = new ppu_web_dispatch_page;
+				page_slot.store(page, std::memory_order_release);
+			}
+		}
+		return page;
+	}
+}
+
+static inline ppu_intrp_func_t ppu_read(u32 addr, u32 opcode)
+{
+	const u32 index = (addr & 0xffff) / sizeof(u32);
+	auto page = ppu_web_dispatch_page_for(addr, true);
+	if (const auto function = page->hooks[index].load(std::memory_order_acquire))
+	{
+		return function;
+	}
+
+	const u64 cached = page->decoded[index].load(std::memory_order_acquire);
+	if (static_cast<u32>(cached >> 32) == opcode && static_cast<u32>(cached))
+	{
+		return reinterpret_cast<ppu_intrp_func_t>(static_cast<uptr>(static_cast<u32>(cached)));
+	}
+
+	const auto function = g_fxo->get<ppu_interpreter_rt>().decode(opcode);
+#ifdef __wasm32__
+	static_assert(sizeof(function) <= sizeof(u32));
+	page->decoded[index].store(u64{opcode} << 32 | static_cast<u32>(reinterpret_cast<uptr>(function)), std::memory_order_release);
+#else
+	const uptr fn_bits = reinterpret_cast<uptr>(function);
+	if (fn_bits <= u32{umax})
+	{
+		page->decoded[index].store(u64{opcode} << 32 | static_cast<u32>(fn_bits), std::memory_order_release);
+	}
+#endif
+	return function;
+}
+
+static inline ppu_intrp_func_t ppu_read(u32 addr)
+{
+	return ppu_read(addr, vm::read32(addr));
+}
+
+static inline void ppu_write(u32 addr, ppu_intrp_func_t function)
+{
+	auto page = ppu_web_dispatch_page_for(addr, function != nullptr);
+	if (page)
+	{
+		const u32 index = (addr & 0xffff) / sizeof(u32);
+		page->decoded[index].store(0, std::memory_order_release);
+		if (function)
+		{
+			// An explicit hook takes the address away from compiled code
+			page->aot[index].store(0, std::memory_order_release);
+			page->jit[index].store(0, std::memory_order_release);
+		}
+		page->hooks[index].store(function, std::memory_order_release);
+	}
+}
+
+// Compiled PPU blocks in the browser's wasm function table (same 7-argument signature as the LLVM translator's functions)
+using ppu_web_aot_func_t = void (*)(void* exec, ppu_thread* thread, u64 seg0, void* base, u64 r0, u64 r1, u64 r2);
+
+atomic_t<u64> g_ppu_web_aot_dispatch_count{0};
+atomic_t<u64> g_ppu_web_hle_hook_count{0};
+struct alignas(64) ppu_web_hle_call_counter
+{
+	std::atomic<u64> value{0};
+};
+static std::array<ppu_web_hle_call_counter, 64> g_ppu_web_direct_hle_calls{};
+
+u64 ppu_web_direct_hle_call_count()
+{
+	u64 total = 0;
+	for (const auto& counter : g_ppu_web_direct_hle_calls)
+		total += counter.value.load(std::memory_order_relaxed);
+	return total;
+}
+std::atomic<u64> g_ppu_web_unregistered_hle_calls{0};
+std::atomic<u64> g_ppu_web_firmware_hle_call_count{0};
+
+// Diagnostic only. Count the actual post-resolution route, including cache
+// hits. A NID can be shared by several modules, so keep the selected route.
+namespace
+{
+	struct import_sample
+	{
+		std::atomic<u64> key{0};
+		std::atomic<u64> hle{0}, guest{0}, transfers{0};
+	};
+
+	std::array<import_sample, 2048> import_samples{};
+	std::atomic<bool> profile_imports{false};
+	std::atomic<u64> dropped_imports{0};
+
+	import_sample* sample_import(u32 nid, u32 route = 0)
+	{
+		const u64 sample_key = (u64{route} << 32) | nid;
+		for (u32 probe = 0; probe < import_samples.size(); ++probe)
+		{
+			auto& slot = import_samples[(nid + (route >> 2) + probe) % import_samples.size()];
+			u64 key = slot.key.load(std::memory_order_relaxed);
+			if ((!key && slot.key.compare_exchange_strong(key, sample_key, std::memory_order_relaxed)) || key == sample_key)
+				return &slot;
+		}
+		dropped_imports.fetch_add(1, std::memory_order_relaxed);
+		return nullptr;
+	}
+}
+
+void ppu_web_profile_imports_enable()
+{
+	profile_imports.store(true, std::memory_order_relaxed);
+}
+
+void ppu_web_append_import_profile(std::string& report)
+{
+	struct provider_info
+	{
+		const ppu_static_module* module = nullptr;
+		u32 nid = 0;
+	};
+
+	std::vector<provider_info> providers(ppu_function_manager::get().size());
+	for (const auto& [name, module] : ppu_module_manager::get())
+	{
+		if (!module)
+			continue;
+		for (const auto& [nid, function] : module->functions)
+		{
+			if (function.index < providers.size())
+				providers[function.index] = {module, nid};
+		}
+	}
+
+	fmt::append(report, R"(,"importProfile":{"dropped":%u,"calls":[)", dropped_imports.load());
+	bool first = true;
+	for (const auto& slot : import_samples)
+	{
+		if (const u64 key = slot.key.load(std::memory_order_relaxed))
+		{
+			const u32 route = static_cast<u32>(key >> 32);
+			fmt::append(report, R"(%s{"fnid":%u,"hle":%u,"guest":%u,"transfers":%u)",
+				first ? "" : ",", static_cast<u32>(key), slot.hle.load(), slot.guest.load(), slot.transfers.load());
+			if (route & 0x80000000u)
+			{
+				const u32 index = route & 0x7fffffffu;
+				if (index < providers.size() && providers[index].module)
+				{
+					const auto& provider = providers[index];
+					fmt::append(report, R"(,"provider":{"module":"%s","fnid":%u})", provider.module->name, provider.nid);
+				}
+			}
+			else if (route)
+			{
+				fmt::append(report, R"(,"guestTarget":%u)", route << 2);
+			}
+			report += '}';
+			first = false;
+		}
+	}
+	report += "]}";
+}
+static atomic_t<bool> g_ppu_web_batched_diagnostics{true};
+static atomic_t<bool> g_ppu_web_boundary_history{false};
+static std::mutex g_ppu_web_instance_spans_mutex;
+static atomic_t<u32> g_ppu_web_instance_spans_generation{0};
+static std::vector<ppu_wasm_dispatch_context> g_ppu_web_instance_spans;
+
+enum class ppu_web_boundary_kind : u8
+{
+	compiled,
+	hook_enter,
+	hook_return,
+	direct_enter,
+	direct_return,
+	fast_call,
+	fast_return,
+};
+
+struct ppu_web_boundary_entry
+{
+	u64 sequence = 0;
+	u32 kind = 0;
+	u32 id = 0;
+	u32 pc = 0;
+	u32 aot_index = 0;
+	u32 target = 0;
+	u32 fnid = 0;
+	u32 cia = 0;
+	u32 lr = 0;
+	u32 r1 = 0;
+	u32 r29 = 0;
+	u32 ctr = 0;
+	u32 r0 = 0;
+	u32 r2 = 0;
+	u32 r3 = 0;
+	u32 r4 = 0;
+	u32 r5 = 0;
+	u32 r11 = 0;
+	u32 r12 = 0;
+	u32 expected = 0;
+	u32 actual = 0;
+	u32 state = 0;
+};
+
+thread_local std::array<ppu_web_boundary_entry, 32> tl_ppu_web_boundaries{};
+thread_local u64 tl_ppu_web_boundary_sequence = 0;
+thread_local u32 tl_ppu_web_watch_value = 0;
+thread_local bool tl_ppu_web_watch_initialized = false;
+
+struct ppu_web_direct_hle_trace_t
+{
+	u32 target = 0;
+	u32 fnid = 0;
+	u32 lr = 0;
+	u32 cia = 0;
+	u64 frame_lr = 0;
+	u64 r2_before = 0;
+	u64 r1_before = 0;
+	u64 r3_before = 0;
+	u64 r4_before = 0;
+	u64 r29_before = 0;
+	u64 r30_before = 0;
+	u64 r31_before = 0;
+	u64 toc_slot_before = 0;
+	u64 r2_after = 0;
+	u64 r1_after = 0;
+	u64 r29_after = 0;
+	u64 r30_after = 0;
+	u64 r31_after = 0;
+	u64 toc_slot_after = 0;
+};
+
+thread_local ppu_web_direct_hle_trace_t tl_ppu_web_direct_hle_trace{};
+
+void ppu_web_record_boundary(const ppu_thread& ppu, ppu_web_boundary_kind kind, u32 pc, u32 aot_index = 0,
+	u32 target = 0, u32 fnid = 0, u32 expected = 0, u32 actual = 0)
+{
+	const u64 sequence = ++tl_ppu_web_boundary_sequence;
+	if (const u32 publish_pc = g_ppu_web_descriptor_publish_pc.load(); publish_pc && publish_pc == pc) [[unlikely]]
+	{
+		const u32 reg = g_ppu_web_descriptor_publish_register.load();
+		const u32 offset = g_ppu_web_descriptor_publish_offset.load();
+		const u32 source_stack_offset = g_ppu_web_descriptor_source_stack_offset.load();
+		const u32 source_slot = source_stack_offset == umax ? 0 : static_cast<u32>(ppu.gpr[1]) + source_stack_offset;
+		spu_web_record_descriptor_publish(static_cast<u32>(ppu.gpr[reg]) + offset, pc, ppu.id, source_slot, offset);
+	}
+	if (const u32 watch = g_ppu_web_watch_address; watch && vm::check_addr<4>(watch))
+	{
+		const u32 value = vm::read32(watch);
+		if (!tl_ppu_web_watch_initialized || value != tl_ppu_web_watch_value)
+		{
+			std::fprintf(stderr,
+				"RPCS3 Web PPU boundary watch: seq=%llu address=0x%08x old=%s0x%08x value=0x%08x kind=%u pc=0x%08x aot=%u target=0x%08x fnid=0x%08x id=0x%x lr=0x%08x r3=0x%08x r11=0x%08x r12=0x%08x\n",
+				static_cast<unsigned long long>(sequence), watch,
+				tl_ppu_web_watch_initialized ? "" : "uninitialized:", tl_ppu_web_watch_value, value,
+				static_cast<u32>(kind), pc, aot_index, target, fnid, ppu.id, static_cast<u32>(ppu.lr),
+				static_cast<u32>(ppu.gpr[3]), static_cast<u32>(ppu.gpr[11]), static_cast<u32>(ppu.gpr[12]));
+			tl_ppu_web_watch_value = value;
+			tl_ppu_web_watch_initialized = true;
+		}
+	}
+	auto& entry = tl_ppu_web_boundaries[sequence & 31u];
+	entry = {
+		.sequence = sequence,
+		.kind = static_cast<u32>(kind),
+		.id = ppu.id,
+		.pc = pc,
+		.aot_index = aot_index,
+		.target = target,
+		.fnid = fnid,
+		.cia = ppu.cia,
+		.lr = static_cast<u32>(ppu.lr),
+		.r1 = static_cast<u32>(ppu.gpr[1]),
+		.r29 = static_cast<u32>(ppu.gpr[29]),
+		.ctr = static_cast<u32>(ppu.ctr),
+		.r0 = static_cast<u32>(ppu.gpr[0]),
+		.r2 = static_cast<u32>(ppu.gpr[2]),
+		.r3 = static_cast<u32>(ppu.gpr[3]),
+		.r4 = static_cast<u32>(ppu.gpr[4]),
+		.r5 = static_cast<u32>(ppu.gpr[5]),
+		.r11 = static_cast<u32>(ppu.gpr[11]),
+		.r12 = static_cast<u32>(ppu.gpr[12]),
+		.expected = expected,
+		.actual = actual,
+		.state = static_cast<u32>(ppu.state.load()),
+	};
+}
+
+static void ppu_web_record_dispatch_state(ppu_thread& ppu, u32 kind, u32 source, u32 target, u32 index)
+{
+	ppu.web_dispatch_prev_source = ppu.web_dispatch_source;
+	ppu.web_dispatch_prev_target = ppu.web_dispatch_target;
+	ppu.web_dispatch_prev_index = ppu.web_dispatch_index;
+	ppu.web_dispatch_prev_r0 = ppu.web_dispatch_r0;
+	ppu.web_dispatch_prev_r1 = ppu.web_dispatch_r1;
+	ppu.web_dispatch_prev_r2 = ppu.web_dispatch_r2;
+	ppu.web_dispatch_prev_lr = ppu.web_dispatch_lr;
+	ppu.web_dispatch_prev_kind = ppu.web_dispatch_kind;
+	ppu.web_dispatch_prev_r3 = ppu.web_dispatch_r3;
+	ppu.web_dispatch_prev_r4 = ppu.web_dispatch_r4;
+	ppu.web_dispatch_prev_r11 = ppu.web_dispatch_r11;
+	ppu.web_dispatch_prev_r12 = ppu.web_dispatch_r12;
+	ppu.web_dispatch_prev_r2_full = ppu.web_dispatch_r2_full;
+	ppu.web_dispatch_source = source;
+	ppu.web_dispatch_target = target;
+	ppu.web_dispatch_index = index;
+	ppu.web_dispatch_r0 = static_cast<u32>(ppu.gpr[0]);
+	ppu.web_dispatch_r1 = static_cast<u32>(ppu.gpr[1]);
+	ppu.web_dispatch_r2 = static_cast<u32>(ppu.gpr[2]);
+	ppu.web_dispatch_lr = static_cast<u32>(ppu.lr);
+	ppu.web_dispatch_kind = kind;
+	ppu.web_dispatch_r3 = static_cast<u32>(ppu.gpr[3]);
+	ppu.web_dispatch_r4 = static_cast<u32>(ppu.gpr[4]);
+	ppu.web_dispatch_r11 = static_cast<u32>(ppu.gpr[11]);
+	ppu.web_dispatch_r12 = static_cast<u32>(ppu.gpr[12]);
+	ppu.web_dispatch_r2_full = ppu.gpr[2];
+}
+
+void ppu_web_register_instance_span(u32 begin, u32 end)
+{
+	ensure(begin < end);
+	std::lock_guard lock(g_ppu_web_instance_spans_mutex);
+	const auto pos = std::lower_bound(g_ppu_web_instance_spans.begin(), g_ppu_web_instance_spans.end(), begin,
+		[](const ppu_wasm_dispatch_context& span, u32 b) { return span.table_begin < b; });
+	g_ppu_web_instance_spans.insert(pos, {begin, end});
+	g_ppu_web_instance_spans_generation++;
+}
+
+static ppu_wasm_dispatch_context ppu_web_instance_span(u32 index)
+{
+	struct cached_span
+	{
+		u32 first = 1;
+		u32 last = 0;
+		ppu_wasm_dispatch_context context{};
+	};
+	thread_local std::array<cached_span, 4> recent{};
+	thread_local u32 next = 0;
+	thread_local u32 generation = umax;
+
+	const u32 current_generation = g_ppu_web_instance_spans_generation.load();
+	if (generation != current_generation) [[unlikely]]
+	{
+		recent = {};
+		next = 0;
+		generation = current_generation;
+	}
+	for (const auto& cached : recent)
+	{
+		if (index >= cached.first && index <= cached.last)
+			return cached.context;
+	}
+
+	std::lock_guard lock(g_ppu_web_instance_spans_mutex);
+	const auto found = std::upper_bound(g_ppu_web_instance_spans.begin(), g_ppu_web_instance_spans.end(), index,
+		[](u32 slot, const ppu_wasm_dispatch_context& span) { return slot < span.table_begin; });
+	const u32 last = found == g_ppu_web_instance_spans.end() ? static_cast<u32>(umax) : found->table_begin - 1;
+	auto& cached = recent[next++ % recent.size()];
+	if (found != g_ppu_web_instance_spans.begin())
+	{
+		const auto& span = *std::prev(found);
+		if (span.contains(index))
+		{
+			cached = {span.table_begin, std::min(last, span.table_end - 1), span};
+			return span;
+		}
+		cached = {span.table_end, last, {}};
+	}
+	else
+	{
+		cached = {0, last, {}};
+	}
+	return {};
+}
+
+
+void ppu_web_batched_diagnostics_enable(bool enabled)
+{
+	g_ppu_web_batched_diagnostics = enabled;
+}
+
+void ppu_web_boundary_history_enable(bool enabled)
+{
+	g_ppu_web_boundary_history = enabled;
+}
+
+// Execution-local diagnostics: shared counters describe progress, never drive execution.
+// Publish at most once per 256 dispatcher entries and flush on normal or exceptional exit.
+class ppu_web_execution_counters;
+static thread_local ppu_web_execution_counters* tl_ppu_web_counters = nullptr;
+
+class ppu_web_execution_counters
+{
+	const bool batched = g_ppu_web_batched_diagnostics.load();
+	const u32 thread_id;
+	ppu_web_execution_counters* const previous = tl_ppu_web_counters;
+	u32 entries = 0;
+	u32 interpreted = 0;
+	u32 compiled = 0;
+	u32 hle = 0;
+	u32 direct_hle = 0;
+	u32 firmware_hle = 0;
+	u32 last_pc = 0;
+
+public:
+	explicit ppu_web_execution_counters(u32 id) : thread_id(id)
+	{
+		tl_ppu_web_counters = batched ? this : nullptr;
+	}
+
+	~ppu_web_execution_counters()
+	{
+		flush();
+		tl_ppu_web_counters = previous;
+	}
+
+	void flush()
+	{
+		if (interpreted) g_ppu_web_instruction_count += std::exchange(interpreted, 0);
+		if (compiled) g_ppu_web_aot_dispatch_count += std::exchange(compiled, 0);
+		if (hle) g_ppu_web_hle_hook_count += std::exchange(hle, 0);
+		if (direct_hle) flush_direct_hle();
+		if (firmware_hle) g_ppu_web_firmware_hle_call_count.fetch_add(std::exchange(firmware_hle, 0), std::memory_order_relaxed);
+		if (entries) g_ppu_web_last_pc = last_pc;
+		entries = 0;
+	}
+
+	void enter(u32 pc)
+	{
+		if (entries == 256) flush();
+		last_pc = pc;
+		++entries;
+		if (!batched) g_ppu_web_last_pc = pc;
+	}
+
+	void compiled_entry()
+	{
+		if (batched) ++compiled;
+		else g_ppu_web_aot_dispatch_count++;
+	}
+
+	void hle_entry()
+	{
+		if (batched) ++hle;
+		else g_ppu_web_hle_hook_count++;
+	}
+
+	void interpreted_entry() { ++interpreted; }
+
+	bool firmware_hle_entry()
+	{
+		if (!batched) return false;
+		++firmware_hle;
+		return true;
+	}
+
+	bool direct_hle_entry(u32 id)
+	{
+		if (id != thread_id) return false;
+		if (++direct_hle == 256) flush_direct_hle();
+		return true;
+	}
+
+private:
+	void flush_direct_hle()
+	{
+		g_ppu_web_direct_hle_calls[thread_id % g_ppu_web_direct_hle_calls.size()].value.fetch_add(
+			std::exchange(direct_hle, 0), std::memory_order_relaxed);
+	}
+};
+
+
+// Diagnostic: which compiled blocks a run actually enters. A title's bundle holds every block the
+// analyser found, and every worker running a PPU thread has to hold all of them in its function
+// table, so knowing how many are ever entered says what a bundle built from a profile would cost.
+static std::array<atomic_t<u64>, (1u << 20) / 64> g_ppu_web_block_used{};
+static atomic_t<u64> g_ppu_web_block_used_count{0};
+static atomic_t<u32> g_ppu_web_block_base{0};
+static atomic_t<bool> g_ppu_web_profile_blocks{false};
+
+extern void ppu_web_profile_blocks(bool enabled)
+{
+	g_ppu_web_profile_blocks = enabled;
+}
+
+extern void ppu_web_set_block_base(u32 base)
+{
+	g_ppu_web_block_base = base;
+}
+
+extern u64 ppu_web_blocks_used()
+{
+	return g_ppu_web_block_used_count.load();
+}
+
+// Guest addresses entered, one bit per instruction slot over the first 32 MB, which covers a
+// title's code segments. Reported by rpcs3_web_ppu_used_blocks so a bundle can be built from a
+// profile instead of from everything the analyser found.
+static constexpr u32 ppu_web_used_span = 32u << 20;
+static std::array<atomic_t<u64>, ppu_web_used_span / 4 / 64> g_ppu_web_address_used{};
+
+// The entered addresses themselves, which are a small fraction of the span the bitmap covers
+extern u32 ppu_web_copy_used(u32* out, u32 max)
+{
+	u32 count = 0;
+
+	for (u32 word = 0; word < g_ppu_web_address_used.size(); word++)
+	{
+		u64 bits = g_ppu_web_address_used[word].load();
+
+		while (bits)
+		{
+			const u32 bit = std::countr_zero(bits);
+			bits &= bits - 1;
+
+			if (count < max) out[count] = ((word * 64) + bit) * 4;
+			count++;
+		}
+	}
+
+	return count;
+}
+
+static inline void ppu_web_note_block(u32 index, u32 address)
+{
+	const u32 slot = index - g_ppu_web_block_base.raw();
+
+	if (slot < (1u << 20))
+	{
+		auto& word = g_ppu_web_block_used[slot / 64];
+		const u64 bit = 1ull << (slot % 64);
+		if (word.raw() & bit) [[likely]]
+		{
+			return;
+		}
+		if (!(word.fetch_or(bit) & bit))
+		{
+			g_ppu_web_block_used_count++;
+		}
+	}
+
+	if (address < ppu_web_used_span)
+	{
+		auto& word = g_ppu_web_address_used[(address / 4) / 64];
+		const u64 bit = 1ull << ((address / 4) % 64);
+		if (!(word.raw() & bit)) word |= bit;
+	}
+}
+
+static inline u32 ppu_web_aot_lookup(u32 addr)
+{
+	const auto page = ppu_web_dispatch_page_for(addr, false);
+	if (!page)
+	{
+		return 0;
+	}
+
+	const u32 index = (addr & 0xffff) / sizeof(u32);
+	if (page->hooks[index].load(std::memory_order_acquire))
+	{
+		return 0;
+	}
+
+	return page->aot[index].load(std::memory_order_acquire);
+}
+
+// A tier slot with this bit set is not a table index: it counts the times the interpreter entered a
+// block the analyser found and the tier has not compiled yet, and carries the queued marker once the
+// tier has taken it. Table indices are far below the bit, so one slot carries both.
+static constexpr u32 ppu_web_jit_tag = 0x8000'0000;
+static constexpr u32 ppu_web_jit_queued = 0x4000'0000;
+
+u32 g_ppu_web_jit_threshold = 1;
+
+// A block this worker's table does not hold yet stays on the interpreter, which is silent otherwise
+atomic_t<u32> g_ppu_web_jit_unplaced{0};
+atomic_t<u32> g_ppu_web_jit_syncs{0};
+
+extern bool ppu_web_jit_enqueue(u32 addr);
+extern u32 ppu_web_jit_enabled();
+
+// The block starts the analyser found, marked so the interpreter can count its entries
+extern void ppu_web_jit_mark_entry(u32 addr)
+{
+	const auto page = ppu_web_dispatch_page_for(addr, true);
+	const u32 index = (addr & 0xffff) / sizeof(u32);
+
+	if (page->hooks[index].load(std::memory_order_acquire) || page->aot[index].load(std::memory_order_acquire))
+	{
+		// A hook owns the address, or a bundle already carries the block
+		return;
+	}
+
+	u32 expected = 0;
+	page->jit[index].compare_exchange_strong(expected, ppu_web_jit_tag, std::memory_order_release, std::memory_order_relaxed);
+}
+
+// The tier's answer for a block; a hooked address, and one a bundle already carries, keep theirs
+extern void ppu_web_jit_publish(u32 addr, u32 table_index)
+{
+	const auto page = ppu_web_dispatch_page_for(addr, true);
+	const u32 index = (addr & 0xffff) / sizeof(u32);
+
+	if (page->hooks[index].load(std::memory_order_acquire) || page->aot[index].load(std::memory_order_acquire))
+	{
+		return;
+	}
+
+	page->jit[index].store(table_index, std::memory_order_release);
+}
+
+// Interpreter: an uncompiled block start was entered
+static NEVER_INLINE void ppu_web_jit_note(ppu_web_dispatch_page* page, u32 index, u32 addr, u32 slot)
+{
+	if (slot == (ppu_web_jit_tag | ppu_web_jit_queued))
+	{
+		return;
+	}
+
+	const u32 count = (slot & ~(ppu_web_jit_tag | ppu_web_jit_queued)) + 1;
+
+	if (count >= g_ppu_web_jit_threshold)
+	{
+		u32 expected = slot;
+		if (page->jit[index].compare_exchange_strong(expected, ppu_web_jit_tag | ppu_web_jit_queued, std::memory_order_release, std::memory_order_relaxed))
+		{
+			// A refused block starts its count again rather than resting one short of the threshold:
+			// it stays eligible while it is hot, without offering itself on every entry to a queue
+			// that is full.
+			if (!ppu_web_jit_enqueue(addr))
+			{
+				page->jit[index].store(ppu_web_jit_tag, std::memory_order_relaxed);
+			}
+		}
+
+		return;
+	}
+
+	page->jit[index].store(ppu_web_jit_tag | count, std::memory_order_relaxed);
+}
+
+static atomic_t<u32> g_ppu_web_aot_registered_count{0};
+
+extern u32 ppu_web_aot_blocks()
+{
+	return g_ppu_web_aot_registered_count.load();
+}
+
+#ifdef RPCS3_STATIC_TITLE_LINK
+extern "C" u32 rpcs3_web_lookup_static_title_fn(u32 addr);
+#endif
+// (guest address, table index) pairs; hooked addresses stay with the hook
+extern void ppu_web_aot_register(const u32* pairs, u32 count)
+{
+	g_ppu_web_aot_registered_count += count;
+	for (u32 i = 0; i < count; i++)
+	{
+		const u32 addr = pairs[i * 2];
+		const u32 table_index = pairs[i * 2 + 1];
+		const auto page = ppu_web_dispatch_page_for(addr, true);
+		const u32 index = (addr & 0xffff) / sizeof(u32);
+		if (page->hooks[index].load(std::memory_order_acquire))
+		{
+			continue;
+		}
+
+		page->aot[index].store(table_index, std::memory_order_release);
+	}
+}
+
+extern void* ppu_web_aot_exec_base()
+{
+	return s_ppu_web_dispatch_dir.pages.data();
+}
+
+extern void ppu_web_set_page_seg0(u32 page_idx, u32 seg0)
+{
+	if (page_idx < 0x10000u)
+	{
+		s_ppu_web_dispatch_dir.page_seg0[page_idx].store(seg0, std::memory_order_release);
+	}
+}
+
+extern void ppu_web_clear_prx_range(u32 addr, u32 size)
+{
+	if (!size)
+	{
+		return;
+	}
+	const u32 end = addr + size;
+	for (u32 p = (addr >> 16), last_p = ((end - 1) >> 16); p <= last_p && p < 0x10000u; ++p)
+	{
+		s_ppu_web_dispatch_dir.page_seg0[p].store(0, std::memory_order_release);
+		if (auto* page = s_ppu_web_dispatch_dir.pages[p].load(std::memory_order_acquire))
+		{
+			const u32 page_start = std::max<u32>(addr, p << 16);
+			const u32 page_end = std::min<u32>(end, (p + 1u) << 16);
+			for (u32 a = page_start; a < page_end; a += 4)
+			{
+				const u32 slot = (a & 0xffffu) >> 2;
+				page->aot[slot].store(0, std::memory_order_release);
+				page->jit[slot].store(0, std::memory_order_release);
+				page->decoded[slot].store(0, std::memory_order_release);
+			}
+		}
+	}
+}
+
+extern u32 ppu_web_aot_registered(u32 addr)
+{
+	return ppu_web_aot_lookup(addr);
+}
+#else
 static inline ppu_intrp_func_t ppu_read(u32 addr)
 {
 	return read_from_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(addr));
 }
+
+static inline void ppu_write(u32 addr, ppu_intrp_func_t function)
+{
+	write_to_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(addr), function);
+}
+#endif
 
 // Get interpreter cache value
 static ppu_intrp_func_t ppu_cache(u32 addr)
@@ -501,11 +1374,131 @@ static ppu_intrp_func ppu_ret = {[](ppu_thread& ppu, ppu_opcode_t, be_t<u32>* th
 	return;
 }};
 
+#ifdef RPCS3_WEB
+u32 ppu_web_interpreter_step(ppu_thread& ppu)
+{
+	if (!vm::check_addr<4>(ppu.cia, vm::page_executable))
+	{
+		return ppu.cia;
+	}
+
+	const u32 pc = ppu.cia;
+	const auto op = vm::_ptr<u32>(pc);
+	const u32 opcode = *op;
+	ppu_read(pc, opcode)(ppu, {opcode}, op, &ppu_ret);
+	return ppu.cia;
+}
+
+extern u32 ppu_web_direct_hle_bridge(ppu_thread& ppu, const void* base_ptr)
+{
+	static thread_local u32 tl_bridge_calls = 0;
+	static thread_local u32 tl_bridge_interpreted = 0;
+	static thread_local u32 tl_bridge_compiled = 0;
+	static thread_local u32 tl_bridge_hle = 0;
+
+	const u32 calls = ++tl_bridge_calls;
+	if ((calls & 255u) == 0) [[unlikely]]
+	{
+		if (tl_bridge_interpreted) g_ppu_web_instruction_count += std::exchange(tl_bridge_interpreted, 0);
+		if (tl_bridge_compiled) g_ppu_web_aot_dispatch_count += std::exchange(tl_bridge_compiled, 0);
+		if (tl_bridge_hle) g_ppu_web_hle_hook_count += std::exchange(tl_bridge_hle, 0);
+		g_ppu_web_last_pc = ppu.cia;
+	}
+
+	if (ppu.state.load() || !base_ptr || ((calls & 1023u) == 0)) [[unlikely]]
+	{
+		return 0;
+	}
+
+	const auto* web_context = static_cast<const ppu_wasm_dispatch_context*>(base_ptr);
+	u32 cached_page_idx = 0xffff'ffffu;
+	ppu_web_dispatch_page* cached_page = nullptr;
+
+	for (u32 step = 0; step < 64; ++step)
+	{
+		const u32 pc = ppu.cia;
+		if (!pc) [[unlikely]]
+		{
+			return 0;
+		}
+
+		const u32 page_idx = pc >> 16;
+		if (page_idx != cached_page_idx || !cached_page)
+		{
+			cached_page_idx = page_idx;
+			cached_page = ppu_web_dispatch_page_for(pc, false);
+			if (!cached_page) [[unlikely]]
+			{
+				return 0;
+			}
+		}
+
+		const u32 slot = (pc & 0xffff) / sizeof(u32);
+		if (const auto hook = cached_page->hooks[slot].load(std::memory_order_acquire))
+		{
+			const auto op = vm::_ptr<u32>(pc);
+			const u32 opcode = *op;
+			ppu_web_record_dispatch_state(ppu, 5, pc, pc, 0);
+			ppu_web_record_boundary(ppu, ppu_web_boundary_kind::hook_enter, pc);
+			hook(ppu, {opcode}, op, &ppu_ret);
+			ppu_web_record_boundary(ppu, ppu_web_boundary_kind::hook_return, pc, 0, 0, 0, pc, ppu.cia);
+			++tl_bridge_hle;
+			if (ppu.state.load()) [[unlikely]]
+			{
+				return 0;
+			}
+			continue;
+		}
+
+		u32 aot_index = cached_page->aot[slot].load(std::memory_order_acquire);
+		if (!aot_index)
+		{
+			const u32 jit_val = cached_page->jit[slot].load(std::memory_order_acquire);
+			if (jit_val && !(jit_val & ppu_web_jit_tag))
+			{
+				aot_index = jit_val;
+			}
+		}
+		if (aot_index)
+		{
+			if (web_context->contains(aot_index))
+			{
+				++tl_bridge_compiled;
+				return aot_index;
+			}
+			return 0;
+		}
+
+		if (!vm::check_addr<4>(pc, vm::page_executable)) [[unlikely]]
+		{
+			return 0;
+		}
+
+		if (ppu_web_codegen_fail_closed())
+		{
+			fmt::throw_exception("PPU AOT fail-closed: no compiled bridge target for guest PC 0x%08x", pc);
+		}
+
+		const auto op = vm::_ptr<u32>(pc);
+		const u32 opcode = *op;
+		const auto fn = ppu_read(pc, opcode);
+		fn(ppu, {opcode}, op, &ppu_ret);
+		++tl_bridge_interpreted;
+		if (ppu.state.load()) [[unlikely]]
+		{
+			return 0;
+		}
+	}
+
+	return 0;
+}
+#endif
+
 static void ppu_fallback(ppu_thread& ppu, ppu_opcode_t op, be_t<u32>* this_op, ppu_intrp_func* next_fn)
 {
 	const auto _pc = vm::get_addr(this_op);
 	const auto _fn = ppu_cache(_pc);
-	write_to_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(_pc), _fn);
+	ppu_write(_pc, _fn);
 	return _fn(ppu, op, this_op, next_fn);
 }
 
@@ -513,6 +1506,12 @@ static void ppu_fallback(ppu_thread& ppu, ppu_opcode_t op, be_t<u32>* this_op, p
 void ppu_recompiler_fallback(ppu_thread& ppu)
 {
 	perf_meter<"PPUFALL1"_u64> perf0;
+
+	const ppu_codegen_policy policy = make_ppu_codegen_policy(ppu_backend_kind::jit, ppu_target_kind::native);
+	if (policy.fail_closed)
+	{
+		fmt::throw_exception("PPU AOT fail-closed: unregistered native PPU target at 0x%08x (LR=0x%08x)", ppu.cia, static_cast<u32>(ppu.lr));
+	}
 
 	if (g_cfg.core.ppu_debug)
 	{
@@ -774,6 +1773,12 @@ extern void ppu_register_range(u32 addr, u32 size)
 	size = utils::align(size + addr % 0x10000, 0x10000);
 	addr &= -0x10000;
 
+#if defined(RPCS3_WEB_INTERPRETER_ONLY)
+	// Browser dispatch decodes directly from guest memory. There is no 8-GiB
+	// host function-pointer alias and no relocation-segment mirror to commit.
+	ensure(vm::page_protect(addr, size, 0, vm::page_executable));
+	return;
+#else
 	// Register executable range at
 	utils::memory_commit(ppu_ptr(addr), u64{size} * 2, utils::protection::rw);
 	ensure(vm::page_protect(addr, size, 0, vm::page_executable));
@@ -805,6 +1810,7 @@ extern void ppu_register_range(u32 addr, u32 size)
 		addr += 4;
 		size -= 4;
 	}
+#endif
 }
 
 static void ppu_far_jump(ppu_thread&, ppu_opcode_t, be_t<u32>*, ppu_intrp_func*);
@@ -814,7 +1820,7 @@ extern void ppu_register_function_at(u32 addr, u32 size, ppu_intrp_func_t ptr = 
 	// Initialize specific function
 	if (ptr)
 	{
-		write_to_ptr_unsafe<uptr>(ppu_ptr(addr), std::bit_cast<uptr>(ptr));
+		ppu_write(addr, ptr);
 		return;
 	}
 
@@ -833,6 +1839,12 @@ extern void ppu_register_function_at(u32 addr, u32 size, ppu_intrp_func_t ptr = 
 		return;
 	}
 
+#if defined(RPCS3_WEB_INTERPRETER_ONLY)
+	// Ordinary browser dispatch uses an opcode-validated cache. Preserve only
+	// explicit function hooks here; guest writes invalidate cached decoding by
+	// changing the opcode observed on the next dispatch.
+	return;
+#else
 	size = utils::align<u32>(size + addr % 4, 4);
 	addr &= -4;
 
@@ -841,12 +1853,13 @@ extern void ppu_register_function_at(u32 addr, u32 size, ppu_intrp_func_t ptr = 
 	{
 		if (auto old = ppu_read(addr); old != ppu_break && old != ppu_far_jump)
 		{
-			write_to_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(addr), ppu_cache(addr));
+			ppu_write(addr, ppu_cache(addr));
 		}
 
 		addr += 4;
 		size -= 4;
 	}
+#endif
 }
 
 extern void ppu_register_function_at(u32 addr, u32 size, u64 ptr)
@@ -875,6 +1888,8 @@ static const bool s_init_return_far_jump_func = []
 	REG_HIDDEN_FUNC_PURE(ppu_return_from_far_jump);
 	return true;
 }();
+
+atomic_t<u32> g_ppu_far_jump_generation{1};
 
 struct ppu_far_jumps_t
 {
@@ -939,13 +1954,16 @@ struct ppu_far_jumps_t
 
 	std::map<u32, all_info_t> vals;
 	std::pair<u32, u32> vals_range{0, 0};
+#if !defined(RPCS3_WEB_INTERPRETER_ONLY)
 	::jit_runtime rt;
+#endif
 
 	mutable shared_mutex mutex;
 
 	void add_value(u32 addr, all_info_t info)
 	{
 		vals.insert_or_assign(addr, std::move(info));
+		g_ppu_far_jump_generation.fetch_add(1);
 
 		if (vals.size() == 1)
 		{
@@ -957,6 +1975,33 @@ struct ppu_far_jumps_t
 			vals_range.first = std::min<u32>(vals_range.first, addr);
 			vals_range.second = std::max<u32>(vals_range.second, addr);
 		}
+	}
+
+	bool resolve_entry(u32 pc, u32& out_target, bool& out_link, bool& out_from_opd) const
+	{
+		if (vals_range.first > pc || vals_range.second < pc)
+		{
+			return false;
+		}
+
+		reader_lock lock(mutex);
+
+		const auto it = vals.find(pc);
+		if (it == vals.end())
+		{
+			return false;
+		}
+
+		const all_info_t& info = it->second;
+		u32 direct_target = info.target;
+		if (!info.module_name.empty())
+		{
+			direct_target = ppu_get_exported_func_addr(direct_target, info.module_name);
+		}
+		out_target = direct_target;
+		out_link = info.link;
+		out_from_opd = info.with_toc;
+		return true;
 	}
 
 	// Get target address, 'ppu' is used in ppu_far_jump in order to modify registers
@@ -1038,6 +2083,9 @@ struct ppu_far_jumps_t
 			return nullptr;
 		}
 
+#if defined(RPCS3_WEB_INTERPRETER_ONLY)
+		it->second.func = &ppu_far_jump;
+#else
 		if (!it->second.func)
 		{
 			it->second.func = build_function_asm<ppu_intrp_func_t>("", [&](native_asm& c, auto& args)
@@ -1064,6 +2112,7 @@ struct ppu_far_jumps_t
 #endif
 			}, &rt);
 		}
+#endif
 
 		return it->second.func;
 	}
@@ -1079,9 +2128,94 @@ u32 ppu_get_far_jump(u32 pc)
 	return g_fxo->get<ppu_far_jumps_t>().get_target(pc);
 }
 
+#if defined(RPCS3_WEB_INTERPRETER_ONLY)
+namespace
+{
+	struct ppu_far_jump_cache_entry_t
+	{
+		u32 pc = umax;
+		u32 generation = 0;
+		u32 target = 0;
+		bool link = false;
+		bool from_opd = false;
+		u32 return_from_far_jump_addr = 0;
+	};
+
+	thread_local std::array<ppu_far_jump_cache_entry_t, 1024> tl_ppu_far_jump_cache{};
+
+	struct ppu_hle_target_cache_entry_t
+	{
+		u32 target_pc = umax;
+		u32 fnid = 0;
+		u32 opd_addr = 0;
+		u32 generation = 0;
+		u32 exec_pc = 0;
+		u32 lle_r2 = 0;
+		u32 opcode = 0;
+		u64 logged_state_abort_key = ~0ull;
+		be_t<u32>* op = nullptr;
+		ppu_intrp_func_t hle_hook = nullptr;
+		bool forced_hle = false;
+		bool allow_transfer = false;
+		bool uses_spurs = false;
+		bool writes_thread_pointer = false;
+		bool logged_unresolved = false;
+		bool logged_return_mismatch = false;
+		bool logged_continuation_mismatch = false;
+	};
+
+	thread_local std::array<ppu_hle_target_cache_entry_t, 2048> tl_ppu_hle_target_cache{};
+}
+#endif
+
 static void ppu_far_jump(ppu_thread& ppu, ppu_opcode_t, be_t<u32>* this_op, ppu_intrp_func*)
 {
+#if defined(RPCS3_WEB_INTERPRETER_ONLY)
+	const u32 pc = vm::get_addr(this_op);
+	const u32 gen = g_ppu_far_jump_generation.load();
+	auto& entry = tl_ppu_far_jump_cache[(pc >> 2) & 1023];
+	if (entry.pc != pc || entry.generation != gen) [[unlikely]]
+	{
+		u32 resolved_target = 0;
+		bool resolved_link = false;
+		bool resolved_from_opd = false;
+		if (!g_fxo->get<ppu_far_jumps_t>().resolve_entry(pc, resolved_target, resolved_link, resolved_from_opd))
+		{
+			fmt::throw_exception("PPU far jump failed! (unregistered pc = 0x%08x)", pc);
+		}
+		entry.pc = pc;
+		entry.generation = gen;
+		entry.target = resolved_target;
+		entry.link = resolved_link;
+		entry.from_opd = resolved_from_opd;
+		entry.return_from_far_jump_addr = resolved_from_opd
+			? g_fxo->get<ppu_function_manager>().func_addr(FIND_FUNC(ppu_return_from_far_jump), true)
+			: 0;
+	}
+
+	u32 cia = entry.target;
+	bool to_link = entry.link;
+	if (entry.from_opd && vm::check_addr<sizeof(ppu_func_opd_t)>(cia)) [[likely]]
+	{
+		const auto& opd = vm::_ref<ppu_func_opd_t>(cia);
+		const u32 opd_addr = opd.addr;
+		const u32 opd_rtoc = opd.rtoc;
+		cia = opd_addr;
+		to_link = false;
+
+		auto& saved_info = ppu.hle_func_calls_with_toc_info.emplace_back();
+		saved_info.cia = pc;
+		saved_info.saved_lr = std::exchange(ppu.lr, entry.return_from_far_jump_addr);
+		saved_info.saved_r2 = std::exchange(ppu.gpr[2], opd_rtoc);
+	}
+
+	if (to_link)
+	{
+		ppu.lr = pc + 4;
+	}
+#else
 	const u32 cia = g_fxo->get<ppu_far_jumps_t>().get_target(vm::get_addr(this_op), &ppu);
+#endif
 
 	if (!vm::check_addr(cia, vm::page_executable))
 	{
@@ -1090,6 +2224,471 @@ static void ppu_far_jump(ppu_thread& ppu, ppu_opcode_t, be_t<u32>* this_op, ppu_
 
 	ppu.cia = cia;
 }
+
+#ifdef RPCS3_WEB
+namespace
+{
+	struct ppu_web_hle_transfer_scope;
+	atomic_t<bool> fiber_context_hle{true};
+	thread_local ppu_web_hle_transfer_scope* current_hle_transfer = nullptr;
+
+	struct ppu_web_hle_transfer_scope
+	{
+		ppu_thread* const thread;
+		ppu_web_hle_transfer_scope* const previous;
+		u32 continuation = 0;
+
+		explicit ppu_web_hle_transfer_scope(ppu_thread* ppu)
+			: thread(ppu), previous(current_hle_transfer)
+		{
+			if (thread || previous)
+				current_hle_transfer = thread ? this : nullptr;
+		}
+
+		~ppu_web_hle_transfer_scope()
+		{
+			if (thread || previous)
+				current_hle_transfer = previous;
+		}
+	};
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_fiber_context_hle(u32 enabled)
+{
+	fiber_context_hle.release(enabled != 0);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_fiber_context_hle_enabled()
+{
+	return fiber_context_hle.load();
+}
+
+bool ppu_web_stage_hle_transfer(ppu_thread& ppu, u32 continuation)
+{
+	if (!current_hle_transfer || current_hle_transfer->thread != &ppu || !continuation ||
+		(continuation & 3) || !vm::check_addr<4>(continuation, vm::page_executable))
+		return false;
+	current_hle_transfer->continuation = continuation;
+	return true;
+}
+
+extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32 return_pc)
+{
+	using namespace fiber_firmware_abi;
+	if (!(target_pc & 0x80000000u) && fnid == call_on_stack_operation) [[unlikely]]
+	{
+		extern bool ppu_web_fiber_call_on_stack(ppu_thread&, u32);
+		if (fiber_context_hle.load() && !ppu.state.load() && ppu_web_fiber_call_on_stack(ppu, target_pc) &&
+			profile_imports.load(std::memory_order_relaxed))
+			if (auto* sample = sample_import(fnid))
+				sample->hle.fetch_add(1, std::memory_order_relaxed);
+		return 0;
+	}
+	if (!(target_pc & 0x80000000u) &&
+		(fnid == context_save_operation || fnid == context_restore_operation)) [[unlikely]]
+	{
+		if (!fiber_context_hle.load() || ppu.state.load())
+			return 0;
+		const u64 aligned = (ppu.gpr[3] + 15) & ~u64{15};
+		saved_context context{};
+		if (!aligned || aligned > (1ull << 32) - sizeof(context))
+			return 0;
+		const auto address = static_cast<u32>(aligned);
+		if (fnid == context_save_operation)
+		{
+			if (!vm::check_addr(address, vm::page_writable, sizeof(context)))
+				return 0;
+			context.save(ppu);
+			// The firmware leaves the reserved slot alone.
+			constexpr u32 after_reserved = offsetof(saved_context, gpr);
+			if (!vm::try_access(address, &context, offsetof(saved_context, reserved), true) ||
+				!vm::try_access(address + after_reserved, reinterpret_cast<u8*>(&context) + after_reserved,
+					sizeof(context) - after_reserved, true))
+				return 0;
+			ppu.gpr[0] = ppu.vrsave;
+			for (u32 i = 0; i < 4; ++i)
+				ppu.gpr[4 + i] = aligned + 464 + 16 * i;
+			ppu.gpr[3] = 0;
+		}
+		else
+		{
+			if (!vm::try_access(address, &context, sizeof(context), false))
+				return 0;
+			const u64 value = ppu.gpr[4];
+			context.restore(ppu);
+			ppu.gpr[0] = 0 - value;
+			for (u32 i = 0; i < 4; ++i)
+				ppu.gpr[5 + i] = aligned + 464 + 16 * i;
+			ppu.gpr[3] = value ? value : 1;
+			ppu.xer.ca = false;
+		}
+		if (profile_imports.load(std::memory_order_relaxed))
+			if (auto* sample = sample_import(fnid))
+				sample->hle.fetch_add(1, std::memory_order_relaxed);
+		ppu.cia = static_cast<u32>(ppu.lr) & ~3u;
+		return ppu.cia;
+	}
+	auto& entry = tl_ppu_hle_target_cache[((target_pc >> 2) ^ (fnid * 2654435761u)) & 2047];
+	const auto state = ppu.state.load();
+	if (!target_pc || state) [[unlikely]]
+	{
+		const u64 key = (u64{target_pc} << 32) | fnid;
+		if (entry.logged_state_abort_key != key)
+		{
+			const u64 saved_r1 = ppu.gpr[1];
+			u64 frame_lr = 0;
+			u32 stack_lr = 0;
+			if (saved_r1 <= u32{umax})
+			{
+				vm::try_access(static_cast<u32>(saved_r1) + 128, &frame_lr, sizeof(frame_lr), false);
+				vm::try_access(static_cast<u32>(saved_r1) + 16, &stack_lr, sizeof(stack_lr), false);
+			}
+			std::fprintf(stderr,
+				"RPCS3 Web PPU direct HLE state abort: target=0x%08x fnid=0x%08x return_pc=0x%08x state=0x%x lr=0x%08x cia=0x%08x r1=0x%08x r2=0x%08x frame_lr=0x%016llx stack_lr=0x%08x\n",
+				target_pc, fnid, return_pc, static_cast<u32>(state), static_cast<u32>(ppu.lr), ppu.cia,
+				static_cast<u32>(saved_r1), static_cast<u32>(ppu.gpr[2]), static_cast<unsigned long long>(std::byteswap(frame_lr)), stack_lr);
+			entry.logged_state_abort_key = key;
+		}
+		return 0;
+	}
+
+	const bool is_faddr = (target_pc & 0x80000000u) != 0;
+	const u32 faddr = target_pc & 0x7fffffffu;
+	const u32 gen = g_ppu_far_jump_generation.load();
+	bool refresh = entry.target_pc != target_pc || entry.fnid != fnid || entry.generation != gen;
+	// A forced SDK binding is selected by module and NID. Guest writes to its
+	// OPD slot cannot change the provider. Keep checking slots that can bind LLE.
+	u32 live_opd = entry.opd_addr;
+	if (refresh || !entry.forced_hle)
+	{
+		live_opd = is_faddr && vm::check_addr(faddr, vm::page_readable) ? static_cast<u32>(vm::read32(faddr)) : 0;
+		refresh |= entry.opd_addr != live_opd;
+	}
+	if (refresh) [[unlikely]]
+	{
+		const u32 hle_base = g_fxo->is_init<ppu_function_manager>() ? g_fxo->get<ppu_function_manager>().addr : 0;
+		const auto& funcs = ppu_function_manager::get();
+		ppu_intrp_func_t hle_hook = nullptr;
+		be_t<u32>* op = nullptr;
+		u32 opcode = 0;
+		u32 exec_pc = is_faddr ? 0 : target_pc;
+		u32 lle_r2 = 0;
+		bool logged_unresolved = false;
+		bool logged_return_mismatch = false;
+		bool forced_hle = false;
+		bool allow_transfer = false;
+		bool uses_spurs = false;
+
+		if (is_faddr && live_opd && vm::check_addr(live_opd + 4, vm::page_readable))
+		{
+			exec_pc = vm::read32(live_opd);
+			lle_r2 = vm::read32(live_opd + 4);
+		}
+		if (hle_base && fnid && is_faddr)
+		{
+			const auto index = ppu_web_find_forced_import_hle(faddr, fnid, live_opd, forced_hle, allow_transfer, uses_spurs);
+			if (index && *index < funcs.size() && funcs[*index])
+			{
+				exec_pc = hle_base + *index * 8 + 4;
+				hle_hook = funcs[*index];
+				op = vm::_ptr<u32>(exec_pc);
+				opcode = *op;
+			}
+		}
+		if (!hle_hook && hle_base && fnid && is_faddr && (!exec_pc || (exec_pc & 0x80000000)))
+		{
+			// The import linked before its provider (chained executables
+			// link in a different order), so the descriptor chain yields a
+			// far-jump encoding instead of a code address. Resolve by NID
+			// now that the provider has linked.
+			if (const u32 export_addr = ppu_web_find_import_export(faddr, fnid))
+			{
+				if (export_addr >= hle_base && (export_addr - hle_base) / 8 < funcs.size())
+				{
+					exec_pc = export_addr + 4;
+				}
+				else if (vm::check_addr(export_addr + 4, vm::page_readable))
+				{
+					live_opd = export_addr;
+					exec_pc = vm::read32(export_addr);
+					lle_r2 = vm::read32(export_addr + 4);
+				}
+			}
+		}
+
+		if (!hle_hook)
+		{
+			if (hle_base && exec_pc && ((exec_pc - hle_base) >> 3) >= funcs.size())
+			{
+				if (const auto page = ppu_web_dispatch_page_for(exec_pc, false))
+				{
+					const auto hook = page->hooks[(exec_pc & 0xffff) / sizeof(u32)].load(std::memory_order_acquire);
+					if (hook == &ppu_far_jump && g_fxo->is_init<ppu_far_jumps_t>())
+					{
+						u32 resolved_target = 0;
+						bool resolved_link = false;
+						bool resolved_from_opd = false;
+						if (g_fxo->get<ppu_far_jumps_t>().resolve_entry(exec_pc, resolved_target, resolved_link, resolved_from_opd) && !resolved_link && !resolved_from_opd)
+						{
+							exec_pc = resolved_target;
+						}
+					}
+				}
+			}
+			if (hle_base && exec_pc >= hle_base && (exec_pc & 7) == 4)
+			{
+				const u32 index = (exec_pc - hle_base) >> 3;
+				if (index < funcs.size() && funcs[index])
+				{
+					hle_hook = funcs[index];
+					op = vm::_ptr<u32>(exec_pc);
+					opcode = *op;
+				}
+			}
+		}
+
+		entry.target_pc = target_pc;
+		entry.fnid = fnid;
+		entry.opd_addr = live_opd;
+		entry.generation = gen;
+		entry.exec_pc = exec_pc;
+		entry.lle_r2 = lle_r2;
+		entry.opcode = opcode;
+		entry.op = op;
+		entry.hle_hook = hle_hook;
+		entry.forced_hle = forced_hle;
+		entry.allow_transfer = allow_transfer;
+		entry.uses_spurs = uses_spurs;
+		entry.writes_thread_pointer = hle_hook && exec_pc == hle_base + FIND_FUNC(sys_initialize_tls) * 8 + 4;
+		entry.logged_unresolved = logged_unresolved;
+		entry.logged_return_mismatch = logged_return_mismatch;
+		entry.logged_continuation_mismatch = false;
+	}
+
+	if (!entry.hle_hook) [[unlikely]]
+	{
+		if (is_faddr && !entry.opd_addr && !entry.logged_unresolved)
+		{
+			entry.logged_unresolved = true;
+			std::fprintf(stderr, "PPU direct HLE unresolved: target=0x%08x fnid=0x%08x lr=0x%08x\n",
+				target_pc, fnid, static_cast<u32>(ppu.lr));
+		}
+		if (is_faddr && entry.opd_addr && entry.exec_pc)
+		{
+			if (profile_imports.load(std::memory_order_relaxed) && fnid) [[unlikely]]
+				if (auto* sample = sample_import(fnid, entry.exec_pc >> 2))
+					sample->guest.fetch_add(1, std::memory_order_relaxed);
+			ppu.gpr[12] = entry.opd_addr;
+			ppu.gpr[0] = entry.exec_pc;
+			ppu.gpr[2] = entry.lle_r2;
+			ppu.ctr = entry.exec_pc;
+			ppu.cia = entry.exec_pc;
+			return !ppu.state.load() ? entry.exec_pc : 0;
+		}
+		if (is_faddr && g_web_strict_aot)
+		{
+			fmt::throw_exception("PPU AOT fail-closed: unresolved import %s (faddr=0x%08x, NID=0x%08x)",
+				ppu_web_describe_import(0, faddr), faddr, fnid);
+		}
+		return 0;
+	}
+
+	const u32 caller_lr = static_cast<u32>(ppu.lr) & ~3u;
+	const u32 compiled_ret = return_pc & ~3u;
+	const auto is_guest_continuation = [](u32 pc)
+	{
+		if (!pc || (pc & 3u) || !vm::check_addr<4>(pc, vm::page_executable)) return false;
+		const auto* page = ppu_web_dispatch_page_fast(pc >> 16);
+		if (!page) return true;
+		return !page->hook_raw((pc & 0xffff) / sizeof(u32));
+	};
+	// The live LR is the guest continuation for a direct call. Compiled call-site
+	// metadata is a fallback when LR is absent or points back into an HLE hook.
+	u32 expected_ret = caller_lr ? caller_lr : compiled_ret;
+	if (caller_lr && compiled_ret && caller_lr != compiled_ret &&
+		!is_guest_continuation(caller_lr) && is_guest_continuation(compiled_ret)) [[unlikely]]
+	{
+		expected_ret = compiled_ret;
+	}
+	if (return_pc && caller_lr && (return_pc & ~3u) != expected_ret && !entry.logged_continuation_mismatch) [[unlikely]]
+	{
+		entry.logged_continuation_mismatch = true;
+		std::fprintf(stderr,
+			"RPCS3 Web PPU direct HLE continuation mismatch: target=0x%08x fnid=0x%08x compiled=0x%08x caller=0x%08x cia=0x%08x\n",
+			target_pc, fnid, return_pc & ~3u, caller_lr, ppu.cia);
+	}
+	const u32 saved_lr = static_cast<u32>(ppu.lr);
+	const u64 saved_r2 = ppu.gpr[2];
+	const u64 saved_r1 = ppu.gpr[1];
+	const bool trace_details = (__atomic_load_n(&g_ppu_web_trace_pc.raw(), __ATOMIC_RELAXED) | __atomic_load_n(&g_ppu_web_watch_address.raw(), __ATOMIC_RELAXED)) != 0 || !expected_ret;
+	const bool trace_stack = trace_details && saved_r1 <= u32{umax} - 128;
+	u64 frame_lr = 0;
+	u32 stack_lr = 0;
+	if (trace_stack) [[unlikely]]
+	{
+		vm::try_access(static_cast<u32>(saved_r1) + 128, &frame_lr, sizeof(frame_lr), false);
+		vm::try_access(static_cast<u32>(saved_r1) + 16, &stack_lr, sizeof(stack_lr), false);
+	}
+	const bool preserve_nonvolatile = entry.allow_transfer || entry.writes_thread_pointer || trace_details;
+	if (preserve_nonvolatile) [[unlikely]]
+	{
+		ppu.web_hle_target = target_pc;
+		ppu.web_hle_fnid = fnid;
+		ppu.web_hle_return_pc = return_pc;
+		ppu.web_hle_lr_before = saved_lr;
+		ppu.web_hle_stack_lr = stack_lr;
+		ppu.web_hle_expected = expected_ret;
+	}
+	if (!expected_ret) [[unlikely]]
+	{
+		std::fprintf(stderr, "PPU direct HLE missing continuation: target=0x%08x fnid=0x%08x return_pc=0x%08x lr=0x%08x r1=0x%08x stack_lr=0x%08x\n",
+			target_pc, fnid, return_pc, static_cast<u32>(ppu.lr), static_cast<u32>(saved_r1), stack_lr);
+	}
+	std::array<u64, 19> saved_nonvolatile_gprs;
+	if (preserve_nonvolatile) [[unlikely]]
+	{
+		std::memcpy(saved_nonvolatile_gprs.data(), &ppu.gpr[13], sizeof(saved_nonvolatile_gprs));
+	}
+	const u32 exec_pc = entry.exec_pc;
+	// A callback can invoke another HLE import on this thread. Keep the
+	// detailed snapshot local until this call returns, and skip it in normal play.
+	std::optional<ppu_web_direct_hle_trace_t> trace;
+	if (trace_details) [[unlikely]]
+	{
+		trace.emplace(ppu_web_direct_hle_trace_t{
+			.target = target_pc,
+			.fnid = fnid,
+			.lr = expected_ret,
+			.cia = ppu.cia,
+			.frame_lr = std::byteswap(frame_lr),
+			.r2_before = ppu.gpr[2],
+			.r1_before = ppu.gpr[1],
+			.r3_before = ppu.gpr[3],
+			.r4_before = ppu.gpr[4],
+			.r29_before = ppu.gpr[29],
+			.r30_before = ppu.gpr[30],
+			.r31_before = ppu.gpr[31],
+		});
+		if (trace_stack)
+		{
+			be_t<u64> toc_slot{};
+			if (vm::try_access(static_cast<u32>(saved_r1) + 40, &toc_slot, sizeof(toc_slot), false))
+			{
+				trace->toc_slot_before = std::bit_cast<u64>(toc_slot);
+			}
+		}
+		tl_ppu_web_direct_hle_trace = *trace;
+		ppu_web_record_boundary(ppu, ppu_web_boundary_kind::direct_enter, target_pc, 0, exec_pc, fnid, expected_ret);
+	}
+	ppu.cia = exec_pc;
+	if (!tl_ppu_web_counters || !tl_ppu_web_counters->direct_hle_entry(ppu.id))
+		g_ppu_web_direct_hle_calls[ppu.id % g_ppu_web_direct_hle_calls.size()].value.fetch_add(1, std::memory_order_relaxed);
+	if (!is_faddr && fnid)
+	{
+		if (!tl_ppu_web_counters || !tl_ppu_web_counters->firmware_hle_entry())
+			g_ppu_web_firmware_hle_call_count.fetch_add(1, std::memory_order_relaxed);
+	}
+	ppu_web_hle_transfer_scope transfer(entry.allow_transfer ? &ppu : nullptr);
+	ppu_firmware_scope provider(entry.uses_spurs ? entry.opd_addr : 0);
+	// TLS initialization returns the guest thread pointer in R13. Other HLE
+	// calls keep it callee-saved. Read this before a callback can replace the cache slot.
+	const u32 first_restored_gpr = entry.writes_thread_pointer ? 14 : 13;
+	import_sample* sample = nullptr;
+	if (profile_imports.load(std::memory_order_relaxed) && fnid) [[unlikely]]
+	{
+		const u32 hle_base = g_fxo->get<ppu_function_manager>().addr;
+		sample = sample_import(fnid, 0x80000000u | ((exec_pc - hle_base) >> 3));
+		if (sample)
+			sample->hle.fetch_add(1, std::memory_order_relaxed);
+	}
+	entry.hle_hook(ppu, {entry.opcode}, entry.op, &ppu_ret);
+	if (sample && transfer.continuation)
+		sample->transfers.fetch_add(1, std::memory_order_relaxed);
+	if (transfer.continuation)
+	{
+		// The hook has supplied the destination register state. Returning zero
+		// leaves the current Wasm frame and lets the dispatcher enter that state.
+		ppu.cia = transfer.continuation;
+		ppu.web_hle_actual = ppu.cia;
+		ppu.web_hle_after = ppu.cia;
+		return 0;
+	}
+	ppu.gpr[1] = saved_r1;
+	ppu.gpr[2] = saved_r2;
+	if (preserve_nonvolatile) [[unlikely]]
+	{
+		const u32 preserved_offset = first_restored_gpr - 13;
+		std::memcpy(&ppu.gpr[first_restored_gpr], saved_nonvolatile_gprs.data() + preserved_offset,
+			(32 - first_restored_gpr) * sizeof(u64));
+	}
+	ppu.lr = saved_lr;
+	if (trace) [[unlikely]]
+	{
+		trace->r2_after = ppu.gpr[2];
+		trace->r1_after = ppu.gpr[1];
+		trace->r29_after = ppu.gpr[29];
+		trace->r30_after = ppu.gpr[30];
+		trace->r31_after = ppu.gpr[31];
+		if (trace_stack)
+		{
+			be_t<u64> toc_slot{};
+			if (vm::try_access(static_cast<u32>(saved_r1) + 40, &toc_slot, sizeof(toc_slot), false))
+			{
+				trace->toc_slot_after = std::bit_cast<u64>(toc_slot);
+			}
+		}
+		tl_ppu_web_direct_hle_trace = *trace;
+		ppu_web_record_boundary(ppu, ppu_web_boundary_kind::direct_return, target_pc, 0, exec_pc, fnid, expected_ret, ppu.cia);
+	}
+	// A JSPI-capable HLE hook may request a suspension while still returning
+	// through this synchronous boundary. Commit the caller continuation before
+	// unwinding so resumption cannot dispatch from the HLE trampoline or PC 0.
+	const u32 actual_cia = ppu.cia;
+	ppu.web_hle_actual = actual_cia;
+	const auto state_after_call = ppu.state.load();
+	if (state_after_call & cpu_flag::again) [[unlikely]]
+	{
+		// Keep the binder's post-call CIA convention. fast_call rewinds CIA by
+		// one instruction when it snapshots a pending syscall for restore.
+		ppu.cia = exec_pc + sizeof(u32);
+		ppu.web_hle_after = ppu.cia;
+		return 0;
+	}
+	ppu.cia = expected_ret;
+	ppu.web_hle_after = ppu.cia;
+	const u32 final_state = static_cast<u32>(+state_after_call);
+	const auto should_log_return = [&]
+	{
+		// A re-entrant callback can replace this slot in the import cache.
+		if (entry.target_pc != target_pc || entry.fnid != fnid || entry.generation != gen)
+			return true;
+		return !std::exchange(entry.logged_return_mismatch, true);
+	};
+	if (!final_state)
+	{
+		if (expected_ret && actual_cia != expected_ret) [[unlikely]]
+		{
+			if (should_log_return())
+			{
+				std::fprintf(stderr, "PPU direct HLE return mismatch: target=0x%08x fnid=0x%08x exec=0x%08x expected=0x%08x actual=0x%08x\n",
+				target_pc, fnid, exec_pc, expected_ret, actual_cia);
+			}
+			// A synchronous HLE hook may leave cia at its trampoline when it
+			// re-enters guest code. The direct-call lowering still continues at
+			// the caller's LR; returning zero here would dispatch guest PC 0.
+		}
+
+		return expected_ret;
+	}
+	if (should_log_return())
+	{
+		std::fprintf(stderr,
+			"RPCS3 Web PPU direct HLE unwind: target=0x%08x fnid=0x%08x exec=0x%08x expected=0x%08x actual=0x%08x state=0x%x\n",
+			target_pc, fnid, exec_pc, expected_ret, actual_cia, final_state);
+	}
+	return 0;
+}
+#endif
 
 bool ppu_form_branch_to_code(u32 entry, u32 target, bool link, bool with_toc, std::string module_name)
 {
@@ -1192,6 +2791,7 @@ void ppu_remove_hle_instructions(u32 addr, u32 size)
 
 		it++;
 	}
+	g_ppu_far_jump_generation.fetch_add(1);
 }
 
 atomic_t<bool> g_debugger_pause_all_threads_on_bp = false;
@@ -1270,7 +2870,7 @@ extern bool ppu_breakpoint(u32 addr, bool is_adding)
 			return false;
 		}
 
-		write_to_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(addr), breakpoint);
+		ppu_write(addr, breakpoint);
 		return true;
 	}
 
@@ -1279,7 +2879,7 @@ extern bool ppu_breakpoint(u32 addr, bool is_adding)
 		return false;
 	}
 
-	write_to_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(addr), func_original);
+	ppu_write(addr, func_original);
 	return true;
 }
 
@@ -1316,7 +2916,7 @@ extern bool ppu_patch(u32 addr, u32 value)
 	{
 		if (auto old = ppu_read(addr); old != ppu_break && old != ppu_fallback)
 		{
-			write_to_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(addr), ppu_cache(addr));
+			ppu_write(addr, ppu_cache(addr));
 		}
 	}
 
@@ -2484,6 +4084,14 @@ void ppu_thread::dump_all(std::string& ret) const
 
 extern thread_local std::string(*g_tls_log_prefix)();
 
+#ifdef RPCS3_WEB
+atomic_t<u32> g_ppu_web_aot_hold_entry{0};
+atomic_t<u32> g_ppu_web_aot_entry_ready{0};
+atomic_t<u32> g_ppu_web_aot_step_request{0};
+atomic_t<u32> g_ppu_web_aot_step_complete{0};
+atomic_t<u32> g_ppu_web_aot_step_result{0};
+#endif
+
 void ppu_thread::cpu_task()
 {
 	std::fesetround(FE_TONEAREST);
@@ -2543,7 +4151,47 @@ void ppu_thread::cpu_task()
 		}
 		case ppu_cmd::entry_call:
 		{
-			cmd_pop(), fast_call(entry_func.addr, entry_func.rtoc, true);
+		#ifdef RPCS3_WEB
+			const auto thread_name = ppu_tname.load();
+			if (g_ppu_web_aot_hold_entry && thread_name && *thread_name == "main_thread")
+			{
+				cmd_pop();
+				interrupt_thread_executing = true;
+				cia = entry_func.addr;
+				gpr[2] = entry_func.rtoc;
+				lr = g_fxo->get<ppu_function_manager>().func_addr(1, true);
+				current_function = nullptr;
+				stop_flag_removal_protection = true;
+				g_ppu_web_aot_entry_ready.release(1);
+				g_ppu_web_aot_entry_ready.notify_all();
+				while (g_ppu_web_aot_hold_entry && !Emu.IsStopped())
+				{
+					if (!g_ppu_web_aot_step_request.exchange(0))
+					{
+						g_ppu_web_aot_step_request.wait(0);
+						continue;
+					}
+
+					const auto idle_state = state.exchange(cpu_flag::wait + cpu_flag::memory);
+					static_cast<void>(check_state());
+					g_ppu_web_aot_step_result = ppu_web_interpreter_step(*this);
+					vm::temporary_unlock(*this);
+					state.store(idle_state - cpu_flag::notify);
+					g_ppu_web_aot_step_complete.release(1);
+					g_ppu_web_aot_step_complete.notify_one();
+				}
+				break;
+			}
+		#endif
+			cmd_pop();
+#ifdef RPCS3_WEB
+			// The preceding PRX start commands can leave CIA at the HLE
+			// return hook. The thread entry has no guest caller. As with
+			// cia_call, clear CIA so fast_call preserves the live registers
+			// on stop and rewinds an interrupted syscall for savestate.
+			cia = 0;
+#endif
+			fast_call(entry_func.addr, entry_func.rtoc, true);
 			break;
 		}
 		case ppu_cmd::hle_call:
@@ -2580,7 +4228,9 @@ void ppu_thread::cpu_task()
 				return;
 			}
 
+#if !defined(RPCS3_WEB_INTERPRETER_ONLY) && !(defined(RPCS3_WEB) && defined(RPCS3_PORTABLE_SPU_INTERPRETER))
 			spu_cache::initialize();
+#endif
 
 #ifdef ARCH_ARM64
 			// Flush all cache lines after potentially writing executable code
@@ -2723,11 +4373,162 @@ void ppu_thread::cpu_wait(bs_t<cpu_flag> old)
 		return;
 	}
 
+#ifdef RPCS3_WEB
+	// A parked PPU can be scheduled and preempted again before its host
+	// worker resumes. Acknowledge the new suspension even when check_state
+	// has already called cpu_sleep for the previous one.
+	if ((old & cpu_flag::suspend) && ack_suspend.load())
+	{
+		lv2_obj::awake(this);
+		return;
+	}
+#endif
+
 	state.wait(old);
+}
+
+#ifdef RPCS3_WEB
+namespace
+{
+	thread_local std::array<u64, (1u << 21) / 64> tl_ppu_web_hot_placed_bits{};
+
+	inline bool ppu_web_is_hot_placed_here(u32 tier)
+	{
+		if (tier >= (1u << 21)) return false;
+		return (tl_ppu_web_hot_placed_bits[tier >> 6] & (1ull << (tier & 63))) != 0;
+	}
+
+	bool ppu_web_ensure_hot_placed_here(u32 tier)
+	{
+		if (ppu_web_is_hot_placed_here(tier)) return true;
+		u32 span[2]{0, 0};
+		g_ppu_web_jit_syncs.raw()++;
+		if (!rpcs3_web_ppu_hot_ensure(tier, span) || span[0] >= span[1])
+		{
+			g_ppu_web_jit_unplaced.raw()++;
+			return false;
+		}
+		const u32 begin = std::min<u32>(span[0], (1u << 21));
+		const u32 end = std::min<u32>(span[1], (1u << 21));
+		for (u32 idx = begin; idx < end;)
+		{
+			if ((idx & 63) == 0 && idx + 64 <= end)
+			{
+				tl_ppu_web_hot_placed_bits[idx >> 6] = ~0ull;
+				idx += 64;
+			}
+			else
+			{
+				tl_ppu_web_hot_placed_bits[idx >> 6] |= (1ull << (idx & 63));
+				idx++;
+			}
+		}
+		return ppu_web_is_hot_placed_here(tier);
+	}
+}
+
+extern void ppu_web_dump_last_blocks(const ppu_thread& ppu)
+{
+		std::fprintf(stderr, "RPCS3 Web PPU fatal state: id=0x%x cia=0x%08x lr=0x%08llx ctr=0x%08llx r0=0x%08llx r1=0x%08llx r2=0x%08llx r3=0x%08llx r4=0x%08llx r11=0x%08llx r12=0x%08llx r17=0x%08llx r29=0x%08llx r30=0x%08llx r31=0x%08llx\n",
+			ppu.id, ppu.cia, ppu.lr, ppu.ctr, ppu.gpr[0], ppu.gpr[1], ppu.gpr[2], ppu.gpr[3], ppu.gpr[4], ppu.gpr[11], ppu.gpr[12], ppu.gpr[17], ppu.gpr[29], ppu.gpr[30], ppu.gpr[31]);
+	if (const std::string import = ppu_web_describe_import(ppu.web_dispatch_source, ppu.web_dispatch_r12); !import.empty())
+	{
+		std::fprintf(stderr, "RPCS3 Web PPU last import stub: pc=0x%08x %s\n", ppu.web_dispatch_source, import.c_str());
+	}
+		std::fprintf(stderr,
+			"RPCS3 Web PPU fatal registers: r5=0x%016llx r6=0x%016llx r7=0x%016llx r8=0x%016llx r9=0x%016llx r10=0x%016llx r13=0x%016llx r14=0x%016llx r15=0x%016llx r16=0x%016llx r18=0x%016llx r19=0x%016llx r20=0x%016llx r21=0x%016llx r22=0x%016llx r23=0x%016llx r24=0x%016llx r25=0x%016llx r26=0x%016llx r27=0x%016llx r28=0x%016llx\n",
+			ppu.gpr[5], ppu.gpr[6], ppu.gpr[7], ppu.gpr[8], ppu.gpr[9], ppu.gpr[10], ppu.gpr[13], ppu.gpr[14],
+			ppu.gpr[15], ppu.gpr[16], ppu.gpr[18], ppu.gpr[19], ppu.gpr[20], ppu.gpr[21], ppu.gpr[22], ppu.gpr[23],
+			ppu.gpr[24], ppu.gpr[25], ppu.gpr[26], ppu.gpr[27], ppu.gpr[28]);
+	if (ppu.web_hle_target)
+	{
+		std::fprintf(stderr, "RPCS3 Web PPU direct HLE state: target=0x%08x fnid=0x%08x expected=0x%08x\n",
+			ppu.web_hle_target, ppu.web_hle_fnid, ppu.web_hle_expected);
+	}
+	const auto& direct_hle = tl_ppu_web_direct_hle_trace;
+	if (direct_hle.target)
+	{
+		std::fprintf(stderr,
+			"RPCS3 Web PPU last traced HLE: target=0x%08x fnid=0x%08x lr=0x%08x frame_lr=0x%016llx cia=0x%08x r2=0x%016llx->0x%016llx r1=0x%016llx->0x%016llx r3=0x%016llx r4=0x%016llx r29=0x%016llx->0x%016llx r30=0x%016llx->0x%016llx r31=0x%016llx->0x%016llx toc40=0x%016llx->0x%016llx\n",
+			direct_hle.target, direct_hle.fnid, direct_hle.lr, static_cast<unsigned long long>(direct_hle.frame_lr), direct_hle.cia,
+			static_cast<unsigned long long>(direct_hle.r2_before), static_cast<unsigned long long>(direct_hle.r2_after),
+			static_cast<unsigned long long>(direct_hle.r1_before), static_cast<unsigned long long>(direct_hle.r1_after),
+			static_cast<unsigned long long>(direct_hle.r3_before), static_cast<unsigned long long>(direct_hle.r4_before),
+			static_cast<unsigned long long>(direct_hle.r29_before), static_cast<unsigned long long>(direct_hle.r29_after),
+			static_cast<unsigned long long>(direct_hle.r30_before), static_cast<unsigned long long>(direct_hle.r30_after),
+			static_cast<unsigned long long>(direct_hle.r31_before), static_cast<unsigned long long>(direct_hle.r31_after),
+			static_cast<unsigned long long>(direct_hle.toc_slot_before), static_cast<unsigned long long>(direct_hle.toc_slot_after));
+	}
+	if (ppu.web_dispatch_source || ppu.web_dispatch_kind)
+	{
+		std::fprintf(stderr,
+			"RPCS3 Web PPU last AOT dispatch: source=0x%08x target=0x%08x index=%u kind=%u r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x r4=0x%08x r11=0x%08x r12=0x%08x lr=0x%08x\n",
+			ppu.web_dispatch_source, ppu.web_dispatch_target, ppu.web_dispatch_index, ppu.web_dispatch_kind,
+			ppu.web_dispatch_r0, ppu.web_dispatch_r1, ppu.web_dispatch_r2, ppu.web_dispatch_r3, ppu.web_dispatch_r4,
+			ppu.web_dispatch_r11, ppu.web_dispatch_r12, ppu.web_dispatch_lr);
+		std::fprintf(stderr, "RPCS3 Web PPU last AOT dispatch full r2=0x%016llx\n", static_cast<unsigned long long>(ppu.web_dispatch_r2_full));
+		std::fprintf(stderr,
+			"RPCS3 Web PPU previous AOT dispatch: source=0x%08x target=0x%08x index=%u kind=%u r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x r4=0x%08x r11=0x%08x r12=0x%08x lr=0x%08x\n",
+			ppu.web_dispatch_prev_source, ppu.web_dispatch_prev_target, ppu.web_dispatch_prev_index, ppu.web_dispatch_prev_kind,
+			ppu.web_dispatch_prev_r0, ppu.web_dispatch_prev_r1, ppu.web_dispatch_prev_r2, ppu.web_dispatch_prev_r3,
+			ppu.web_dispatch_prev_r4, ppu.web_dispatch_prev_r11, ppu.web_dispatch_prev_r12, ppu.web_dispatch_prev_lr);
+		std::fprintf(stderr, "RPCS3 Web PPU previous AOT dispatch full r2=0x%016llx\n", static_cast<unsigned long long>(ppu.web_dispatch_prev_r2_full));
+	}
+	static constexpr const char* names[] = {"compiled", "hook-enter", "hook-return", "direct-enter", "direct-return", "fast-call", "fast-return"};
+	std::array<const ppu_web_boundary_entry*, 32> ordered{};
+	u32 count = 0;
+	for (const auto& entry : tl_ppu_web_boundaries)
+	{
+		if (entry.sequence) ordered[count++] = &entry;
+	}
+	std::sort(ordered.begin(), ordered.begin() + count, [](const auto* lhs, const auto* rhs)
+	{
+		return lhs->sequence < rhs->sequence;
+	});
+	for (u32 i = 0; i < count; ++i)
+	{
+		const auto& e = *ordered[i];
+		{
+			const char* name = e.kind < std::size(names) ? names[e.kind] : "unknown";
+			std::fprintf(stderr,
+				"  [boundary %llu] %s id=0x%x pc=0x%08x aot=%u target=0x%08x fnid=0x%08x cia=0x%08x lr=0x%08x r1=0x%08x r29=0x%08x ctr=0x%08x r2=0x%08x r3=0x%08x r4=0x%08x r5=0x%08x r12=0x%08x expected=0x%08x actual=0x%08x state=0x%x\n",
+				e.sequence, name, e.id, e.pc, e.aot_index, e.target, e.fnid, e.cia, e.lr, e.r1, e.r29, e.ctr,
+				e.r2, e.r3, e.r4, e.r5, e.r12, e.expected, e.actual, e.state);
+		}
+	}
+	std::fflush(stderr);
+}
+
+extern void ppu_web_dump_current_state(const char* reason)
+{
+	if (auto cpu = get_current_cpu_thread<ppu_thread>())
+	{
+		std::fprintf(stderr, "RPCS3 Web PPU boundary dump: %s\n", reason);
+		ppu_web_dump_last_blocks(static_cast<ppu_thread&>(*cpu));
+	}
 }
 
 void ppu_thread::exec_task()
 {
+	// Keep the execution boundary visible after Binaryen optimization. A long-lived
+	// caller may stay in baseline code; each slice can enter the optimized callee.
+	bool (ppu_thread::*volatile execute_slice)() = &ppu_thread::exec_task_slice;
+	while ((this->*execute_slice)()) {}
+}
+
+NEVER_INLINE bool ppu_thread::exec_task_slice()
+#else
+void ppu_thread::exec_task()
+#endif
+{
+#ifdef RPCS3_WEB
+	static thread_local u32 tl_ppu_web_hot_count = 0;
+	if (const u32 hot_count = rpcs3_web_ppu_hot_count(); hot_count != tl_ppu_web_hot_count) [[unlikely]]
+	{
+		rpcs3_web_ppu_hot_sync();
+		tl_ppu_web_hot_count = hot_count;
+	}
+#endif
 #ifdef __APPLE__
 	// Ensure correct state before executing JIT code
 	pthread_jit_write_protect_np(true);
@@ -2751,30 +4552,513 @@ void ppu_thread::exec_task()
 
 		// HVContext pop
 		hv_ctx = old_hv_ctx;
+#ifdef RPCS3_WEB
+		return false;
+#else
 		return;
+#endif
 	}
 
-	const auto cache = vm::g_exec_addr;
 	const auto mem_ = vm::g_base_addr;
 
+#ifdef RPCS3_WEB
+	thread_local bool tl_web_aot_ready = false;
+	thread_local bool tl_web_aot_checked = false;
+	thread_local u32 tl_web_jit_placed = 0;
+	thread_local u32 tl_web_aot_warmup = 0;
+
+	ppu_web_execution_counters web_counters(id);
+	ppu_wasm_dispatch_context web_context;
+	bool web_reported_zero_pc = false;
+	const bool web_fail_closed = ppu_web_codegen_fail_closed() != 0;
+	const bool web_profile_blocks = g_ppu_web_profile_blocks.load();
+	// The first function table index the runtime tier / whole-module recompiler may use; the host
+	// installs it before any guest code runs and the registry only grows from there.
+	const u32 web_jit_base = (ppu_web_jit_enabled() || ppu_web_auto_recomp_enabled()) ? web_hot_table_base() : 0;
+	bool web_aot_checked = tl_web_aot_checked;
+	u32 web_jit_placed = tl_web_jit_placed;
+	void* const web_exec_base = ppu_web_aot_exec_base();
+	const u32 web_delay_pc = g_ppu_web_trace_delay_pc;
+	const u32 web_trace_pc = g_ppu_web_trace_pc;
+	const u32 web_trace_extra_count = std::min<u32>(g_ppu_web_trace_extra_count, std::size(g_ppu_web_trace_extra_pcs));
+	u32 web_trace_extra_pcs[std::size(g_ppu_web_trace_extra_pcs)]{};
+	for (u32 i = 0; i < web_trace_extra_count; ++i)
+	{
+		web_trace_extra_pcs[i] = g_ppu_web_trace_extra_pcs[i];
+	}
+	const u32 web_trace_match = g_ppu_web_watch_address;
+	const auto trace_end = web_trace_extra_pcs + web_trace_extra_count;
+	const auto web_is_trace_pc = [&](u32 pc)
+	{
+		return (web_trace_pc && web_trace_pc == pc) || std::find(web_trace_extra_pcs, trace_end, pc) != trace_end;
+	};
+	const auto web_trace_read32 = [](u64 addr) -> u32
+	{
+		return addr <= 0xffff'ffffull && vm::check_addr<4>(static_cast<u32>(addr))
+			? static_cast<u32>(vm::read32(static_cast<u32>(addr))) : 0;
+	};
+	const bool web_has_trace = web_delay_pc || web_trace_pc || web_trace_extra_count;
+	const bool web_record_compiled_history = web_has_trace || web_trace_match || g_ppu_web_boundary_history.load();
+	const u32 web_descriptor_publish_pc = g_ppu_web_descriptor_publish_pc.load();
+	u32 cached_page_idx = 0xffff'ffffu;
+	ppu_web_dispatch_page* cached_page = nullptr;
+	g_ppu_web_last_pc = cia;
+#endif
+
+#ifdef RPCS3_WEB
+	thread_local u32 tl_web_slice_count = 0;
+	u32 remaining_entries = (tl_web_slice_count < 16) ? (++tl_web_slice_count, 64u) : 65536u;
+#endif
 	while (true)
 	{
+#ifdef RPCS3_WEB
+		// Return only between guest dispatches, with architectural state committed.
+		// This is a host compiler boundary, not a guest scheduler yield.
+		if (!remaining_entries--) return true;
+#endif
 		if (test_stopped()) [[unlikely]]
 		{
+#ifdef RPCS3_WEB
+			return false;
+#else
 			return;
+#endif
 		}
 
 		gv_zeroupper();
 
-		// Execute instruction (may be step; execute only one instruction if state)
+		// Execute instruction (may be step; execute only one instruction if state).
+		// Wasm cannot reserve RPCS3's native 8-GiB address-indexed function table.
+		// Decode through the existing interpreter table and return after one
+		// instruction, keeping host stack usage bounded and guest addressing u32.
+#if defined(RPCS3_WEB_INTERPRETER_ONLY)
+		u32 web_instruction_pc = cia;
+		web_counters.enter(web_instruction_pc);
+		if (web_has_trace) [[unlikely]]
+		{
+			if (web_delay_pc && web_delay_pc == web_instruction_pc)
+			{
+				if (g_ppu_web_trace_delay_hits.fetch_add(1) == 0)
+				{
+					if (const u32 delay_ms = g_ppu_web_trace_delay_ms)
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+					}
+				}
+			}
+			if (web_is_trace_pc(web_instruction_pc) && (!web_trace_match || static_cast<u32>(gpr[25]) == web_trace_match || static_cast<u32>(gpr[29]) == web_trace_match))
+			{
+				const u32 hit = g_ppu_web_trace_hits.fetch_add(1);
+				if (hit < 64)
+				{
+					const auto read32 = [](u64 addr) -> u32
+					{
+						return addr <= 0xffff'ffffull && vm::check_addr<4>(static_cast<u32>(addr))
+							? static_cast<u32>(vm::read32(static_cast<u32>(addr))) : 0;
+					};
+					std::fprintf(stderr,
+						"RPCS3 Web PPU trace: pc=0x%08x id=0x%08x lr=0x%08llx ctr=0x%08llx r0=0x%08llx "
+						"r1=0x%08llx r2=0x%08llx r3=0x%08llx r4=0x%08llx r5=0x%08llx "
+						"r6=0x%08llx r7=0x%08llx r8=0x%08llx r9=0x%08llx r10=0x%08llx r11=0x%08llx r12=0x%08llx "
+						"r22=0x%08llx r23=0x%08llx r24=0x%08llx r25=0x%08llx r26=0x%08llx "
+						"r27=0x%08llx r28=0x%08llx r29=0x%08llx r30=0x%08llx r31=0x%08llx stack84=0x%08x "
+						"mem29=0x%08x mem3_18=0x%08x mem3_104=0x%08x mem3_108=0x%08x mem3_110=0x%08x "
+						"mem24_48=0x%08x mem24_5c=0x%08x mem24_60=0x%08x mem24_64=0x%08x mem25_18=0x%08x mem25_38=0x%08x\n",
+						web_instruction_pc, id, lr, ctr, gpr[0], gpr[1], gpr[2], gpr[3], gpr[4], gpr[5],
+						gpr[6], gpr[7], gpr[8], gpr[9], gpr[10], gpr[11], gpr[12], gpr[22], gpr[23],
+						gpr[24], gpr[25], gpr[26], gpr[27], gpr[28], gpr[29], gpr[30], gpr[31],
+						static_cast<u32>(vm::_ref<u32>(static_cast<u32>(gpr[1]) + 0x84)),
+						read32(gpr[29]), read32(gpr[3] + 0x18), read32(gpr[3] + 0x104), read32(gpr[3] + 0x108), read32(gpr[3] + 0x110),
+						read32(gpr[24] + 0x48), read32(gpr[24] + 0x5c), read32(gpr[24] + 0x60), read32(gpr[24] + 0x64),
+						read32(gpr[25] + 0x18), read32(gpr[25] + 0x38));
+					if (hit == 0)
+					{
+						PPUDisAsm disasm(cpu_disasm_mode::normal, vm::g_sudo_addr);
+						const u32 begin = web_instruction_pc > 0x20 ? web_instruction_pc - 0x20 : web_instruction_pc;
+						std::fprintf(stderr, "RPCS3 Web PPU trace code:");
+						for (u32 pc = begin; pc <= web_instruction_pc + 0x20; pc += 4)
+						{
+							disasm.disasm(pc);
+							std::fprintf(stderr, " [0x%08x: %s]", pc, disasm.last_opcode.c_str());
+						}
+						std::fputc('\n', stderr);
+					}
+				}
+			}
+		}
+		const u32 page_idx = web_instruction_pc >> 16;
+		if (page_idx != cached_page_idx || !cached_page)
+		{
+			cached_page_idx = page_idx;
+			cached_page = ppu_web_dispatch_page_fast(page_idx);
+		}
+		if (const auto web_page = cached_page)
+		{
+			const u32 web_slot = (web_instruction_pc & 0xffff) / sizeof(u32);
+
+			if (const auto hook = web_page->hook_raw(web_slot))
+			{
+				const auto op = vm::_ptr<u32>(web_instruction_pc);
+				const u32 opcode = *op;
+				if (web_record_compiled_history) [[unlikely]]
+				{
+					ppu_web_record_dispatch_state(*this, 5, web_instruction_pc, web_instruction_pc, 0);
+					ppu_web_record_boundary(*this, ppu_web_boundary_kind::hook_enter, web_instruction_pc);
+				}
+				hook(*this, {opcode}, op, &ppu_ret);
+				if (web_record_compiled_history) [[unlikely]]
+				{
+					ppu_web_record_boundary(*this, ppu_web_boundary_kind::hook_return, web_instruction_pc, 0, 0, 0, web_instruction_pc, cia);
+				}
+				if (!web_reported_zero_pc && cia == 0 && web_instruction_pc != 0) [[unlikely]]
+				{
+					web_reported_zero_pc = true;
+					std::fprintf(stderr,
+						"RPCS3 Web PPU reached zero: from=0x%08x op=0x%08x lr=0x%08llx ctr=0x%08llx r2=0x%08llx r12=0x%08llx\n",
+						web_instruction_pc, opcode, lr, ctr, gpr[2], gpr[12]);
+				}
+				web_counters.hle_entry();
+				continue;
+			}
+			{
+				// The bundle first: its blocks are placed on this worker as a whole, so an index here is
+				// always callable. Check aot_index before initializing the worker's 575k-entry AOT table
+				// so parked threads at 0x30e18 (which shares 64k page 3 with game code) never instantiate it.
+				u32 aot_index = web_page->aot_raw(web_slot);
+				if (aot_index && !web_aot_checked) [[unlikely]]
+				{
+					if (++tl_web_aot_warmup >= 1u)
+					{
+						web_aot_checked = true;
+						tl_web_aot_checked = true;
+#ifdef RPCS3_STATIC_TITLE_LINK
+						tl_web_aot_ready = true;
+#else
+						tl_web_aot_ready = rpcs3_web_ppu_aot_worker_ready() != 0;
+#endif
+					}
+				}
+				if (!tl_web_aot_ready) aot_index = 0;
+				bool placed = aot_index != 0;
+
+				if (!placed && web_jit_base)
+				{
+					const u32 tier = web_page->jit_raw(web_slot);
+
+					if (tier & ppu_web_jit_tag)
+					{
+						ppu_web_jit_note(web_page, web_slot, web_instruction_pc, tier);
+					}
+					else if (tier)
+					{
+						if (!web_aot_checked) [[unlikely]]
+						{
+							web_aot_checked = true;
+							tl_web_aot_checked = true;
+#ifdef RPCS3_STATIC_TITLE_LINK
+							tl_web_aot_ready = true;
+#else
+							tl_web_aot_ready = rpcs3_web_ppu_aot_worker_ready() != 0;
+#endif
+						}
+						aot_index = tier;
+						placed = ppu_web_is_hot_placed_here(tier) || ppu_web_ensure_hot_placed_here(tier);
+					}
+				}
+
+				if (placed)
+				{
+					// Run the compiled block on this thread; it tail-calls through the table and returns with cia set at a boundary
+					while (true)
+					{
+						web_counters.compiled_entry();
+						if (!web_context.contains(aot_index))
+						{
+							ppu_wasm_dispatch_context next_context = ppu_web_instance_span(aot_index);
+							next_context.lr_write_pc = web_context.lr_write_pc;
+							next_context.lr_write_value = web_context.lr_write_value;
+							next_context.gpr11_write_pc = web_context.gpr11_write_pc;
+							next_context.gpr11_write_value = web_context.gpr11_write_value;
+							web_context = next_context;
+						}
+						if (web_profile_blocks) [[unlikely]]
+						{
+							ppu_web_note_block(aot_index, web_instruction_pc);
+						}
+						if (web_record_compiled_history) [[unlikely]]
+						{
+							ppu_web_record_dispatch_state(*this, 4, web_instruction_pc, web_instruction_pc, aot_index);
+							ppu_web_record_boundary(*this, ppu_web_boundary_kind::compiled, web_instruction_pc, aot_index, web_dispatch_source);
+						}
+						else if (web_descriptor_publish_pc && web_descriptor_publish_pc == web_instruction_pc) [[unlikely]]
+						{
+							ppu_web_record_boundary(*this, ppu_web_boundary_kind::compiled, web_instruction_pc, aot_index, web_dispatch_source);
+						}
+						const u64 entry_seg0 = ppu_web_dispatch_seg0_fast(web_instruction_pc >> 16);
+						if (web_has_trace && web_is_trace_pc(web_instruction_pc)) [[unlikely]]
+						{
+							const u32 hit = g_ppu_web_trace_hits.fetch_add(1);
+							if (hit < 64)
+							{
+								std::fprintf(stderr,
+									"RPCS3 Web PPU compiled trace: pc=0x%08x aot=%u span=%u..%u seg0=0x%08x r1=0x%08llx r2=0x%08llx r3=0x%08llx r4=0x%08llx r5=0x%08llx r7=0x%08llx r9=0x%08llx r10=0x%08llx r11=0x%08llx r12=0x%08llx r17=0x%08llx r29=0x%08llx r30=0x%08llx r31=0x%08llx lr=0x%08llx cia=0x%08x saved_lr=0x%08x lr_writer=0x%08x lr_value=0x%08x mem9=%08x,%08x,%08x,%08x\n",
+									web_instruction_pc, aot_index, web_context.table_begin, web_context.table_end, static_cast<u32>(entry_seg0), gpr[1],
+									gpr[2], gpr[3], gpr[4], gpr[5], gpr[7], gpr[9], gpr[10], gpr[11], gpr[12], gpr[17], gpr[29], gpr[30], gpr[31], lr, cia,
+									web_trace_read32(gpr[1] + 128), web_context.lr_write_pc, web_context.lr_write_value,
+									web_trace_read32(gpr[9]), web_trace_read32(gpr[9] + 4), web_trace_read32(gpr[9] + 8), web_trace_read32(gpr[9] + 12));
+								if (hit == 0)
+								{
+									PPUDisAsm disasm(cpu_disasm_mode::normal, vm::g_sudo_addr);
+									const u32 begin = web_instruction_pc > 0x20 ? web_instruction_pc - 0x20 : web_instruction_pc;
+									std::fprintf(stderr, "RPCS3 Web PPU compiled trace code:");
+									for (u32 pc = begin; pc <= web_instruction_pc + 0x20; pc += 4)
+									{
+										disasm.disasm(pc);
+										std::fprintf(stderr, " [0x%08x: %s]", pc, disasm.last_opcode.c_str());
+									}
+									std::fputc('\n', stderr);
+									std::fprintf(stderr, "RPCS3 Web PPU compiled trace stack:");
+									for (u32 offset = 0; offset <= 0x180; offset += 4)
+									{
+										std::fprintf(stderr, " %03x=%08x", offset, web_trace_read32(gpr[1] + offset));
+									}
+									std::fputc('\n', stderr);
+								}
+							}
+						}
+#ifdef RPCS3_STATIC_TITLE_SHADOW_LR
+						using ppu_shadow_lr_func_t = u32 (*)(void* exec, ppu_thread* thread, u64 seg0, void* base, u64 r0, u64 r1, u64 r2);
+						if (const u32 redirect = reinterpret_cast<ppu_shadow_lr_func_t>(static_cast<uptr>(aot_index))(web_exec_base, this, entry_seg0, &web_context, gpr[0], gpr[1], gpr[2]))
+						{
+							cia = redirect;
+						}
+#else
+						reinterpret_cast<ppu_web_aot_func_t>(static_cast<uptr>(aot_index))(web_exec_base, this, entry_seg0, &web_context, gpr[0], gpr[1], gpr[2]);
+#endif
+						if (cia == 0 && web_instruction_pc && !web_reported_zero_pc) [[unlikely]]
+						{
+							web_reported_zero_pc = true;
+							std::fprintf(stderr,
+								"RPCS3 Web PPU compiled block reached zero: from=0x%08x source=0x%08x aot=%u lr=0x%08llx lr_writer=0x%08x lr_value=0x%08x gpr11_writer=0x%08x gpr11_value=0x%08x ctr=0x%08llx r0=0x%08llx r2=0x%08llx r3=0x%08llx r4=0x%08llx r5=0x%08llx r6=0x%08llx r7=0x%08llx r8=0x%08llx r9=0x%08llx r10=0x%08llx r11=0x%08llx r12=0x%08llx r13=0x%08llx r17=0x%08llx r29=0x%08llx r30=0x%08llx r31=0x%08llx\n",
+								web_instruction_pc, web_dispatch_source, aot_index, lr, web_context.lr_write_pc, web_context.lr_write_value, web_context.gpr11_write_pc, web_context.gpr11_write_value, ctr, gpr[0], gpr[2], gpr[3], gpr[4], gpr[5], gpr[6], gpr[7], gpr[8], gpr[9], gpr[10], gpr[11], gpr[12], gpr[13], gpr[17], gpr[29], gpr[30], gpr[31]);
+							PPUDisAsm disasm(cpu_disasm_mode::normal, vm::g_sudo_addr);
+							std::fprintf(stderr, "RPCS3 Web PPU compiled block code:");
+							const u32 begin = web_instruction_pc > 0x200 ? web_instruction_pc - 0x200 : web_instruction_pc;
+							for (u32 pc = begin; pc <= web_instruction_pc + 0x180; pc += 4)
+							{
+								disasm.disasm(pc);
+								std::fprintf(stderr, " [0x%08x: %s]", pc, disasm.last_opcode.c_str());
+							}
+							std::fputc('\n', stderr);
+							if (web_dispatch_source && web_dispatch_source != web_instruction_pc)
+							{
+								const u32 source_begin = web_dispatch_source > 0x20 ? web_dispatch_source - 0x20 : web_dispatch_source;
+								std::fprintf(stderr, "RPCS3 Web PPU compiled zero source code:");
+								for (u32 pc = source_begin; pc <= web_dispatch_source + 0x20; pc += 4)
+								{
+									disasm.disasm(pc);
+									std::fprintf(stderr, " [0x%08x: %s]", pc, disasm.last_opcode.c_str());
+								}
+								std::fputc('\n', stderr);
+							}
+							std::fprintf(stderr, "RPCS3 Web PPU recent boundaries:");
+							for (u32 back = 0; back < 16; ++back)
+							{
+								const auto& boundary = tl_ppu_web_boundaries[(tl_ppu_web_boundary_sequence - back) & 31u];
+								if (!boundary.sequence) continue;
+								std::fprintf(stderr,
+									" [seq=%llu kind=%u pc=0x%08x aot=%u source=0x%08x fnid=0x%08x cia=0x%08x lr=0x%08x r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x r4=0x%08x r11=0x%08x r12=0x%08x state=0x%x]",
+									static_cast<unsigned long long>(boundary.sequence), boundary.kind, boundary.pc, boundary.aot_index,
+									boundary.target, boundary.fnid, boundary.cia, boundary.lr, boundary.r0, boundary.r1,
+									boundary.r2, boundary.r3, boundary.r4, boundary.r11, boundary.r12, boundary.state);
+							}
+							std::fputc('\n', stderr);
+						}
+						// Only return to the scheduler after the requested trace point. Breaking on
+						// every compiled block while tracing changes dispatch cadence and can expose
+						// unrelated failures, making focused traces unreliable.
+						if (web_has_trace && web_is_trace_pc(web_instruction_pc)) [[unlikely]]
+						{
+							if (web_trace_pc && web_trace_pc == web_instruction_pc)
+							{
+								std::fprintf(stderr,
+									"RPCS3 Web PPU compiled return trace: pc=0x%08x aot=%u cia=0x%08x lr=0x%08llx r0=0x%08llx r2=0x%08llx state=0x%x\n",
+									web_instruction_pc, aot_index, cia, lr, gpr[0], gpr[2], static_cast<u32>(+state));
+							}
+							break;
+						}
+						aot_index = 0;
+						while (!aot_index)
+						{
+							if (!remaining_entries || state.raw() || cia == 0) [[unlikely]]
+							{
+								break;
+							}
+							--remaining_entries;
+							web_instruction_pc = cia;
+							web_counters.enter(web_instruction_pc);
+							const u32 next_page_idx = web_instruction_pc >> 16;
+							if (next_page_idx != cached_page_idx || !cached_page)
+							{
+								cached_page_idx = next_page_idx;
+								cached_page = ppu_web_dispatch_page_fast(next_page_idx);
+								if (!cached_page) break;
+							}
+							const u32 next_slot = (web_instruction_pc & 0xffff) / sizeof(u32);
+							if (const auto next_hook = cached_page->hook_raw(next_slot))
+							{
+								const auto op = vm::_ptr<u32>(web_instruction_pc);
+								const u32 opcode = *op;
+								if (web_record_compiled_history) [[unlikely]]
+								{
+									ppu_web_record_dispatch_state(*this, 5, web_instruction_pc, web_instruction_pc, 0);
+									ppu_web_record_boundary(*this, ppu_web_boundary_kind::hook_enter, web_instruction_pc);
+								}
+								next_hook(*this, {opcode}, op, &ppu_ret);
+								if (web_record_compiled_history) [[unlikely]]
+								{
+									ppu_web_record_boundary(*this, ppu_web_boundary_kind::hook_return, web_instruction_pc, 0, 0, 0, web_instruction_pc, cia);
+								}
+								web_counters.hle_entry();
+								continue;
+							}
+							aot_index = cached_page->aot_raw(next_slot);
+							if (!aot_index && web_jit_base)
+							{
+								const u32 tier = cached_page->jit_raw(next_slot);
+								if (tier && !(tier & ppu_web_jit_tag))
+								{
+									if (ppu_web_is_hot_placed_here(tier) || ppu_web_ensure_hot_placed_here(tier))
+									{
+										aot_index = tier;
+									}
+								}
+							}
+							if (aot_index) break;
+							if (!vm::check_addr<4>(web_instruction_pc, vm::page_executable)) [[unlikely]] break;
+							if (web_profile_blocks && web_instruction_pc < ppu_web_used_span)
+							{
+								auto& word = g_ppu_web_address_used[(web_instruction_pc / 4) / 64];
+								const u64 bit = 1ull << ((web_instruction_pc / 4) % 64);
+								if (!(word.raw() & bit)) [[unlikely]] word |= bit;
+							}
+							if (web_jit_base)
+							{
+								const u32 tier = cached_page->jit[next_slot].load(std::memory_order_acquire);
+								if (tier & ppu_web_jit_tag) ppu_web_jit_note(cached_page, next_slot, web_instruction_pc, tier);
+							}
+							if (web_fail_closed)
+							{
+								if (ppu_web_jit_compile_sync(web_instruction_pc))
+								{
+									aot_index = cached_page->jit_raw(next_slot);
+									if (aot_index && !(aot_index & ppu_web_jit_tag))
+									{
+										break;
+									}
+								}
+
+								ppu_web_dump_last_blocks(*this);
+								fmt::throw_exception("PPU AOT fail-closed: no compiled block for guest PC 0x%08x (last=0x%08x LR=0x%08x CTR=0x%08x r2=0x%08x r12=0x%08x)",
+									web_instruction_pc, g_ppu_web_last_pc.load(), static_cast<u32>(lr), static_cast<u32>(ctr), static_cast<u32>(gpr[2]), static_cast<u32>(gpr[12]));
+							}
+							const auto op = vm::_ptr<u32>(web_instruction_pc);
+							const u32 opcode = *op;
+							const auto fn = ppu_read(web_instruction_pc, opcode);
+							fn(*this, {opcode}, op, &ppu_ret);
+							web_counters.interpreted_entry();
+						}
+						if (!aot_index) break;
+					}
+					continue;
+				}
+			}
+		}
+		if (web_profile_blocks && web_instruction_pc < ppu_web_used_span)
+		{
+			auto& word = g_ppu_web_address_used[(web_instruction_pc / 4) / 64];
+			const u64 bit = 1ull << ((web_instruction_pc / 4) % 64);
+			if (!(word.raw() & bit)) [[unlikely]] word |= bit;
+		}
+		if (web_fail_closed)
+		{
+#ifdef RPCS3_STATIC_TITLE_LINK
+			if (const u32 owner_idx = rpcs3_web_lookup_static_title_fn(web_instruction_pc))
+			{
+				const u32 pair[2]{web_instruction_pc, owner_idx};
+				ppu_web_aot_register(pair, 1);
+				continue;
+			}
+#endif
+			if (ppu_web_jit_compile_sync(web_instruction_pc))
+			{
+				continue;
+			}
+
+			ppu_web_dump_last_blocks(*this);
+			fmt::throw_exception("PPU AOT fail-closed: no compiled block for guest PC 0x%08x (last=0x%08x LR=0x%08x CTR=0x%08x r2=0x%08x r12=0x%08x)",
+				web_instruction_pc, g_ppu_web_last_pc.load(), static_cast<u32>(lr), static_cast<u32>(ctr), static_cast<u32>(gpr[2]), static_cast<u32>(gpr[12]));
+		}
+		const auto op = vm::_ptr<u32>(web_instruction_pc);
+		const u32 opcode = *op;
+		const auto fn = ppu_read(cia, opcode);
+		fn(*this, {opcode}, op, &ppu_ret);
+		if (!web_reported_zero_pc && cia == 0 && web_instruction_pc != 0)
+		{
+			web_reported_zero_pc = true;
+			std::fprintf(stderr,
+				"RPCS3 Web PPU reached zero: from=0x%08x op=0x%08x lr=0x%08llx ctr=0x%08llx r2=0x%08llx r12=0x%08llx\n",
+				web_instruction_pc, static_cast<u32>(*op), lr, ctr, gpr[2], gpr[12]);
+		}
+		web_counters.interpreted_entry();
+#else
+		static const u32 native_trace_pc = []
+		{
+			const char* value = std::getenv("RPCS3_PPU_TRACE_PC");
+			return value ? static_cast<u32>(std::strtoul(value, nullptr, 0)) : 0u;
+		}();
+		static const u32 native_trace_match = []
+		{
+			const char* value = std::getenv("RPCS3_PPU_TRACE_MATCH");
+			return value ? static_cast<u32>(std::strtoul(value, nullptr, 0)) : 0u;
+		}();
+		static atomic_t<u32> native_trace_hits{0};
+		if (native_trace_pc && native_trace_pc == cia && (!native_trace_match || static_cast<u32>(gpr[25]) == native_trace_match || static_cast<u32>(gpr[29]) == native_trace_match) && native_trace_hits.fetch_add(1) < 64)
+		{
+			const auto read32 = [](u64 addr) -> u32
+			{
+				return addr <= 0xffff'ffffull && vm::check_addr<4>(static_cast<u32>(addr))
+					? static_cast<u32>(vm::read32(static_cast<u32>(addr))) : 0;
+			};
+			ppu_log.notice(
+				"PPU trace: pc=0x%08x id=0x%08x lr=0x%08x ctr=0x%08x r0=0x%08x r1=0x%08x r2=0x%08x "
+				"r3=0x%08x r4=0x%08x r5=0x%08x r6=0x%08x r7=0x%08x r8=0x%08x "
+				"r9=0x%08x r10=0x%08x r11=0x%08x r12=0x%08x r22=0x%08x r23=0x%08x r24=0x%08x r25=0x%08x "
+				"r26=0x%08x r27=0x%08x r28=0x%08x r29=0x%08x r30=0x%08x r31=0x%08x stack84=0x%08x "
+				"mem29=0x%08x mem3_18=0x%08x mem3_104=0x%08x mem3_108=0x%08x mem3_110=0x%08x "
+				"mem24_48=0x%08x mem24_5c=0x%08x mem24_60=0x%08x mem24_64=0x%08x mem25_18=0x%08x mem25_38=0x%08x",
+				cia, id, lr, ctr, gpr[0], gpr[1], gpr[2], gpr[3], gpr[4], gpr[5], gpr[6], gpr[7], gpr[8],
+				gpr[9], gpr[10], gpr[11], gpr[12], gpr[22], gpr[23], gpr[24],
+				gpr[25], gpr[26], gpr[27], gpr[28], gpr[29], gpr[30], gpr[31],
+				static_cast<u32>(vm::_ref<u32>(static_cast<u32>(gpr[1]) + 0x84)),
+				read32(gpr[29]), read32(gpr[3] + 0x18), read32(gpr[3] + 0x104), read32(gpr[3] + 0x108), read32(gpr[3] + 0x110),
+				read32(gpr[24] + 0x48), read32(gpr[24] + 0x5c), read32(gpr[24] + 0x60), read32(gpr[24] + 0x64),
+				read32(gpr[25] + 0x18), read32(gpr[25] + 0x38));
+		}
 		const auto op = reinterpret_cast<be_t<u32>*>(mem_ + u64{cia});
+		const auto cache = vm::g_exec_addr;
 		const auto fn = reinterpret_cast<ppu_intrp_func*>(cache + u64{cia} * 2);
-		fn->fn(*this, {*op}, op, state ? &ppu_ret : fn + 1);
+		fn->fn(*this, {*op}, op, state || native_trace_pc ? &ppu_ret : fn + 1);
+#endif
 	}
 }
 
 ppu_thread::~ppu_thread()
 {
+#ifdef RPCS3_WEB
+	if (libnet_resolver_result)
+		vm::dealloc(libnet_resolver_result, vm::main);
+#endif
 }
 
 ppu_thread::ppu_thread(const ppu_thread_params& param, std::string_view name, u32 _prio, int detached)
@@ -2909,6 +5193,17 @@ ppu_thread::ppu_thread(utils::serial& ar)
 
 	serialize_common(ar);
 
+#ifdef RPCS3_WEB
+	// The HLE return hook advances CIA before setting the return state, which
+	// is transient and is not serialized. Re-enter the hook if a checkpoint
+	// captured that boundary before fast_call consumed the return state.
+	const u32 return_hook = g_fxo->get<ppu_function_manager>().func_addr(1, true);
+	if (return_hook && cia == return_hook + sizeof(u32) && lr == return_hook)
+	{
+		cia = return_hook;
+	}
+#endif
+
 	// Restore jm_mask
 	jm_mask = nj ? 0x7F800000 : 0x7fff'ffff;
 
@@ -2921,7 +5216,7 @@ ppu_thread::ppu_thread(utils::serial& ar)
 			cmd_list
 			({
 				{ ppu_cmd::ptr_call, 0 },
-				std::bit_cast<u64>(&ppu_interrupt_thread_entry)
+				&ppu_interrupt_thread_entry
 			});
 		}
 	};
@@ -2981,13 +5276,12 @@ ppu_thread::ppu_thread(utils::serial& ar)
 		{
 			cmd_list
 			({
-				{ppu_cmd::ptr_call, 0}, +[](ppu_thread&) -> bool
+				{ppu_cmd::ptr_call, 0}, +[](ppu_thread&, ppu_opcode_t, be_t<u32>*, ppu_intrp_func*)
 				{
 					while (!Emu.IsStopped() && !g_fxo->get<init_pushed>().inited)
 					{
 						thread_ctrl::wait_on(g_fxo->get<init_pushed>().inited, 0);
 					}
-					return false;
 				}
 			});
 		}
@@ -2999,12 +5293,11 @@ ppu_thread::ppu_thread(utils::serial& ar)
 			cmd_push({ppu_cmd::initialize, 0});
 			cmd_list
 			({
-				{ppu_cmd::ptr_call, 0}, +[](ppu_thread&) -> bool
+				{ppu_cmd::ptr_call, 0}, +[](ppu_thread&, ppu_opcode_t, be_t<u32>*, ppu_intrp_func*)
 				{
 					auto& inited = g_fxo->get<init_pushed>().inited;
 					inited = 1;
 					inited.notify_all();
-					return true;
 				}
 			});
 		}
@@ -3015,18 +5308,40 @@ ppu_thread::ppu_thread(utils::serial& ar)
 			({
 				{ppu_cmd::ptr_call, 0},
 
-				+[](ppu_thread& ppu) -> bool
+				+[](ppu_thread& ppu, ppu_opcode_t, be_t<u32>*, ppu_intrp_func*)
 				{
-					const u32 op = vm::read32(ppu.cia);
-					const auto& table = g_fxo->get<ppu_interpreter_rt>();
+#ifdef RPCS3_WEB
+					// The subsequent fast_call owns the return hook. Running it here
+					// advances CIA into the descriptor after the hook.
+					if (ppu.cia == g_fxo->get<ppu_function_manager>().func_addr(1, true)) return;
+#endif
+					const auto instruction = vm::_ptr<u32>(ppu.cia);
+					const u32 op = *instruction;
 					ppu.loaded_from_savestate = true;
 					ppu.prio.raw().preserve_bit = 1;
-					table.decode(op)(ppu, {op}, vm::_ptr<u32>(ppu.cia), &ppu_ret);
+#ifdef RPCS3_WEB
+					const auto* page = ppu_web_dispatch_page_fast(ppu.cia >> 16);
+					if (const auto hook = page ? page->hook_raw((ppu.cia & 0xffff) / sizeof(u32)) : nullptr)
+					{
+						hook(ppu, {op}, instruction, &ppu_ret);
+					}
+					else if (op == ppu_instructions::SC(0))
+					{
+						ppu_execute_syscall(ppu, ppu.gpr[11]);
+					}
+					else if (g_web_strict_aot)
+					{
+						fmt::throw_exception("PPU AOT fail-closed: no restore hook at guest PC 0x%08x", ppu.cia);
+					}
+					else
+#endif
+					{
+						g_fxo->get<ppu_interpreter_rt>().decode(op)(ppu, {op}, instruction, &ppu_ret);
+					}
 					ppu.prio.raw().preserve_bit = 0;
 
 					ppu.optional_savestate_state->clear(); // Reset to writing state
 					ppu.loaded_from_savestate = false;
-					return true;
 				}
 			});
 
@@ -3034,6 +5349,15 @@ ppu_thread::ppu_thread(utils::serial& ar)
 		}
 
 		queue_intr_entry();
+#ifdef RPCS3_WEB
+		// An idle interrupt thread has already returned from its callback.
+		// Its next command comes from the RSX or interrupt service. Replaying
+		// the return hook as a thread entry puts it back to sleep on wakeup.
+		if (is_interrupt_thread && return_hook && cia == return_hook && lr == return_hook)
+		{
+			break;
+		}
+#endif
 		cmd_push({ppu_cmd::cia_call, 0});
 		break;
 	}
@@ -3206,6 +5530,9 @@ void ppu_thread::fast_call(u32 addr, u64 rtoc, bool is_thread_entry)
 	const auto old_lr = lr;
 	const auto old_func = current_function;
 	const auto old_fmt = g_tls_log_prefix;
+#ifdef RPCS3_WEB
+	ppu_web_record_boundary(*this, ppu_web_boundary_kind::fast_call, old_cia, 0, addr, 0, 0, 0);
+#endif
 
 	interrupt_thread_executing = true;
 	cia = addr;
@@ -3254,6 +5581,9 @@ void ppu_thread::fast_call(u32 addr, u64 rtoc, bool is_thread_entry)
 
 	auto at_ret = [&]()
 	{
+#ifdef RPCS3_WEB
+		ppu_web_record_boundary(*this, ppu_web_boundary_kind::fast_return, old_cia, 0, addr, 0, old_cia, cia);
+#endif
 		if (old_cia)
 		{
 			if (state & cpu_flag::again)
@@ -3386,8 +5716,68 @@ static void ppu_trace(u64 addr)
 	ppu_log.notice("Trace: 0x%llx", addr);
 }
 
+#if defined(LLVM_AVAILABLE) && !defined(RPCS3_WEB)
+static const auto& ppu_native_publish_probe_settings()
+{
+	static const auto settings = []
+	{
+		struct probe_settings
+		{
+			u32 pc = 0;
+			u32 reg = 0;
+			u32 offset = 0;
+			u32 ea = 0;
+			u32 first_flip = 0;
+		} result;
+		if (const char* setting = std::getenv("RPCS3_NATIVE_PPU_PUBLISH_PROBE"))
+		{
+			unsigned pc = 0, reg = 0, offset = 0, ea = 0;
+			char extra;
+			if (std::sscanf(setting, "%x:%u:%x:%x%c", &pc, &reg, &offset, &ea, &extra) == 4 &&
+				pc && ea && reg < 32 && (pc | offset | ea) % 4 == 0)
+				result = {pc, reg, offset, ea, 0};
+		}
+		if (const char* setting = std::getenv("RPCS3_NATIVE_SPU_DMA_PROBE_START_FLIP"))
+		{
+			unsigned flip = 0;
+			char extra;
+			if (std::sscanf(setting, "%u%c", &flip, &extra) == 1)
+				result.first_flip = flip;
+		}
+		return result;
+	}();
+	return settings;
+}
+
+u32 ppu_native_publish_probe_pc(u32& reg)
+{
+	const auto& probe = ppu_native_publish_probe_settings();
+	reg = probe.reg;
+	return probe.pc;
+}
+
+static void ppu_native_publish_probe(u32 base)
+{
+	const auto& probe = ppu_native_publish_probe_settings();
+	const u32 address = base + probe.offset;
+	if (address != probe.ea || (probe.first_flip && utils::frame_timing::position() < probe.first_flip))
+		return;
+	const auto observed_at = utils::frame_timing::now_us();
+	spu_descriptor_sample sample;
+	if (!spu_sample_descriptor(address, sample))
+		return;
+	static atomic_t<u32> samples{0};
+	if (samples.fetch_add(1) < 1024)
+	{
+		const auto span = sample.fingerprint ? spu_descriptor_span_hex(sample.span) : std::string{};
+		std::fprintf(stderr, "RPCS3 native PPU publish probe: pc=0x%08x ea=0x%08x monotonicUs=%.3f word=0x%08x fingerprint=%016llx span=%s\n",
+			probe.pc, address, observed_at, sample.word, static_cast<unsigned long long>(sample.fingerprint), span.c_str());
+	}
+}
+#endif
+
 template <typename T>
-static T ppu_load_acquire_reservation(ppu_thread& ppu, u32 addr)
+static T ppu_load_acquire_reservation(ppu_thread& ppu, u32 addr, u32 source_pc = 0)
 {
 	perf_meter<"LARX"_u32> perf0;
 
@@ -3396,10 +5786,32 @@ static T ppu_load_acquire_reservation(ppu_thread& ppu, u32 addr)
 
 	if (addr % sizeof(T))
 	{
-		fmt::throw_exception("PPU %s: Unaligned address: 0x%08x", sizeof(T) == 4 ? "LWARX" : "LDARX", addr);
+#ifdef RPCS3_WEB
+		ppu_web_dump_last_blocks(ppu);
+		PPUDisAsm disasm(cpu_disasm_mode::normal, vm::g_sudo_addr);
+		for (const u32 center : {source_pc, static_cast<u32>(ppu.cia)})
+		{
+			const u32 begin = center > 0x20 ? center - 0x20 : center;
+			std::fprintf(stderr, "RPCS3 Web PPU acquire code:");
+			for (u32 pc = begin; pc <= center + 0x20; pc += 4)
+			{
+				if (vm::check_addr<4>(pc))
+				{
+					disasm.disasm(pc);
+					std::fprintf(stderr, " [0x%08x: %s]", pc, disasm.last_opcode.c_str());
+				}
+			}
+			std::fputc('\n', stderr);
+		}
+#endif
+		fmt::throw_exception("PPU %s: Unaligned address: 0x%08x source=0x%08x cia=0x%08x lr=0x%08x ctr=0x%08x",
+			sizeof(T) == 4 ? "LWARX" : "LDARX", addr, source_pc, ppu.cia, static_cast<u32>(ppu.lr), static_cast<u32>(ppu.ctr));
 	}
 
 	// Always load aligned 64-bit value
+#ifdef RPCS3_WEB
+	vm::web_set_thread_rsrv_page(addr);
+#endif
 	auto& data = vm::_ref<const atomic_be_t<u64>>(addr & -8);
 	const u64 size_off = (sizeof(T) * 8) & 63;
 	const u64 data_off = (addr & 7) * 8;
@@ -3408,6 +5820,11 @@ static T ppu_load_acquire_reservation(ppu_thread& ppu, u32 addr)
 
 	u32 addr_mask = -1;
 
+#ifdef RPCS3_WEB
+	// In Web PPU AOT blocks, ppu.cia is not updated before direct lwarx/ldarx calls, so scanning from
+	// ppu.cia reads the block entry instead of the larx site and falsely triggers 128-byte writer_lock.
+	ppu.use_full_rdata = false;
+#else
 	if (const s32 max = g_cfg.core.ppu_128_reservations_loop_max_length)
 	{
 		// If we use it in HLE it means we want the accurate version
@@ -3464,13 +5881,18 @@ static T ppu_load_acquire_reservation(ppu_thread& ppu, u32 addr)
 	{
 		ppu.use_full_rdata = false;
 	}
+#endif
 
+#ifndef __EMSCRIPTEN__
 	if (ppu_log.trace && (addr & addr_mask) == (ppu.last_faddr & addr_mask))
 	{
 		ppu_log.trace(u8"LARX after fail: addr=0x%x, faddr=0x%x, time=%u c", addr, ppu.last_faddr, (perf0.get() - ppu.last_ftsc));
 	}
 
 	if ((addr & addr_mask) == (ppu.last_faddr & addr_mask) && (perf0.get() - ppu.last_ftsc) < 600 && (vm::reservation_acquire(addr) & -128) == ppu.last_ftime)
+#else
+	if ((addr & addr_mask) == (ppu.last_faddr & addr_mask) && (vm::reservation_acquire(addr) & -128) == ppu.last_ftime)
+#endif
 	{
 		be_t<u64> rdata;
 		std::memcpy(&rdata, &ppu.rdata[addr & 0x78], 8);
@@ -3535,10 +5957,23 @@ extern u64 ppu_ldarx(ppu_thread& ppu, u32 addr)
 	return ppu_load_acquire_reservation<u64>(ppu, addr);
 }
 
+extern u32 ppu_lwarx_at(ppu_thread& ppu, u32 addr, u32 source_pc)
+{
+	return ppu_load_acquire_reservation<u32>(ppu, addr, source_pc);
+}
+
+extern u64 ppu_ldarx_at(ppu_thread& ppu, u32 addr, u32 source_pc)
+{
+	return ppu_load_acquire_reservation<u64>(ppu, addr, source_pc);
+}
+
 template <typename T>
 static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 {
 	perf_meter<"STCX"_u32> perf0;
+#ifndef RPCS3_WEB
+	struct note_store_t { u32 addr; ~note_store_t() { vm::note_write(addr, sizeof(T)); } } note_store{ addr };
+#endif
 
 	if (addr % sizeof(T))
 	{
@@ -3701,19 +6136,26 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 
 			ppu.last_faddr = addr;
 			ppu.last_ftime = old_rtime & -128;
+#ifndef __EMSCRIPTEN__
 			ppu.last_ftsc = utils::get_tsc();
+#endif
 			std::memcpy(&ppu.rdata[addr & 0x78], &old_data, 8);
 		}
 
 		return false;
 	}())
 	{
+#ifdef RPCS3_WEB
+		vm::web_note_write_page(addr >> 12);
+		if (vm::g_web_rsx_wait_raddr.load(std::memory_order_relaxed) == (addr & -128u)) [[unlikely]]
+		{
+			vm::web_notify_rsx_waiter();
+		}
+#endif
 		extern atomic_t<u32> liblv2_begin, liblv2_end;
+		const bool is_liblv2_or_null = (ppu.cia >= liblv2_begin && ppu.cia < liblv2_end);
 
 		u32 notify = ppu.res_notify;
-
-		// Avoid notifications from lwmutex or sys_spinlock
-		const bool is_liblv2_or_null = (ppu.cia >= liblv2_begin && ppu.cia < liblv2_end);
 
 		if (!is_liblv2_or_null)
 		{
@@ -4685,7 +7127,9 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 					_main.name = ' '; // Make ppu_finalize work
 					Emu.ConfigurePPUCache();
 					ppu_initialize(_main, false, file_size);
+#if !defined(RPCS3_WEB_INTERPRETER_ONLY) && !(defined(RPCS3_WEB) && defined(RPCS3_PORTABLE_SPU_INTERPRETER))
 					spu_cache::initialize(false);
+#endif
 					ppu_finalize(_main, true);
 					_main = {};
 					g_fxo->get<spu_cache>() = std::move(current_cache);
@@ -4725,7 +7169,10 @@ extern void ppu_initialize()
 
 	std::optional<scoped_progress_dialog> progress_dialog(std::in_place, get_localized_string(localized_string_id::PROGRESS_DIALOG_ANALYZING_PPU_EXECUTABLE));
 
-	// Analyse executable
+	// Analyse executable. The analyser remains the semantic source for both
+	// whole-module AOT bundles and the fail-closed synchronous fallback, so a
+	// precompiled bundle must not suppress this pass.
+#if defined(RPCS3_WEB_INTERPRETER_ONLY)
 	if (!_main.analyse(0, _main.elf_entry, _main.seg0_code_end, _main.applied_patches, std::vector<u32>{}, [](){ return Emu.IsStopped(); }))
 	{
 		return;
@@ -4733,6 +7180,15 @@ extern void ppu_initialize()
 
 	// Validate analyser results (not required)
 	_main.validate(0);
+#else
+	if (!_main.analyse(0, _main.elf_entry, _main.seg0_code_end, _main.applied_patches, std::vector<u32>{}, [](){ return Emu.IsStopped(); }))
+	{
+		return;
+	}
+
+	// Validate analyser results (not required)
+	_main.validate(0);
+#endif
 
 	*progress_dialog = get_localized_string(localized_string_id::PROGRESS_DIALOG_SCANNING_PPU_MODULES);
 
@@ -4754,7 +7210,11 @@ extern void ppu_initialize()
 
 	idm::select<lv2_obj, lv2_prx>([&](u32, lv2_prx& _module)
 	{
+#if defined(RPCS3_WEB_INTERPRETER_ONLY)
+		if (_module.get_funcs().empty() && !(ppu_web_auto_recomp_enabled() && !_module.segs.empty()))
+#else
 		if (_module.get_funcs().empty())
+#endif
 		{
 			return;
 		}
@@ -4853,6 +7313,16 @@ extern void ppu_initialize()
 bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_size)
 {
 	ppu_log.notice("Entering ppu_initialize(const ppu_module&..)");
+	const ppu_codegen_policy codegen_policy = make_ppu_codegen_policy(ppu_backend_kind::jit, ppu_target_kind::native);
+
+	// The AOT backend is backed by the native LLVM object cache. Select that
+	// compiler even when the saved configuration still names the interpreter:
+	// the backend choice itself is what guarantees that guest instructions are
+	// never executed by the interpreter.
+	if (codegen_policy.backend == ppu_backend_kind::aot && g_cfg.core.ppu_decoder != ppu_decoder_type::llvm)
+	{
+		g_cfg.core.ppu_decoder.set(ppu_decoder_type::llvm);
+	}
 
 	struct log_guard
 	{
@@ -4869,41 +7339,47 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			return false;
 		}
 
-		auto& toc_manager = g_fxo->get<ppu_toc_manager>();
-
-		std::lock_guard lock(toc_manager.mutex);
-
-		auto& ppu_toc = toc_manager.toc_map;
-
-		for (const auto& func : info.get_funcs())
 		{
-			if (func.size && func.blocks.empty())
-			{
-				ppu_register_function_at(func.addr, func.size);
-			}
+			auto& toc_manager = g_fxo->get<ppu_toc_manager>();
+			std::lock_guard lock(toc_manager.mutex);
+			auto& ppu_toc = toc_manager.toc_map;
 
-			for (auto& block : func.blocks)
+			for (const auto& func : info.get_funcs())
 			{
-				if (!block.second)
+				if (func.size && func.blocks.empty())
 				{
-					continue;
+					ppu_register_function_at(func.addr, func.size);
 				}
 
-				if (g_fxo->is_init<ppu_far_jumps_t>() && !g_fxo->get<ppu_far_jumps_t>().get_targets(block.first, block.second).empty())
+				for (auto& block : func.blocks)
 				{
-					// Replace the block with ppu_far_jump
-					continue;
+					if (!block.second)
+					{
+						continue;
+					}
+
+					if (g_fxo->is_init<ppu_far_jumps_t>() && !g_fxo->get<ppu_far_jumps_t>().get_targets(block.first, block.second).empty())
+					{
+						// Replace the block with ppu_far_jump
+						continue;
+					}
+
+					ppu_register_function_at(block.first, block.second);
 				}
 
-				ppu_register_function_at(block.first, block.second);
-			}
-
-			if (g_cfg.core.ppu_debug && func.size && func.toc != umax && !ppu_get_far_jump(func.addr))
-			{
-				ppu_toc[func.addr] = func.toc;
-				write_to_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(func.addr), &ppu_check_toc);
+				if (g_cfg.core.ppu_debug && func.size && func.toc != umax && !ppu_get_far_jump(func.addr))
+				{
+					ppu_toc[func.addr] = func.toc;
+					ppu_write(func.addr, &ppu_check_toc);
+				}
 			}
 		}
+
+#if defined(RPCS3_WEB_INTERPRETER_ONLY)
+		// Whole-module static recompilation (when enabled) + dynamic block-JIT registration
+		ppu_web_recomp_module_sync(info);
+		ppu_web_jit_register_module(info);
+#endif
 
 		return false;
 	}
@@ -4918,10 +7394,15 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			{ "__error", reinterpret_cast<u64>(&ppu_error) },
 			{ "__check", reinterpret_cast<u64>(&ppu_check) },
 			{ "__trace", reinterpret_cast<u64>(&ppu_trace) },
+#if defined(LLVM_AVAILABLE) && !defined(RPCS3_WEB)
+			{ "__native_publish_probe", reinterpret_cast<u64>(&ppu_native_publish_probe) },
+#endif
 			{ "__syscall", reinterpret_cast<u64>(ppu_execute_syscall) },
 			{ "__get_tb", reinterpret_cast<u64>(get_timebased_time) },
 			{ "__lwarx", reinterpret_cast<u64>(ppu_lwarx) },
 			{ "__ldarx", reinterpret_cast<u64>(ppu_ldarx) },
+			{ "__lwarx_at", reinterpret_cast<u64>(ppu_lwarx_at) },
+			{ "__ldarx_at", reinterpret_cast<u64>(ppu_ldarx_at) },
 			{ "__stwcx", reinterpret_cast<u64>(ppu_stwcx) },
 			{ "__stdcx", reinterpret_cast<u64>(ppu_stdcx) },
 			{ "__dcbz", reinterpret_cast<u64>(+[](u32 addr){ alignas(64) static constexpr u8 z[128]{}; do_cell_atomic_128_store(addr, z); }) },
@@ -5000,12 +7481,17 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	bool compiled_new = false;
 
 	bool has_mfvscr = false;
+	const bool wasm_aot = !check_only && std::getenv("RPCS3_PPU_WASM_AOT_IR");
+	const auto flattened_functions = info.get_funcs();
+	const std::span<const ppu_function> function_source = wasm_aot && !info.functions.empty()
+		? std::span<const ppu_function>(info.functions)
+		: flattened_functions;
 
 	const bool is_being_used_in_emulation = vm::base(info.segs[0].addr) == info.segs[0].ptr;
 
 	const cpu_thread* cpu = cpu_thread::get_current();
 
-	for (auto& func : info.get_funcs())
+	for (const auto& func : function_source)
 	{
 		if (func.size == 0)
 		{
@@ -5289,19 +7775,20 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		info.attr += ppu_attr::has_mfvscr;
 	}
 
-	while (!jit_mod.init && fpos < info.get_funcs().size())
+	while (!jit_mod.init && fpos < function_source.size())
 	{
 		// Copy module information
 		ppu_module<lv2_obj> part;
 		part.copy_part(info);
+		std::vector<ppu_function> selected_functions;
 
 		// Overall block size in bytes
 		usz bsize = 0;
 		usz bcount = 0;
 
-		while (fpos < info.get_funcs().size())
+		while (fpos < function_source.size())
 		{
-			auto& func = info.get_funcs()[fpos];
+			const auto& func = function_source[fpos];
 
 			if (!func.size)
 			{
@@ -5348,10 +7835,21 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			part.local_bounds.first = std::min<u32>(part.local_bounds.first, func.addr);
 			part.local_bounds.second = std::max<u32>(part.local_bounds.second, func.addr + func.size);
 
+			if (wasm_aot)
+			{
+				selected_functions.push_back(func);
+			}
+
 			bsize += func.size;
 
 			fpos++;
 			bcount++;
+		}
+
+		if (wasm_aot)
+		{
+			part.parent = nullptr;
+			part.funcs = std::move(selected_functions);
 		}
 
 		// Compute module hash to generate (hopefully) unique object name
@@ -5451,7 +7949,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				sha1_update(&ctx, ensure(info.get_ptr<const u8>(func.addr)), func.size);
 			}
 
-			if (fpos >= info.get_funcs().size() || (module_counter % c_modules_per_jit) == (c_modules_per_jit - 1))
+			if (fpos >= function_source.size() || (module_counter % c_modules_per_jit) == (c_modules_per_jit - 1))
 			{
 				// Hash the entire function grouped addresses for the integrity of the symbol resolver function
 				// Potentially occuring during patches
@@ -5461,9 +7959,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 
 				constexpr auto compare = [](const ppu_function& a, u32 addr) { return a.addr < addr; };
 
-				const auto start = std::lower_bound(info.funcs.begin(), info.funcs.end(), local_jit_bounds->first, compare);
+				const auto start = std::lower_bound(function_source.begin(), function_source.end(), local_jit_bounds->first, compare);
 
-				std::span<const ppu_function> span_range{ start, std::lower_bound(start, info.funcs.end(), local_jit_bounds->second, compare) };
+				std::span<const ppu_function> span_range{ start, std::lower_bound(start, function_source.end(), local_jit_bounds->second, compare) };
 
 				for (const ppu_function& func : span_range)
 				{
@@ -5549,8 +8047,22 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			if (g_cfg.core.set_daz_and_ftz)
 				settings += ppu_settings::daz_and_ftz;
 
-			// Write version, hash, CPU, settings
-			fmt::append(obj_name, "v8-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
+			// Write the codegen policy, guest hash, CPU, and settings. The semantics
+			// version and optimization level are part of the object identity because
+			// either can change the generated machine code without changing guest bytes.
+			fmt::append(obj_name, "v9-kusa-%s-%s-%s-%s-%s-v%u.obj",
+				ppu_codegen_policy::cache_schema,
+				fmt::base57(output, 16),
+				fmt::base57(settings),
+				jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()),
+				codegen_policy.cache_tag(),
+				ppu_codegen_policy::semantics_version);
+#ifndef RPCS3_WEB
+			u32 probe_reg = 0;
+			if (const u32 probe_pc = ppu_native_publish_probe_pc(probe_reg); probe_pc &&
+				std::ranges::any_of(part.get_funcs(), [probe_pc](const auto& fn) { return probe_pc - fn.addr < fn.size; }))
+				fmt::append(obj_name, "-publish-%x-%u.obj", probe_pc, probe_reg);
+#endif
 		}
 
 		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())
@@ -5566,7 +8078,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		}
 
 		// Check object file
-		if (jit_compiler::check(cache_path + obj_name))
+		if (!wasm_aot && jit_compiler::check(cache_path + obj_name))
 		{
 			if (!is_being_used_in_emulation && !check_only)
 			{
@@ -5743,6 +8255,11 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		
 		thread_ctrl::set_name(old_name);
 		g_watchdog_hold_ctr--;
+	}
+
+	if (wasm_aot)
+	{
+		return true;
 	}
 
 	// Initialize compiler instance
@@ -5923,7 +8440,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		{
 			if (*inst_ptr == ppu_instructions::BLR() && reinterpret_cast<uptr>(ppu_read(addr)) == reinterpret_cast<uptr>(ppu_recompiler_fallback_ghc))
 			{
-				write_to_ptr_unsafe<ppu_intrp_func_t>(ppu_ptr(addr), BLR_func);
+				ppu_write(addr, BLR_func);
 			}
 		}
 	}
@@ -5944,16 +8461,22 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 {
 #ifdef LLVM_AVAILABLE
 	using namespace llvm;
+	const bool wasm_aot = std::getenv("RPCS3_PPU_WASM_AOT_IR");
+	const ppu_codegen_policy codegen_policy = make_ppu_codegen_policy(ppu_backend_kind::jit, ppu_target_kind::native);
 
 	// Create LLVM module
 	std::unique_ptr<Module> _module = std::make_unique<Module>(obj_name, jit.get_context());
 
 	// Initialize target
-	_module->setTargetTriple(Triple(jit_compiler::triple1()));
-	_module->setDataLayout(jit.get_engine().getTargetMachine()->createDataLayout());
+	_module->setTargetTriple(Triple(wasm_aot ? "wasm32-unknown-unknown" : jit_compiler::triple1()));
+	_module->setDataLayout(wasm_aot
+		? DataLayout("e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128")
+		: jit.get_engine().getTargetMachine()->createDataLayout());
 
 	// Initialize translator
-	PPUTranslator translator(jit.get_context(), _module.get(), module_part, jit.get_engine());
+	const auto branch_mode = std::getenv("RPCS3_PPU_WASM_RETURN_DISPATCH")
+		? ppu_wasm_branch_mode::return_to_dispatcher : ppu_wasm_branch_mode::tail_call;
+	PPUTranslator translator(jit.get_context(), _module.get(), module_part, jit.get_engine(), wasm_aot, branch_mode);
 
 	// Define some types
 	const auto _func = FunctionType::get(translator.get_type<void>(), {
@@ -5980,9 +8503,16 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 			}
 
 			const auto f = cast<Function>(_module->getOrInsertFunction(fmt::format("__0x%x", func.addr - reloc), _func).getCallee());
-			f->setCallingConv(CallingConv::GHC);
+			f->setCallingConv(wasm_aot ? CallingConv::C : CallingConv::GHC);
 			f->addParamAttr(1, llvm::Attribute::NoAlias);
 			f->addFnAttr(Attribute::NoUnwind);
+
+			if (wasm_aot)
+			{
+				// Blocks reach the browser through the module's block table, not as named exports
+				// (V8 allows 100,000 exports per module; a title has hundreds of thousands of blocks)
+				f->setVisibility(GlobalValue::HiddenVisibility);
+			}
 		}
 	}
 
@@ -5991,31 +8521,6 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 		{
 			translator.build_interpreter();
 		}
-
-		// Create the analysis managers.
-		// These must be declared in this order so that they are destroyed in the
-		// correct order due to inter-analysis-manager references.
-		LoopAnalysisManager lam;
-		FunctionAnalysisManager fam;
-		CGSCCAnalysisManager cgam;
-		ModuleAnalysisManager mam;
-
-		// Create the new pass manager builder.
-		// Take a look at the PassBuilder constructor parameters for more
-		// customization, e.g. specifying a TargetMachine or various debugging
-		// options.
-		PassBuilder pb;
-
-		// Register all the basic analyses with the managers.
-		pb.registerModuleAnalyses(mam);
-		pb.registerCGSCCAnalyses(cgam);
-		pb.registerFunctionAnalyses(fam);
-		pb.registerLoopAnalyses(lam);
-		pb.crossRegisterProxies(lam, fam, cgam, mam);
-
-		FunctionPassManager fpm;
-		// Basic optimizations
-		fpm.addPass(EarlyCSEPass());
 
 		u32 guest_code_size = 0;
 		u32 min_addr = umax;
@@ -6045,14 +8550,7 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 				min_addr = std::min<u32>(min_addr, mod_func.addr);
 
 				// Translate
-				if ([[maybe_unused]] const auto func = translator.Translate(mod_func))
-				{
-#ifdef ARCH_X64 // TODO
-					// Run optimization passes
-					fpm.run(*func, fam);
-#endif // ARCH_X64
-				}
-				else
+				if (!translator.Translate(mod_func))
 				{
 					Emu.Pause();
 					return;
@@ -6061,20 +8559,21 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 		}
 
 		// Run this only in one module for all functions compiled
-		if (module_part.jit_bounds)
+		if (module_part.jit_bounds && !wasm_aot)
 		{
-			if ([[maybe_unused]] const auto func = translator.GetSymbolResolver(module_part))
-			{
-#ifdef ARCH_X64 // TODO
-				// Run optimization passes
-				fpm.run(*func, fam);
-#endif // ARCH_X64
-			}
-			else
+			if (!translator.GetSymbolResolver(module_part))
 			{
 				Emu.Pause();
 				return;
 			}
+		}
+
+		// Match the AOT frontend's optimization policy. The old native path ran
+		// only EarlyCSE per function, leaving the JIT substantially below the
+		// quality of both the Wasm compiler and RPCS3's LLVM backend.
+		if (!wasm_aot)
+		{
+			llvm_opt::optimize_module(*_module, jit.get_engine().getTargetMachine(), codegen_policy.optimization);
 		}
 
 		//legacy::PassManager mpm;
@@ -6104,6 +8603,103 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 		}
 
 		ppu_log.notice("LLVM: %zu functions generated (code_size=0x%x, num_func=%d, max_addr(-)min_addr=0x%x)", _module->getFunctionList().size(), guest_code_size, num_func, max_addr - min_addr);
+	}
+
+	if (wasm_aot)
+	{
+		// Block table: { u32 count, [count x u32 guest_addr] } plus i32 __ppu_block_index_*(i32 i) returning
+		// block i's function table index. Materializing the address in code needs no data relocation, so a
+		// title with hundreds of thousands of blocks links without one giant relocation function.
+		{
+			std::map<u32, Function*> blocks;
+
+			for (const auto& func : module_part.get_funcs())
+			{
+				if (!func.size || std::count(module_part.excluded_funcs.begin(), module_part.excluded_funcs.end(), func.addr))
+				{
+					continue;
+				}
+
+				if (const auto f = _module->getFunction(fmt::format("__0x%x", func.addr - reloc)); f && !f->isDeclaration())
+				{
+					blocks.emplace(static_cast<u32>(func.addr - reloc), f);
+
+					for (const auto& [block_addr, block_size] : func.blocks)
+					{
+						if (block_size)
+						{
+							blocks.emplace(static_cast<u32>(block_addr - reloc), f);
+						}
+					}
+				}
+			}
+
+			std::string suffix = obj_name;
+			for (auto& c : suffix)
+			{
+				if (!std::isalnum(static_cast<u8>(c)))
+				{
+					c = '_';
+				}
+			}
+
+			std::vector<Constant*> addrs;
+			for (const auto& [addr, f] : blocks)
+			{
+				addrs.emplace_back(ConstantInt::get(translator.get_type<u32>(), addr));
+			}
+
+			const auto array_type = ArrayType::get(translator.get_type<u32>(), addrs.size());
+			const auto table_type = StructType::get(jit.get_context(), {translator.get_type<u32>(), array_type});
+			const auto init = ConstantStruct::get(table_type, {ConstantInt::get(translator.get_type<u32>(), addrs.size()), ConstantArray::get(array_type, addrs)});
+			const auto table = new GlobalVariable(*_module, table_type, true, GlobalValue::ExternalLinkage, init, "__ppu_blocks_" + suffix);
+			table->setAlignment(llvm::Align(4));
+
+			const auto index_type = FunctionType::get(translator.get_type<u32>(), {translator.get_type<u32>()}, false);
+			const auto index_fn = cast<Function>(_module->getOrInsertFunction("__ppu_block_index_" + suffix, index_type).getCallee());
+			index_fn->setCallingConv(CallingConv::C);
+			IRBuilder<> irb(BasicBlock::Create(jit.get_context(), "entry", index_fn));
+			const auto exit = BasicBlock::Create(jit.get_context(), "none", index_fn);
+			const auto sw = irb.CreateSwitch(index_fn->getArg(0), exit, ::size32(blocks));
+
+			u32 i = 0;
+			for (const auto& [_, f] : blocks)
+			{
+				const auto bb = BasicBlock::Create(jit.get_context(), "", index_fn);
+				sw->addCase(irb.getInt32(i), bb);
+				irb.SetInsertPoint(bb);
+				irb.CreateRet(irb.CreatePtrToInt(f, translator.get_type<u32>()));
+				++i;
+			}
+
+			irb.SetInsertPoint(exit);
+			irb.CreateRet(ConstantInt::get(translator.get_type<u32>(), 0));
+		}
+
+		std::string result;
+		raw_string_ostream out(result);
+		out << *_module;
+		std::string output_path = cache_path + obj_name + ".wasm.ll";
+		if (const char* output_dir = std::getenv("RPCS3_PPU_WASM_AOT_DIR"))
+		{
+			std::string directory = output_dir;
+			if (!directory.empty())
+			{
+				if (!directory.ends_with('/'))
+				{
+					directory += '/';
+				}
+				if (!fs::create_path(directory) && !fs::is_dir(directory))
+				{
+					ppu_log.error("LLVM: Failed to create Wasm AOT output directory %s", directory);
+					return;
+				}
+				const std::string filename = module_part.path.substr(module_part.path.find_last_of('/') + 1);
+				output_path = directory + filename + "-" + obj_name + ".wasm.ll";
+			}
+		}
+		fs::write_file(output_path, fs::rewrite, out.str());
+		return;
 	}
 
 	// Load or compile module

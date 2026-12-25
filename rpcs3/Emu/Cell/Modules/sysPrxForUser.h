@@ -12,6 +12,9 @@ using spu_printf_cb_t = vm::ptr<s32(u32 arg)>;
 
 // Aux
 
+void serialize_ppu_tls(utils::serial& ar);
+void restore_legacy_ppu_tls(u32 image_addr, u32 image_size, u32 memory_size);
+
 extern spu_printf_cb_t g_spu_printf_agcb;
 extern spu_printf_cb_t g_spu_printf_dgcb;
 extern spu_printf_cb_t g_spu_printf_atcb;

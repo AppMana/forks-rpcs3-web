@@ -158,10 +158,18 @@ public:
 	static const spu_function_t g_gateway;
 
 	// Longjmp to the end of the gateway function (native CC)
+#if defined(RPCS3_PORTABLE_SPU_INTERPRETER)
+	static void(*g_escape)(spu_thread*);
+#else
 	static void(*const g_escape)(spu_thread*);
+#endif
 
 	// Similar to g_escape, but doing tail call to the new function.
+#if defined(RPCS3_PORTABLE_SPU_INTERPRETER)
+	static void(*g_tail_escape)(spu_thread*, spu_function_t, u8*);
+#else
 	static void(*const g_tail_escape)(spu_thread*, spu_function_t, u8*);
+#endif
 
 	// Interpreter table (spu_itype -> ptr)
 	static std::array<u64, 256> g_interpreter_table;
@@ -879,7 +887,8 @@ public:
 	static void old_interpreter(spu_thread&, void* ls, u8*);
 
 	// Get the function data at specified address
-	spu_program analyse(const be_t<u32>* ls, u32 entry_point, std::map<u32, std::vector<u32>>* out_target_list = nullptr);
+	spu_program analyse(const be_t<u32>* ls, u32 entry_point, std::map<u32, std::vector<u32>>* out_target_list = nullptr,
+		std::vector<u32>* out_dispatch_targets = nullptr);
 
 	// Print analyser internal state
 	void dump(const spu_program& result, std::string& out, u32 block_min = 0, u32 block_max = SPU_LS_SIZE);
@@ -901,6 +910,12 @@ public:
 	// Create recompiler instance (LLVM)
 	static std::unique_ptr<spu_recompiler_base> make_llvm_recompiler(u8 magn = 0);
 
+
 	// Create recompiler instance (interpreter-based LLVM)
 	static std::unique_ptr<spu_recompiler_base> make_fast_llvm_recompiler();
 };
+
+#ifdef RPCS3_WEB
+// Browser LLVM tier: the side module the last spu_llvm_recompiler::compile() produced (web/host/rpcs3_spu_llvm_main.cpp)
+extern std::vector<u8> g_spu_web_llvm_output;
+#endif

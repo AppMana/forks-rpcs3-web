@@ -1135,14 +1135,14 @@ DECLARE(ppu_module_manager::cellSysutil)("cellSysutil", []()
 	cellSysutil_SysCache_init(); // cellSysCache functions
 
 	REG_FUNC(cellSysutil, _cellSysutilGetSystemParamInt);
-	REG_FUNC(cellSysutil, cellSysutilGetSystemParamInt);
-	REG_FUNC(cellSysutil, cellSysutilGetSystemParamString);
+	REG_FUNC(cellSysutil, cellSysutilGetSystemParamInt).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellSysutil, cellSysutilGetSystemParamString).flag(MFF_WEB_AOT_HLE);
 
-	REG_FUNC(cellSysutil, cellSysutilCheckCallback);
-	REG_FUNC(cellSysutil, cellSysutilRegisterCallback);
-	REG_FUNC(cellSysutil, cellSysutilUnregisterCallback);
+	REG_FUNC(cellSysutil, cellSysutilCheckCallback).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellSysutil, cellSysutilRegisterCallback).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellSysutil, cellSysutilUnregisterCallback).flag(MFF_WEB_AOT_HLE);
 
-	REG_FUNC(cellSysutil, cellSysutilGetBgmPlaybackStatus);
+	REG_FUNC(cellSysutil, cellSysutilGetBgmPlaybackStatus).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellSysutil, cellSysutilGetBgmPlaybackStatus2);
 	REG_FUNC(cellSysutil, cellSysutilEnableBgmPlayback);
 	REG_FUNC(cellSysutil, cellSysutilEnableBgmPlaybackEx);

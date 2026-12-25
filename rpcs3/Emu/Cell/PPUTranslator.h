@@ -7,11 +7,19 @@
 #include "PPUAnalyser.h"
 
 #include "util/types.hpp"
+#include <unordered_map>
+#include <unordered_set>
 
 template <typename T>
 struct ppu_module;
 
 struct lv2_obj;
+
+enum class ppu_wasm_branch_mode
+{
+	tail_call,
+	return_to_dispatcher,
+};
 
 class PPUTranslator final : public cpu_translator
 {
@@ -73,7 +81,23 @@ class PPUTranslator final : public cpu_translator
 	llvm::Value** const m_fc = m_locals + 131; // FPSCR bits (used partially)
 
 	llvm::Value* nan_vec4;
+
+	// Everything the constructors share once the context is bound
+	void prepare();
+	void RecordLrWrite(llvm::Value* value);
+	void RecordGpr11Write(llvm::Value* value);
 	bool m_may_be_mmio = false;
+	ppu_wasm_branch_mode m_wasm_branch_mode = ppu_wasm_branch_mode::tail_call;
+	bool m_wasm_aot = false;
+	bool m_wasm_inline_reads = false;
+	bool m_wasm_inline_writes = false;
+
+	// Block entry addresses translated into this module part (wasm AOT): calls to any other address go through the guest-address table
+	std::unordered_set<u32> m_wasm_part_blocks;
+	bool m_wasm_shadow_lr = false;
+	llvm::Value* m_wasm_expected_lr = nullptr;
+	std::unordered_map<u32, u32> m_wasm_hle_exports;
+	std::map<u32, llvm::BasicBlock*> m_wasm_local_blocks;
 
 #define DEF_VALUE(loc, glb, pos)\
 	llvm::Value*& loc = m_locals[pos];\
@@ -93,6 +117,8 @@ class PPUTranslator final : public cpu_translator
 
 #undef DEF_VALUE
 public:
+	void set_wasm_hle_exports(const std::unordered_map<u32, u32>& exports) { m_wasm_hle_exports = exports; }
+	void add_wasm_direct_targets(const std::vector<u32>& addrs) { m_wasm_part_blocks.insert(addrs.begin(), addrs.end()); }
 
 	template <typename T>
 	value_t<T> get_vr(u32 vr)
@@ -153,7 +179,13 @@ public:
 	llvm::Value* RotateLeft(llvm::Value* arg, llvm::Value* n);
 
 	// Emit function call
-	void CallFunction(u64 target, llvm::Value* indirect = nullptr);
+	void CallFunction(u64 target, llvm::Value* indirect = nullptr, bool link = false);
+
+	// wasm AOT: tail-call the compiled block registered for a guest address, or store cia and return when none is
+	void WasmCallThroughTable(llvm::Value* target, llvm::Value* seg0);
+
+	// wasm AOT: byte-masked 16-byte store through the checked accessors (stvlx/stvrx)
+	void WasmMaskedStore16(llvm::Value* aligned_addr, llvm::Value* data, llvm::Value* mask);
 
 	// Emit state check mid-block
 	void TestAborted();
@@ -169,6 +201,7 @@ public:
 
 	// Write global registers
 	void FlushRegisters();
+	void ResetLocalRegisters();
 
 	// Load gpr
 	llvm::Value* GetGpr(u32 r, u32 num_bits = 64);
@@ -336,7 +369,12 @@ public:
 	// Handle compilation errors
 	void CompilationError(std::string_view error);
 
-	PPUTranslator(llvm::LLVMContext& context, llvm::Module* _module, const ppu_module<lv2_obj>& info, llvm::ExecutionEngine& engine);
+#ifdef RPCS3_WEB
+	// Browser compiler: the target machine stands in for the execution engine (Utilities/JIT.h)
+	PPUTranslator(llvm::LLVMContext& context, llvm::Module* _module, const ppu_module<lv2_obj>& info, llvm::TargetMachine& target, bool wasm_aot, ppu_wasm_branch_mode branch_mode = ppu_wasm_branch_mode::tail_call);
+#else
+	PPUTranslator(llvm::LLVMContext& context, llvm::Module* _module, const ppu_module<lv2_obj>& info, llvm::ExecutionEngine& engine, bool wasm_aot = false, ppu_wasm_branch_mode branch_mode = ppu_wasm_branch_mode::tail_call);
+#endif
 	~PPUTranslator();
 
 	// Get thread context struct type

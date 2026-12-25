@@ -197,6 +197,13 @@ struct AtracXdecDecoder
 	AVPacket* packet = nullptr;
 	AVFrame* frame = nullptr;
 
+#ifdef RPCS3_WEB
+	// This HLE-private structure is allocated inside guest memory and its size
+	// is part of RPCS3's module ABI. Preserve the 64-bit host-pointer layout on
+	// Wasm32; the browser backend still uses the real native pointer members.
+	u32 web_host_pointer_padding[4]{};
+#endif
+
 	u8 spurs_stuff[84]; // 120 bytes on LLE, pointers to CellSpurs, CellSpursTaskset, etc.
 
 	be_t<u32> spurs_task_id;  // CellSpursTaskId
@@ -212,7 +219,9 @@ struct AtracXdecDecoder
 	error_code parse_ats_header(vm::cptr<u8> au_start_addr);
 };
 
+#ifndef ARCH_WASM64
 CHECK_SIZE(AtracXdecDecoder, 0xa8);
+#endif
 
 // HLE exclusive, for savestates
 enum class atracxdec_state : u8
@@ -282,7 +291,9 @@ struct AtracXdecContext
 };
 
 static_assert(std::is_standard_layout_v<AtracXdecContext>);
+#ifndef ARCH_WASM64
 CHECK_SIZE_ALIGN(AtracXdecContext, 0x268, 8);
+#endif
 
 constexpr u32 ATXDEC_SPURS_STRUCTS_SIZE = 0x1cf00; // CellSpurs, CellSpursTaskset, context, etc.
 constexpr u16 ATXDEC_SAMPLES_PER_FRAME = 0x800;

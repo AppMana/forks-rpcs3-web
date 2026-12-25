@@ -425,6 +425,15 @@ extern void dump_executable(std::span<const u8> data, const ppu_module<lv2_obj>*
 	}
 }
 
+#ifdef RPCS3_WEB
+u32 g_rpcs3_web_clocks_scale = 24;
+// The host's SPU decoder choice (rpcs3_web_set_spu_decoder); the config default is asmjit
+spu_decoder_type g_rpcs3_web_spu_decoder = spu_decoder_type::asmjit;
+// The host's SPU block size choice (rpcs3_web_set_spu_block_size)
+spu_block_size_type g_rpcs3_web_spu_block_size = spu_block_size_type::safe;
+bool g_rpcs3_web_spu_accurate_dma = false;
+#endif
+
 void Emulator::Init()
 {
 	// Log LLVM version
@@ -440,7 +449,9 @@ void Emulator::Init()
 		logged_llvm = true;
 	}
 
+#if !defined(RPCS3_WEB_INTERPRETER_ONLY)
 	jit_runtime::initialize();
+#endif
 
 	const std::string emu_dir = rpcs3::utils::get_emu_dir();
 	auto make_path_verbose = [&](const std::string& path, bool must_exist_outside_emu_dir)
@@ -489,6 +500,21 @@ void Emulator::Init()
 	// Reset defaults, cache them
 	g_cfg_vfs.from_default();
 	g_cfg.from_default();
+#ifdef RPCS3_WEB
+	// The browser default is 10% guest clock; rpcs3_web_set_clock_scale overrides it and Init() (which
+	// runs again on Load) must keep the override
+	g_cfg.core.clocks_scale.set(g_rpcs3_web_clocks_scale);
+	g_cfg.core.spu_decoder.set(g_rpcs3_web_spu_decoder);
+	g_cfg.core.spu_block_size.set(g_rpcs3_web_spu_block_size);
+	g_cfg.core.spu_accurate_dma.set(g_rpcs3_web_spu_accurate_dma);
+	// Wasm atomics require natural alignment, while guest lwmutex storage is only
+	// guaranteed four-byte alignment. Keep browser synchronization on C++ HLE.
+	g_cfg.core.hle_lwmutex.set(true);
+	g_cfg.core.rsx_fifo_accuracy.set(rsx_fifo_mode::fast);
+	g_cfg.savestate.compatible_mode.set(true);
+	g_cfg.savestate.suspend_emu.set(false);
+	g_cfg.savestate.start_paused.set(false);
+#endif
 	g_cfg.name.clear();
 
 	// Not all renderers are known at compile time, so set a provided default if possible
@@ -932,17 +958,20 @@ bool Emulator::BootRsxCapture(const std::string& path)
 	vm::init();
 	g_fxo->init(false);
 
+#ifndef RPCS3_WEB
 	// Initialize progress dialog
 	g_fxo->init<named_thread<progress_dialog_server>>();
 
 	// Initialize performance monitor
 	g_fxo->init<named_thread<perf_monitor>>();
+#endif
 
 	// PS3 'executable'
 	m_state = system_state::ready;
 	GetCallbacks().on_ready();
 
 	GetCallbacks().init_gs_render(nullptr);
+	rsx::get_current_renderer()->replaying_capture = true;
 	GetCallbacks().init_pad_handler("");
 
 	GetCallbacks().on_run(false);
@@ -986,11 +1015,13 @@ bool Emulator::BootBigPictureMode()
 	vm::init();
 	g_fxo->init(false);
 
+#ifndef RPCS3_WEB
 	// Initialize progress dialog
 	g_fxo->init<named_thread<progress_dialog_server>>();
 
 	// Initialize performance monitor
 	g_fxo->init<named_thread<perf_monitor>>();
+#endif
 
 	// No PS3 executable is loaded. GSRender/pad_thread only exist to host the Big Picture Mode overlay.
 	m_state = system_state::ready;
@@ -1055,6 +1086,11 @@ game_boot_result Emulator::BootGame(const std::string& path, const std::string& 
 	{
 		return game_boot_result::currently_restricted;
 	}
+
+#ifdef RPCS3_WEB
+	extern void ppu_web_capture_libraries_control();
+	ppu_web_capture_libraries_control();
+#endif
 
 	auto save_args = std::make_tuple(m_path, m_path_original, argv, envp, data, disc, klic, hdd1, m_config_mode, m_config_path, m_db_config);
 
@@ -1135,6 +1171,11 @@ game_boot_result Emulator::BootGame(const std::string& path, const std::string& 
 void Emulator::SetForceBoot(bool force_boot)
 {
 	m_force_boot = force_boot;
+}
+
+void Emulator::SetHoldAtEntry(bool hold_at_entry)
+{
+	m_hold_at_entry = hold_at_entry;
 }
 
 void Emulator::SetContinuousMode(bool continuous_mode)
@@ -1366,12 +1407,28 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 					fmt::throw_exception("TAR desrialization failed: Invalid size. TAR size: 0x%x, path='%s', ar: %s", size, path, *m_ar);
 				}
 
+#ifdef __EMSCRIPTEN__
+				if (size == 0)
+				{
+					fs::remove_all(path, true);
+				}
+				else
+				{
+					fs::create_path(path);
+				}
+
+				if (!special_file.empty())
+				{
+					fs::write_file<true>(special_file, fs::rewrite);
+				}
+#else
 				fs::remove_all(path, size == 0);
 
 				if (!special_file.empty())
 				{
 					fs::write_file<true>(special_file, fs::write_new);
 				}
+#endif
 
 				if (size)
 				{
@@ -1607,6 +1664,14 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 				sys_log.error("HDD1 has been used to store executable in path redirection!");
 				m_path = rpcs3::utils::get_hdd1_dir();
 				m_path += std::string_view(argv[0]).substr(9);
+			}
+			else if (argv[0].starts_with("/app_home/"sv))
+			{
+				m_path = vfs::get(argv[0]);
+				if (m_path.empty() || !fs::is_file(m_path))
+				{
+					m_path = std::string(std::string_view(argv[0]).substr(9));
+				}
 			}
 			else
 			{
@@ -2019,7 +2084,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 					return;
 				}
 
+#if !defined(RPCS3_WEB_INTERPRETER_ONLY) && !(defined(RPCS3_WEB) && defined(RPCS3_PORTABLE_SPU_INTERPRETER))
 				spu_cache::initialize(false);
+#endif
 
 				// Exit "process"
 				CallFromMainThread([this]
@@ -2274,11 +2341,13 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			sys_log.notice("Disk: %s, Dir: %s", vfs::get("/dev_bdvd"), m_game_dir);
 		}
 
+#ifndef RPCS3_WEB
 		// Initialize progress dialog
 		g_fxo->init<named_thread<progress_dialog_server>>();
 
 		// Initialize performance monitor
 		g_fxo->init<named_thread<perf_monitor>>();
+#endif
 
 		const std::string disc_sfo_dir = vfs::get("/dev_bdvd/PS3_GAME/PARAM.SFO");
 
@@ -2778,7 +2847,8 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			}
 		}
 
-		const bool autostart = m_ar || (std::exchange(m_force_boot, false) || g_cfg.misc.autostart);
+		const bool autostart_requested = m_ar || (std::exchange(m_force_boot, false) || g_cfg.misc.autostart);
+		const bool autostart = autostart_requested && !m_hold_at_entry;
 
 		if (IsReady())
 		{
@@ -2821,7 +2891,10 @@ void Emulator::Run(bool start_playtime)
 
 void Emulator::RunPPU()
 {
-	ensure(IsStarting());
+	if (!IsStarting() && !IsRunning())
+	{
+		return;
+	}
 
 	bool signalled_thread = false;
 
@@ -3115,6 +3188,7 @@ void Emulator::Resume()
 	// Print and reset debug data collected
 	if (g_cfg.core.ppu_decoder == ppu_decoder_type::_static && g_cfg.core.ppu_debug)
 	{
+#ifndef RPCS3_WEB
 		PPUDisAsm dis_asm(cpu_disasm_mode::dump, vm::g_sudo_addr);
 
 		std::string dump;
@@ -3142,6 +3216,7 @@ void Emulator::Resume()
 		{
 			ppu_log.notice("[RESUME] Dumping instruction stats:%s", dump);
 		}
+#endif
 	}
 
 	// Try to resume
@@ -3620,6 +3695,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 
 	if (auto rsx = g_fxo->try_get<rsx::thread>())
 	{
+		rsx->set_saving_renderer_state(savestate);
 		*static_cast<cpu_thread*>(rsx) = thread_state::aborting;
 	}
 
@@ -3876,7 +3952,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 				ar(std::endian::native == std::endian::little);
 				ar(g_cfg.savestate.state_inspection_mode.get());
 
-				ar(usz{10 + sizeof(usz) + sizeof(u8)}); // Offset of versioning data (fixed to the following data)
+				ar(u64{10 + sizeof(u64) + sizeof(u8)}); // Offset of versioning data (fixed to the following data)
 
 				{
 					// Gather versions because with compressed format going back and patching offset is not efficient
@@ -4165,7 +4241,9 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			*stop_watchdog = thread_state::finished;
 			static_cast<void>(init_mtx->reset());
 
+#if !defined(RPCS3_WEB_INTERPRETER_ONLY)
 			jit_runtime::finalize();
+#endif
 
 			perf_stat_base::report();
 

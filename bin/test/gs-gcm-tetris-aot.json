@@ -1,0 +1,202 @@
+{
+  "schema": 1,
+  "source": "gs_gcm_tetris.elf",
+  "sourceSha256": "2a564792c578b73afaf394f9cfea5b470b468dd20c15b83185cf8bbe348e8e99",
+  "fragmentCount": 5,
+  "fragmentBytes": [
+    11971934,
+    10051537,
+    11172041,
+    10089565,
+    4156727
+  ],
+  "linkedIrBytes": 47429948,
+  "wasmBytes": 6345859,
+  "wasmSha256": "b9b060b192992a1c8c595f693668208b30b00b28d9628fa24168856ce67ef651",
+  "imports": [
+    {
+      "module": "env",
+      "name": "memory",
+      "kind": "memory"
+    },
+    {
+      "module": "env",
+      "name": "__indirect_function_table",
+      "kind": "table"
+    },
+    {
+      "module": "env",
+      "name": "__stack_pointer",
+      "kind": "global"
+    },
+    {
+      "module": "env",
+      "name": "__memory_base",
+      "kind": "global"
+    },
+    {
+      "module": "env",
+      "name": "__table_base",
+      "kind": "global"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_write32_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_write8_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "__check",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_read8_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_read32_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_write64_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_read16_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_write16_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "rpcs3_web_vm_read64_raw",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "__syscall",
+      "kind": "function"
+    },
+    {
+      "module": "env",
+      "name": "__get_tb",
+      "kind": "function"
+    }
+  ],
+  "exportCount": 24555,
+  "guestBlockExportCount": 24530,
+  "runtimeExports": [
+    {
+      "name": "__wasm_call_ctors",
+      "kind": "function"
+    },
+    {
+      "name": "__tls_base",
+      "kind": "global"
+    },
+    {
+      "name": "__tls_size",
+      "kind": "global"
+    },
+    {
+      "name": "__tls_align",
+      "kind": "global"
+    },
+    {
+      "name": "__wasm_init_tls",
+      "kind": "function"
+    },
+    {
+      "name": "__ppu_block_index_v8_kusa_AUzHt606E8hmQvFaqVU9Rh_00001t_znver3_obj",
+      "kind": "function"
+    },
+    {
+      "name": "fma",
+      "kind": "function"
+    },
+    {
+      "name": "__ppu_block_index_v8_kusa_R98NGNCZjfy2vxxPd7H1Rb_00001t_znver3_obj",
+      "kind": "function"
+    },
+    {
+      "name": "__ashlti3",
+      "kind": "function"
+    },
+    {
+      "name": "__ppu_block_index_v8_kusa_RpYct1C6z8vQF6pLkJ9Y7N_00001t_znver3_obj",
+      "kind": "function"
+    },
+    {
+      "name": "__lshrti3",
+      "kind": "function"
+    },
+    {
+      "name": "__trap",
+      "kind": "function"
+    },
+    {
+      "name": "__ashrti3",
+      "kind": "function"
+    },
+    {
+      "name": "__ppu_block_index_v8_kusa_Va2FCWJeygqFyYEUv5Avoj_00001t_znver3_obj",
+      "kind": "function"
+    },
+    {
+      "name": "__ppu_block_index_v8_kusa_hQzon8m8EfXCtfWoNQsx2j_0004YN_znver3_obj",
+      "kind": "function"
+    },
+    {
+      "name": "__ppu_blocks_v8_kusa_AUzHt606E8hmQvFaqVU9Rh_00001t_znver3_obj",
+      "kind": "global"
+    },
+    {
+      "name": "__ppu_blocks_v8_kusa_R98NGNCZjfy2vxxPd7H1Rb_00001t_znver3_obj",
+      "kind": "global"
+    },
+    {
+      "name": "__ppu_blocks_v8_kusa_RpYct1C6z8vQF6pLkJ9Y7N_00001t_znver3_obj",
+      "kind": "global"
+    },
+    {
+      "name": "__ppu_blocks_v8_kusa_Va2FCWJeygqFyYEUv5Avoj_00001t_znver3_obj",
+      "kind": "global"
+    },
+    {
+      "name": "__ppu_blocks_v8_kusa_hQzon8m8EfXCtfWoNQsx2j_0004YN_znver3_obj",
+      "kind": "global"
+    },
+    {
+      "name": "scalbn",
+      "kind": "function"
+    },
+    {
+      "name": "__dso_handle",
+      "kind": "global"
+    },
+    {
+      "name": "__wasm_first_page_end",
+      "kind": "global"
+    },
+    {
+      "name": "__wasm_init_memory_flag",
+      "kind": "global"
+    },
+    {
+      "name": "__wasm_init_memory",
+      "kind": "function"
+    }
+  ]
+}

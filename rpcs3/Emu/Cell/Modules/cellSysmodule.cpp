@@ -7,7 +7,9 @@
 #include "Emu/Cell/lv2/sys_prx.h"
 #include "Emu/Cell/lv2/sys_ss.h"
 #include "Emu/Cell/PPUModule.h"
+#include "Emu/VFS.h"
 #include "Emu/savestate_utils.hpp"
+#include "Emu/system_config.h"
 #include "sysPrxForUser.h"
 #include "util/bit_set.hpp"
 
@@ -419,9 +421,16 @@ static error_code load_module(ppu_thread& ppu, u8 module_idx, u32 args, vm::ptr<
 		return CELL_OK;
 	}
 
-	if (loaded_count == smax
-		|| ppu_execute<&sys_lwmutex_lock>(ppu, s_sysmodule_context.ptr(&sysmodule_context::mutex), 0) != CELL_OK)
+	const error_code lock_result = loaded_count == smax
+		? CELL_SYSMODULE_ERROR_FATAL
+		: ppu_execute<&sys_lwmutex_lock>(ppu, s_sysmodule_context.ptr(&sysmodule_context::mutex), 0);
+
+	if (lock_result != CELL_OK)
 	{
+#ifdef RPCS3_WEB
+		std::fprintf(stderr, "RPCS3 Web cellSysmodule load failed: path=%s loaded_count=%d lock=0x%x\n", path.data(), loaded_count, lock_result + 0u);
+#endif
+		cellSysmodule.error("load_module failed: path=\"%s\", loaded_count=%d, lock=0x%x", path, loaded_count, lock_result + 0u);
 		return CELL_SYSMODULE_ERROR_FATAL;
 	}
 
@@ -731,6 +740,20 @@ extern error_code sysmoduleModuleStart(ppu_thread& ppu, u32 args, vm::ptr<void> 
 	return CELL_OK; // SYS_PRX_RESIDENT
 }
 
+#ifdef RPCS3_WEB
+extern error_code sysmoduleInitializeWeb(ppu_thread& ppu)
+{
+	const vm::var<sys_lwmutex_attribute_t> lwmutex_attr
+	{{
+		.protocol = SYS_SYNC_PRIORITY,
+		.recursive = SYS_SYNC_NOT_RECURSIVE,
+		.name_u64 = "_smolwm"_u64
+	}};
+
+	return ppu_execute<&sys_lwmutex_create>(ppu, s_sysmodule_context.ptr(&sysmodule_context::mutex), +lwmutex_attr);
+}
+#endif
+
 error_code cellSysmoduleInitialize()
 {
 	cellSysmodule.notice("cellSysmoduleInitialize()");
@@ -797,6 +820,21 @@ error_code cellSysmoduleLoadModule(ppu_thread& ppu, u16 id)
 	}
 
 	cellSysmodule.notice("cellSysmoduleLoadModule(id=0x%x)", id);
+
+#ifdef RPCS3_WEB
+	// On PS3, sysmoduleModuleStart loads DEFAULT_MODULES (including CELL_SYSMODULE_SPURS
+	// -> external/libsre.sprx) before main(). When liblv2/libsysmodule are HLE'd on web,
+	// ensure libsre.sprx is loaded and started through the normal sys_prx path on the
+	// first cellSysmoduleLoadModule call so games that rely on DEFAULT_MODULES (e.g.
+	// Tekken 6 calling cellSpursQueuePopBody) get real libsre.sprx exports.
+	if (id != CELL_SYSMODULE_SPURS
+		&& s_sysmodule_context->module_states[CELL_SYSMODULE_SPURS].loaded_count == 0
+		&& !g_cfg.core.libraries_control.get_set().count("libsre.sprx:hle")
+		&& fs::is_file(vfs::get("/dev_flash/sys/external/libsre.sprx")))
+	{
+		load_module(ppu, CELL_SYSMODULE_SPURS, 0, vm::null);
+	}
+#endif
 
 	if (id < INTERNAL_MODULES_OFFSET)
 	{
@@ -1377,12 +1415,12 @@ DECLARE(ppu_module_manager::cellSysmodule)("cellSysmodule", []()
 		cellSysmoduleSetDebugmode(false);
 	};
 
-	REG_FUNC(cellSysmodule, cellSysmoduleInitialize);
-	REG_FUNC(cellSysmodule, cellSysmoduleFinalize);
+	REG_FUNC(cellSysmodule, cellSysmoduleInitialize).flag(MFF_PERFECT);
+	REG_FUNC(cellSysmodule, cellSysmoduleFinalize).flag(MFF_PERFECT);
 	REG_FUNC(cellSysmodule, cellSysmoduleSetMemcontainer);
-	REG_FUNC(cellSysmodule, cellSysmoduleLoadModule);
-	REG_FUNC(cellSysmodule, cellSysmoduleUnloadModule);
-	REG_FUNC(cellSysmodule, cellSysmoduleIsLoaded);
+	REG_FUNC(cellSysmodule, cellSysmoduleLoadModule).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellSysmodule, cellSysmoduleUnloadModule).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellSysmodule, cellSysmoduleIsLoaded).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellSysmodule, cellSysmoduleGetImagesize);
 	REG_FUNC(cellSysmodule, cellSysmoduleFetchImage);
 	REG_FUNC(cellSysmodule, cellSysmoduleUnloadModuleInternal);

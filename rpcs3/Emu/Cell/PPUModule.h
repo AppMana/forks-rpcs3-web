@@ -32,7 +32,17 @@ enum ppu_static_module_flags : u32
 	MFF_FORCED_HLE = (1 << 0), // Always call HLE function
 	MFF_PERFECT    = (1 << 1), // Indicates complete implementation and LLE interchangeability
 	MFF_HIDDEN     = (1 << 2), // Invisible variable for internal use (TODO)
+	MFF_SPURS_TASKSET = (1 << 3), // HLE needs the offline SPURS taskset resource record
+	MFF_SPURS_TASKSET_EXIT_CODE = (1 << 4), // HLE also needs the extended taskset's SPU exit-code program
+	MFF_SPURS_JOB_CHAIN = (1 << 5), // HLE needs the offline SPURS job-chain policy and callback
+	MFF_SPURS_INITIALIZE = (1 << 6), // HLE needs the SPURS kernel images and handler entries
+	MFF_SPURS_FINALIZE = (1 << 7), // HLE needs the SPURS default system workload teardown
+	MFF_WEB_AOT_HLE = (1 << 8), // Native compatibility binding for Web AOT packages
+	MFF_FIBER_SCHEDULER = (1 << 9), // HLE shares the audited libfiber scheduler ABI
+	MFF_WEB_HLE_TRANSFER = (1 << 10), // Hook can commit a different guest continuation
 };
+
+constexpr u32 ppu_web_aot_hle_flags = MFF_FORCED_HLE | MFF_PERFECT | MFF_WEB_AOT_HLE;
 
 // HLE function information
 struct ppu_static_function
@@ -121,6 +131,8 @@ public:
 	static const ppu_static_module* get_module(const std::string& name);
 
 	static void initialize_modules();
+
+	static std::string aot_hle_catalog();
 
 	template <auto* Func>
 	static auto& register_static_function(const char* _module, const char* name, ppu_intrp_func_t func, u32 fnid)

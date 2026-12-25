@@ -27,7 +27,7 @@ namespace vm
 	inline atomic_t<u64>& reservation_acquire(u32 addr)
 	{
 		// Access reservation info: stamp and the lock bit
-		return *reinterpret_cast<atomic_t<u64>*>(g_reservations + (addr & 0xff80) / 2);
+		return *reinterpret_cast<atomic_t<u64>*>(g_reservations + (addr & rsrv_addr_mask) / 2);
 	}
 
 	// Update reservation status
@@ -103,7 +103,7 @@ namespace vm
 
 	atomic_t<u32>* reservation_notifier_notify(u32 raddr, u64 rtime, bool postpone = false);
 
-	u64 reservation_lock_internal(u32, atomic_t<u64>&);
+	u64 reservation_lock_internal(u32, atomic_t<u64>&, u8 required_page_flags);
 
 	void reservation_shared_lock_internal(atomic_t<u64>&);
 
@@ -117,7 +117,9 @@ namespace vm
 		return false;
 	}
 
-	inline std::pair<atomic_t<u64>&, u64> reservation_lock(u32 addr)
+	template <typename OnContended = std::nullptr_t>
+	inline std::pair<atomic_t<u64>&, u64> reservation_lock(u32 addr, u8 required_page_flags = page_writable, u32* slow_paths = nullptr,
+		OnContended on_contended = nullptr)
 	{
 		auto res = &vm::reservation_acquire(addr);
 		auto rtime = res->load();
@@ -126,7 +128,10 @@ namespace vm
 		{
 			static atomic_t<u64> no_lock{};
 
-			rtime = reservation_lock_internal(addr, *res);
+			if (slow_paths) ++*slow_paths;
+			if constexpr (!std::is_same_v<OnContended, std::nullptr_t>)
+				on_contended();
+			rtime = reservation_lock_internal(addr, *res, required_page_flags);
 
 			if (rtime == umax)
 			{
@@ -173,6 +178,7 @@ namespace vm
 				old_time = res.fetch_add(127);
 			}
 
+			vm::note_write(static_cast<u32>(ptr.addr()), sizeof(T));
 			if constexpr (Ack)
 				reservation_notifier_notify(addr, old_time);
 			return;
@@ -193,8 +199,12 @@ namespace vm
 				}
 			}
 
-			if (Ack && result)
-				reservation_notifier_notify(addr, old_time);
+			if (result)
+			{
+				vm::note_write(static_cast<u32>(ptr.addr()), sizeof(T));
+				if constexpr (Ack)
+					reservation_notifier_notify(addr, old_time);
+			}
 			return result;
 		}
 	}
@@ -251,11 +261,16 @@ namespace vm
 		}
 	}
 
-	template <bool Ack = false, typename T, typename F>
+	template <bool Ack = false, bool WebNotify = true, typename T, typename F>
 	inline SAFE_BUFFERS(auto) light_op(T& data, F op)
 	{
-		// Optimized real ptr -> vm ptr conversion, simply UB if out of range
+		// Optimized real ptr -> vm ptr conversion. Wasm32 uses the reverse page
+		// table because guest memory is no longer one fixed host alias.
+#ifdef RPCS3_WEB
+		const u32 addr = static_cast<u32>(vm::get_addr(&data));
+#else
 		const u32 addr = static_cast<u32>(reinterpret_cast<const u8*>(&data) - g_base_addr);
+#endif
 
 		// Use "super" pointer to prevent access violation handling during atomic op
 		const auto sptr = vm::get_super_ptr<T>(addr);
@@ -279,26 +294,37 @@ namespace vm
 			vm::reservation_shared_lock_internal(res);
 		}
 
-		if constexpr (std::is_void_v<std::invoke_result_t<F, T&>>)
+		const auto finish_write = [&]()
 		{
-			std::invoke(op, *sptr);
 			res += 127;
+#ifdef RPCS3_WEB
+			if constexpr (WebNotify)
+			{
+				vm::note_write(addr, sizeof(T));
+			}
+			else
+			{
+				vm::web_note_write_addr(addr, sizeof(T), false);
+			}
+#else
+			vm::note_write(addr, sizeof(T));
 
 			if constexpr (Ack)
 			{
 				res.notify_all();
 			}
+#endif
+		};
+
+		if constexpr (std::is_void_v<std::invoke_result_t<F, T&>>)
+		{
+			std::invoke(op, *sptr);
+			finish_write();
 		}
 		else
 		{
 			auto result = std::invoke(op, *sptr);
-			res += 127;
-
-			if constexpr (Ack)
-			{
-				res.notify_all();
-			}
-
+			finish_write();
 			return result;
 		}
 	}
@@ -306,7 +332,7 @@ namespace vm
 	template <bool Ack = false, typename T, typename F>
 	inline SAFE_BUFFERS(auto) atomic_op(T& data, F op)
 	{
-		return light_op<Ack, T>(data, [&](T& data)
+		return light_op<Ack, true, T>(data, [&](T& data)
 		{
 			return data.atomic_op(op);
 		});
@@ -315,7 +341,7 @@ namespace vm
 	template <bool Ack = false, typename T, typename F>
 	inline SAFE_BUFFERS(auto) fetch_op(T& data, F op)
 	{
-		return light_op<Ack, T>(data, [&](T& data)
+		return light_op<Ack, true, T>(data, [&](T& data)
 		{
 			return data.fetch_op(op);
 		});

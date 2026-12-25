@@ -5,9 +5,14 @@
 #include "../Memory/vm_ptr.h"
 #include "Utilities/lockless.h"
 #include "Utilities/BitField.h"
+#ifdef RPCS3_WEB
+#include "Utilities/mutex.h"
+#endif
 
 #include "util/logs.hpp"
 #include "util/v128.hpp"
+
+#include <cstring>
 
 LOG_CHANNEL(ppu_log, "PPU");
 
@@ -92,8 +97,10 @@ struct cmd64
 
 	template <typename T, typename T2 = std::common_type_t<T>>
 	cmd64(const T& value)
-		: m_data(std::bit_cast<u64, T2>(value))
 	{
+		static_assert(sizeof(T2) <= sizeof(m_data));
+		const T2 converted = value;
+		std::memcpy(&m_data, &converted, sizeof(converted));
 	}
 
 	template <typename T1, typename T2>
@@ -110,7 +117,10 @@ struct cmd64
 	template <typename T>
 	T as() const
 	{
-		return std::bit_cast<T>(m_data);
+		static_assert(sizeof(T) <= sizeof(m_data));
+		T result{};
+		std::memcpy(&result, &m_data, sizeof(result));
+		return result;
 	}
 
 	template <typename T>
@@ -260,6 +270,43 @@ public:
 	// Optimization: precomputed java-mode mask for handling denormals
 	u32 jm_mask = 0x7f80'0000;
 
+	// Last cross-instance AOT branch. Kept in the guest context so the generated
+	// Wasm can record it without crossing another module boundary.
+	u32 web_dispatch_source{};
+	u32 web_dispatch_target{};
+	u32 web_dispatch_index{};
+	u32 web_dispatch_r0{};
+	u32 web_dispatch_r1{};
+	u32 web_dispatch_r2{};
+	u32 web_dispatch_lr{};
+	u32 web_dispatch_kind{};
+	u32 web_dispatch_prev_source{};
+	u32 web_dispatch_prev_target{};
+	u32 web_dispatch_prev_index{};
+	u32 web_dispatch_prev_r0{};
+	u32 web_dispatch_prev_r1{};
+	u32 web_dispatch_prev_r2{};
+	u32 web_dispatch_prev_lr{};
+	u32 web_dispatch_prev_kind{};
+	u32 web_dispatch_r3{};
+	u32 web_dispatch_r4{};
+	u32 web_dispatch_r11{};
+	u32 web_dispatch_r12{};
+	u32 web_dispatch_prev_r3{};
+	u32 web_dispatch_prev_r4{};
+	u32 web_dispatch_prev_r11{};
+	u32 web_dispatch_prev_r12{};
+	u64 web_dispatch_r2_full{};
+	u64 web_dispatch_prev_r2_full{};
+	u32 web_hle_target{};
+	u32 web_hle_fnid{};
+	u32 web_hle_return_pc{};
+	u32 web_hle_lr_before{};
+	u32 web_hle_stack_lr{};
+	u32 web_hle_expected{};
+	u32 web_hle_actual{};
+	u32 web_hle_after{};
+
 	u32 raddr{0}; // Reservation addr
 	u64 rtime{0};
 	alignas(64) std::byte rdata[128]{}; // Reservation data
@@ -301,6 +348,11 @@ public:
 	const char* current_function{}; // Current function name for diagnosis, optimized for speed.
 	const char* last_function{}; // Sticky copy of current_function, is not cleared on function return
 	const char* current_module{}; // Current module name, for savestates.
+#ifdef RPCS3_WEB
+	atomic_t<u32> libnet_tls_generation = 0;
+	shared_mutex libnet_context_mutex;
+	u32 libnet_resolver_result = 0; // Guest buffer returned by gethostbyname.
+#endif
 
 	const bool is_interrupt_thread; // True for interrupts-handler threads
 
@@ -372,10 +424,13 @@ public:
 
 	ppu_thread* next_cpu{}; // LV2 sleep queues' node link
 	ppu_thread* next_ppu{}; // LV2 PPU running queue's node link
-	bool ack_suspend = false;
+	atomic_t<bool> ack_suspend{false};
 
 	be_t<u64>* get_stack_arg(s32 i, u64 align = alignof(u64));
 	void exec_task();
+#ifdef RPCS3_WEB
+	bool exec_task_slice();
+#endif
 	void fast_call(u32 addr, u64 rtoc, bool is_thread_entry = false);
 
 	static std::pair<vm::addr_t, u32> stack_push(u32 size, u32 align_v);

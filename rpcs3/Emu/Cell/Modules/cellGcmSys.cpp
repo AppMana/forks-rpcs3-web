@@ -213,10 +213,12 @@ u32 cellGcmGetReport(u32 type, u32 index)
 	if (index >= 2048)
 	{
 		cellGcmSys.error("cellGcmGetReport: Wrong local index (%d)", index);
+		return umax;
 	}
 
-	if (type < 1 || type > 5) {
-		return -1;
+	if (type < 1 || type > 5)
+	{
+		return umax;
 	}
 
 	vm::ptr<CellGcmReportData> local_reports = _cellGcmFunc12();
@@ -389,10 +391,28 @@ u32 g_defaultCommandBufferBegin, g_defaultCommandBufferFragmentCount;
 // Called by cellGcmInit
 error_code _cellGcmInitBody(ppu_thread& ppu, vm::pptr<CellGcmContextData> context, u32 cmdSize, u32 ioSize, u32 ioAddress)
 {
+	// This HLE call allocates and maps VM ranges before it reaches the sys_rsx
+	// helpers which normally add the wait state. A PPU registered with the VM
+	// passive-lock protocol must advertise that it is safe for a writer here.
+	ppu.state += cpu_flag::wait;
 	cellGcmSys.warning("_cellGcmInitBody(context=**0x%x, cmdSize=0x%x, ioSize=0x%x, ioAddress=0x%x)", context, cmdSize, ioSize, ioAddress);
+#ifdef RPCS3_WEB
+	std::fprintf(stderr, "RPCS3 Web GCM init: entered cmd=0x%x io=0x%x address=0x%x\n", cmdSize, ioSize, ioAddress);
+#endif
 
 	auto& gcm_cfg = g_fxo->get<gcm_config>();
+#ifdef RPCS3_WEB
+	const bool gcmio_acquired = gcm_cfg.gcmio_mutex.try_lock();
+	std::fprintf(stderr, "RPCS3 Web GCM init: gcmio_mutex fast-path acquired=%d free=%d lockable=%d waiters=%d\n",
+		gcmio_acquired, gcm_cfg.gcmio_mutex.is_free(), gcm_cfg.gcmio_mutex.is_lockable(), gcm_cfg.gcmio_mutex.has_waiters());
+	if (!gcmio_acquired)
+	{
+		gcm_cfg.gcmio_mutex.lock();
+	}
+	std::lock_guard lock(gcm_cfg.gcmio_mutex, std::adopt_lock);
+#else
 	std::lock_guard lock(gcm_cfg.gcmio_mutex);
+#endif
 
 	gcm_cfg.current_config.ioAddress = 0;
 	gcm_cfg.current_config.localAddress = 0;
@@ -405,6 +425,9 @@ error_code _cellGcmInitBody(ppu_thread& ppu, vm::pptr<CellGcmContextData> contex
 		gcm_cfg.local_addr = rsx::constants::local_mem_base;
 		vm::falloc(gcm_cfg.local_addr, gcm_cfg.local_size, vm::video);
 	}
+#ifdef RPCS3_WEB
+	std::fprintf(stderr, "RPCS3 Web GCM init: local memory mapped\n");
+#endif
 
 	cellGcmSys.warning("*** local memory(addr=0x%x, size=0x%x)", gcm_cfg.local_addr, gcm_cfg.local_size);
 
@@ -426,12 +449,21 @@ error_code _cellGcmInitBody(ppu_thread& ppu, vm::pptr<CellGcmContextData> contex
 	render->local_mem_size = gcm_cfg.local_size;
 
 	ensure(sys_rsx_device_map(ppu, vm::var<u64>{}, vm::null, 0x8) == CELL_OK);
+#ifdef RPCS3_WEB
+	std::fprintf(stderr, "RPCS3 Web GCM init: RSX device mapped\n");
+#endif
 	ensure(sys_rsx_context_allocate(ppu, vm::var<u32>{}, vm::var<u64>{}, vm::var<u64>{}, vm::var<u64>{}, 0, gcm_cfg.system_mode) == CELL_OK);
+#ifdef RPCS3_WEB
+	std::fprintf(stderr, "RPCS3 Web GCM init: RSX context allocated\n");
+#endif
 
 	if (gcmMapEaIoAddress(ppu, ioAddress, 0, ioSize, false) != CELL_OK)
 	{
 		return CELL_GCM_ERROR_FAILURE;
 	}
+#ifdef RPCS3_WEB
+	std::fprintf(stderr, "RPCS3 Web GCM init: EA/IO mapped\n");
+#endif
 
 	gcm_cfg.current_config.ioSize = ioSize;
 	gcm_cfg.current_config.ioAddress = ioAddress;
@@ -445,6 +477,8 @@ error_code _cellGcmInitBody(ppu_thread& ppu, vm::pptr<CellGcmContextData> contex
 
 	g_defaultCommandBufferBegin = ioAddress;
 	g_defaultCommandBufferFragmentCount = cmdSize / (32 * 1024);
+	gcm_cfg.default_cmd_buffer_begin = g_defaultCommandBufferBegin;
+	gcm_cfg.default_cmd_buffer_frag_count = g_defaultCommandBufferFragmentCount;
 
 	gcm_cfg.gcm_info.context_addr = rsx_ctxaddr;
 	gcm_cfg.gcm_info.control_addr = render->dma_address;
@@ -470,6 +504,9 @@ error_code _cellGcmInitBody(ppu_thread& ppu, vm::pptr<CellGcmContextData> contex
 	render->intr_thread = idm::get_unlocked<named_thread<ppu_thread>>(static_cast<u32>(*_tid));
 	render->intr_thread->state -= cpu_flag::stop;
 	thread_ctrl::notify(*render->intr_thread);
+#ifdef RPCS3_WEB
+	std::fprintf(stderr, "RPCS3 Web GCM init: complete\n");
+#endif
 
 	return CELL_OK;
 }
@@ -603,6 +640,9 @@ ret_type gcmSetPrepareFlip(ppu_thread& ppu, vm::ptr<CellGcmContextData> ctxt, u3
 	if (!old_api && ctxt.addr() == gcm_cfg.gcm_info.context_addr)
 	{
 		vm::_ptr<CellGcmControl>(gcm_cfg.gcm_info.control_addr)->put += cmd_size;
+#ifdef RPCS3_WEB
+		vm::web_note_write(gcm_cfg.gcm_info.control_addr + offsetof(CellGcmControl, put), sizeof(u32));
+#endif
 	}
 
 	return static_cast<ret_type>(not_an_error(id));
@@ -838,7 +878,21 @@ error_code cellGcmGetCurrentDisplayBufferId(vm::ptr<u8> id)
 
 void cellGcmSetInvalidateTile(u8 index)
 {
-	cellGcmSys.todo("cellGcmSetInvalidateTile(index=%d)", index);
+	cellGcmSys.trace("cellGcmSetInvalidateTile(index=%d)", index);
+
+	if (index >= rsx::limits::tiles_count)
+	{
+		return;
+	}
+
+	auto& gcm_cfg = g_fxo->get<gcm_config>();
+	std::lock_guard lock(gcm_cfg.gcmio_mutex);
+	if (gcm_cfg.tiles_addr && !sys_rsx_context_attribute(0x5555'5555, 0x300, index, 0, 0, 0))
+	{
+		const u32 tile_addr = gcm_cfg.tiles_addr + index * sizeof(CellGcmTileInfo);
+		*vm::_ptr<CellGcmTileInfo>(tile_addr) = {};
+		vm::note_write(tile_addr, sizeof(CellGcmTileInfo));
+	}
 }
 
 error_code cellGcmTerminate()
@@ -977,6 +1031,13 @@ error_code cellGcmAddressToOffset(u32 address, vm::ptr<u32> offset)
 	// Address in main memory else check
 	else
 	{
+		// The main-memory table ends where the RSX local-memory range begins.
+		// An address outside both ranges must not index into the inverse table.
+		if (address >= rsx::constants::local_mem_base)
+		{
+			return CELL_GCM_ERROR_FAILURE;
+		}
+
 		const u32 upper12Bits = gcm_cfg.offsetTable.ioAddress[address >> 20];
 
 		// If the address is mapped in IO
@@ -1030,6 +1091,11 @@ error_code cellGcmIoOffsetToAddress(u32 ioOffset, vm::ptr<u32> address)
 error_code gcmMapEaIoAddress(ppu_thread& ppu, u32 ea, u32 io, u32 size, bool is_strict)
 {
 	if (!size || (ea & 0xFFFFF) || (io & 0xFFFFF) || (size & 0xFFFFF))
+	{
+		return CELL_GCM_ERROR_FAILURE;
+	}
+
+	if (ea >= rsx::constants::local_mem_base || size > rsx::constants::local_mem_base - ea)
 	{
 		return CELL_GCM_ERROR_FAILURE;
 	}
@@ -1103,27 +1169,25 @@ error_code cellGcmMapMainMemory(ppu_thread& ppu, u32 ea, u32 size, vm::ptr<u32> 
 	std::lock_guard lock(gcm_cfg.gcmio_mutex);
 
 	// Use the offset table to find the next free io address
-	for (u32 io = 0, end = (rsx::get_current_renderer()->main_mem_size - gcm_cfg.reserved_size) >> 20, unmap_count = 1; io < end; unmap_count++)
+	const u32 end = (rsx::get_current_renderer()->main_mem_size - gcm_cfg.reserved_size) >> 20;
+	const u32 pages = size >> 20;
+	for (u32 page = 0, free_pages = 0; page < end; ++page)
 	{
-		if (gcm_cfg.offsetTable.eaAddress[io + unmap_count - 1] > 0xBFF)
+		if (gcm_cfg.offsetTable.eaAddress[page] < std::size(gcm_cfg.IoMapTable))
 		{
-			if (unmap_count >= (size >> 20))
-			{
-				io <<= 20;
-
-				if (auto error = gcmMapEaIoAddress(ppu, ea, io, size, false))
-				{
-					return error;
-				}
-
-				*offset = io;
-				return CELL_OK;
-			}
+			free_pages = 0;
+			continue;
 		}
-		else
+		if (++free_pages == pages)
 		{
-			io += unmap_count;
-			unmap_count = 0;
+			const u32 io = (page + 1 - pages) << 20;
+			if (auto error = gcmMapEaIoAddress(ppu, ea, io, size, false))
+			{
+				return error;
+			}
+
+			*offset = io;
+			return CELL_OK;
 		}
 	}
 
@@ -1153,7 +1217,19 @@ error_code cellGcmReserveIoMapSize(u32 size)
 
 error_code GcmUnmapIoAddress(ppu_thread& ppu, gcm_config& gcm_cfg, u32 io)
 {
-	if (u32 ea = gcm_cfg.offsetTable.eaAddress[io >>= 20], size = gcm_cfg.IoMapTable[ea]; size)
+	io >>= 20;
+	if (io >= (rsx::get_current_renderer()->main_mem_size >> 20))
+	{
+		return CELL_GCM_ERROR_FAILURE;
+	}
+
+	const u32 ea = gcm_cfg.offsetTable.eaAddress[io];
+	if (ea >= std::size(gcm_cfg.IoMapTable) || gcm_cfg.offsetTable.ioAddress[ea] != io)
+	{
+		return CELL_GCM_ERROR_FAILURE;
+	}
+
+	if (const u32 size = gcm_cfg.IoMapTable[ea]; size)
 	{
 		if (auto error = sys_rsx_context_iounmap(ppu, 0x55555555, io << 20, size << 20))
 		{
@@ -1437,11 +1513,14 @@ error_code cellGcmGpadCaptureSnapshot(u32 num)
  */
 static std::pair<u32, u32> getNextCommandBufferBeginEnd(u32 current)
 {
-	u32 currentRange = (current - g_defaultCommandBufferBegin) / (32 * 1024);
-	if (currentRange >= g_defaultCommandBufferFragmentCount - 1)
-		return std::make_pair(g_defaultCommandBufferBegin + 4096, g_defaultCommandBufferBegin + 32 * 1024 - 4);
-	return std::make_pair(g_defaultCommandBufferBegin + (currentRange + 1) * 32 * 1024,
-		g_defaultCommandBufferBegin + (currentRange + 2) * 32 * 1024 - 4);
+	const auto& gcm_cfg = g_fxo->get<gcm_config>();
+	const u32 cmd_begin = gcm_cfg.default_cmd_buffer_begin ? gcm_cfg.default_cmd_buffer_begin : g_defaultCommandBufferBegin;
+	const u32 frag_count = gcm_cfg.default_cmd_buffer_frag_count ? gcm_cfg.default_cmd_buffer_frag_count : g_defaultCommandBufferFragmentCount;
+	u32 currentRange = (current - cmd_begin) / (32 * 1024);
+	if (currentRange >= frag_count - 1)
+		return std::make_pair(cmd_begin + 4096, cmd_begin + 32 * 1024 - 4);
+	return std::make_pair(cmd_begin + (currentRange + 1) * 32 * 1024,
+		cmd_begin + (currentRange + 2) * 32 * 1024 - 4);
 }
 
 static u32 getOffsetFromAddress(u32 address)
@@ -1449,24 +1528,6 @@ static u32 getOffsetFromAddress(u32 address)
 	const u32 upper = g_fxo->get<gcm_config>().offsetTable.ioAddress[address >> 20]; // 12 bits
 	ensure(upper != 0xFFFF);
 	return (upper << 20) | (address & 0xFFFFF);
-}
-
-/**
- * Returns true if getPos is a valid position in command buffer and not between
- * bufferBegin and bufferEnd which are absolute memory address
- */
-static bool isInCommandBufferExcept(u32 getPos, u32 bufferBegin, u32 bufferEnd)
-{
-	// Is outside of default command buffer :
-	// It's in a call/return statement
-	// Conservatively return false here
-	if (getPos < getOffsetFromAddress(g_defaultCommandBufferBegin + 4096) &&
-		getPos > getOffsetFromAddress(g_defaultCommandBufferBegin + g_defaultCommandBufferFragmentCount * 32 * 1024))
-		return false;
-	if (getPos >= getOffsetFromAddress(bufferBegin) &&
-		getPos <= getOffsetFromAddress(bufferEnd))
-		return false;
-	return true;
 }
 
 s32 cellGcmCallback(ppu_thread& ppu, vm::ptr<CellGcmContextData> context, u32 count)
@@ -1484,16 +1545,29 @@ s32 cellGcmCallback(ppu_thread& ppu, vm::ptr<CellGcmContextData> context, u32 co
 	u32 offset = getOffsetFromAddress(newCommandBuffer.first);
 	// Write jump instruction
 	*context->current = RSX_METHOD_OLD_JUMP_CMD | offset;
+#ifdef RPCS3_WEB
+	// The FIFO can be waiting on either PUT or the command it points to.
+	vm::web_note_write(gcm_cfg.gcm_info.control_addr + offsetof(CellGcmControl, put), sizeof(u32));
+	vm::web_note_write(context->current.addr(), sizeof(u32));
+#endif
 	// Update current command buffer
 	context->begin.set(newCommandBuffer.first);
 	context->current.set(newCommandBuffer.first);
 	context->end.set(newCommandBuffer.second);
 
 	// Wait for rsx to "release" the new command buffer
+	const u32 cmd_begin = gcm_cfg.default_cmd_buffer_begin ? gcm_cfg.default_cmd_buffer_begin : g_defaultCommandBufferBegin;
+	const u32 frag_count = gcm_cfg.default_cmd_buffer_frag_count ? gcm_cfg.default_cmd_buffer_frag_count : g_defaultCommandBufferFragmentCount;
+	const u64 ring_begin = getOffsetFromAddress(cmd_begin);
+	const u64 ring_end = ring_begin + u64{frag_count} * 32 * 1024;
+	const u32 fragment_end = getOffsetFromAddress(newCommandBuffer.second);
 	while (true)
 	{
-		u32 getPos = ctrl.get.load();
-		if (isInCommandBufferExcept(getPos, newCommandBuffer.first, newCommandBuffer.second))
+		const u32 getPos = ctrl.get.load();
+		// GET can prove this fragment is free only while it points to a
+		// different fragment of the default ring.
+		if (getPos >= ring_begin + 4096 && getPos < ring_end &&
+			(getPos < offset || getPos > fragment_end))
 			break;
 
 		if (ppu.test_stopped())
@@ -1513,10 +1587,10 @@ DECLARE(ppu_module_manager::cellGcmSys)("cellGcmSys", []()
 {
 	// Data Retrieval
 	REG_FUNC(cellGcmSys, cellGcmGetCurrentField);
-	REG_FUNC(cellGcmSys, cellGcmGetLabelAddress);
+	REG_FUNC(cellGcmSys, cellGcmGetLabelAddress).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmGetNotifyDataAddress);
 	REG_FUNC(cellGcmSys, _cellGcmFunc12);
-	REG_FUNC(cellGcmSys, cellGcmGetReport);
+	REG_FUNC(cellGcmSys, cellGcmGetReport).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmGetReportDataAddress);
 	REG_FUNC(cellGcmSys, cellGcmGetReportDataAddressLocation);
 	REG_FUNC(cellGcmSys, cellGcmGetReportDataLocation);
@@ -1524,9 +1598,9 @@ DECLARE(ppu_module_manager::cellGcmSys)("cellGcmSys", []()
 	REG_FUNC(cellGcmSys, cellGcmGetTimeStampLocation).flag(MFF_FORCED_HLE); // Ditto
 
 	// Command Buffer Control
-	REG_FUNC(cellGcmSys, cellGcmGetControlRegister);
-	REG_FUNC(cellGcmSys, cellGcmGetDefaultCommandWordSize);
-	REG_FUNC(cellGcmSys, cellGcmGetDefaultSegmentWordSize);
+	REG_FUNC(cellGcmSys, cellGcmGetControlRegister).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellGcmSys, cellGcmGetDefaultCommandWordSize).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellGcmSys, cellGcmGetDefaultSegmentWordSize).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmInitDefaultFifoMode);
 	REG_FUNC(cellGcmSys, cellGcmSetDefaultFifoSize);
 
@@ -1534,31 +1608,31 @@ DECLARE(ppu_module_manager::cellGcmSys)("cellGcmSys", []()
 	REG_FUNC(cellGcmSys, cellGcmBindTile);
 	REG_FUNC(cellGcmSys, cellGcmBindZcull);
 	REG_FUNC(cellGcmSys, cellGcmDumpGraphicsError);
-	REG_FUNC(cellGcmSys, cellGcmGetConfiguration);
+	REG_FUNC(cellGcmSys, cellGcmGetConfiguration).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmGetDisplayBufferByFlipIndex);
-	REG_FUNC(cellGcmSys, cellGcmGetFlipStatus);
+	REG_FUNC(cellGcmSys, cellGcmGetFlipStatus).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmGetFlipStatus2);
 	REG_FUNC(cellGcmSys, cellGcmGetLastFlipTime);
 	REG_FUNC(cellGcmSys, cellGcmGetLastFlipTime2);
 	REG_FUNC(cellGcmSys, cellGcmGetLastSecondVTime);
-	REG_FUNC(cellGcmSys, cellGcmGetTiledPitchSize);
+	REG_FUNC(cellGcmSys, cellGcmGetTiledPitchSize).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmGetVBlankCount);
 	REG_FUNC(cellGcmSys, cellGcmGetVBlankCount2);
 	REG_FUNC(cellGcmSys, cellGcmSysGetLastVBlankTime);
 	REG_FUNC(cellGcmSys, _cellGcmFunc1);
 	REG_FUNC(cellGcmSys, _cellGcmFunc15);
-	REG_FUNC(cellGcmSys, _cellGcmInitBody);
+	REG_FUNC(cellGcmSys, _cellGcmInitBody).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmInitSystemMode);
-	REG_FUNC(cellGcmSys, cellGcmResetFlipStatus);
+	REG_FUNC(cellGcmSys, cellGcmResetFlipStatus).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmResetFlipStatus2);
-	REG_FUNC(cellGcmSys, cellGcmSetDebugOutputLevel);
-	REG_FUNC(cellGcmSys, cellGcmSetDisplayBuffer);
+	REG_FUNC(cellGcmSys, cellGcmSetDebugOutputLevel).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellGcmSys, cellGcmSetDisplayBuffer).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmSetFlip); //
 	REG_FUNC(cellGcmSys, cellGcmSetFlipHandler);
 	REG_FUNC(cellGcmSys, cellGcmSetFlipHandler2);
 	REG_FUNC(cellGcmSys, cellGcmSetFlipImmediate);
 	REG_FUNC(cellGcmSys, cellGcmSetFlipImmediate2);
-	REG_FUNC(cellGcmSys, cellGcmSetFlipMode);
+	REG_FUNC(cellGcmSys, cellGcmSetFlipMode).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmSetFlipMode2);
 	REG_FUNC(cellGcmSys, cellGcmSetFlipStatus);
 	REG_FUNC(cellGcmSys, cellGcmSetFlipStatus2);
@@ -1568,34 +1642,34 @@ DECLARE(ppu_module_manager::cellGcmSys)("cellGcmSys", []()
 	REG_FUNC(cellGcmSys, cellGcmSetSecondVFrequency);
 	REG_FUNC(cellGcmSys, cellGcmSetSecondVHandler);
 	REG_FUNC(cellGcmSys, cellGcmSetTileInfo);
-	REG_FUNC(cellGcmSys, cellGcmSetUserHandler);
+	REG_FUNC(cellGcmSys, cellGcmSetUserHandler).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmSetUserCommand); //
 	REG_FUNC(cellGcmSys, cellGcmSetVBlankFrequency);
-	REG_FUNC(cellGcmSys, cellGcmSetVBlankHandler);
+	REG_FUNC(cellGcmSys, cellGcmSetVBlankHandler).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmSetWaitFlip); //
 	REG_FUNC(cellGcmSys, cellGcmSetWaitFlipUnsafe); //
-	REG_FUNC(cellGcmSys, cellGcmSetZcull);
+	REG_FUNC(cellGcmSys, cellGcmSetZcull).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmSortRemapEaIoAddress);
 	REG_FUNC(cellGcmSys, cellGcmUnbindTile);
 	REG_FUNC(cellGcmSys, cellGcmUnbindZcull);
-	REG_FUNC(cellGcmSys, cellGcmGetTileInfo);
+	REG_FUNC(cellGcmSys, cellGcmGetTileInfo).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmGetZcullInfo);
 	REG_FUNC(cellGcmSys, cellGcmGetDisplayInfo);
 	REG_FUNC(cellGcmSys, cellGcmGetCurrentDisplayBufferId);
-	REG_FUNC(cellGcmSys, cellGcmSetInvalidateTile);
+	REG_FUNC(cellGcmSys, cellGcmSetInvalidateTile).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmTerminate);
 
 	// Memory Mapping
-	REG_FUNC(cellGcmSys, cellGcmAddressToOffset);
+	REG_FUNC(cellGcmSys, cellGcmAddressToOffset).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmGetMaxIoMapSize);
 	REG_FUNC(cellGcmSys, cellGcmGetOffsetTable);
 	REG_FUNC(cellGcmSys, cellGcmIoOffsetToAddress);
-	REG_FUNC(cellGcmSys, cellGcmMapEaIoAddress);
+	REG_FUNC(cellGcmSys, cellGcmMapEaIoAddress).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmMapEaIoAddressWithFlags);
 	REG_FUNC(cellGcmSys, cellGcmMapLocalMemory);
-	REG_FUNC(cellGcmSys, cellGcmMapMainMemory);
+	REG_FUNC(cellGcmSys, cellGcmMapMainMemory).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmReserveIoMapSize);
-	REG_FUNC(cellGcmSys, cellGcmUnmapEaIoAddress);
+	REG_FUNC(cellGcmSys, cellGcmUnmapEaIoAddress).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, cellGcmUnmapIoAddress);
 	REG_FUNC(cellGcmSys, cellGcmUnreserveIoMapSize);
 
@@ -1612,10 +1686,10 @@ DECLARE(ppu_module_manager::cellGcmSys)("cellGcmSys", []()
 	REG_FUNC(cellGcmSys, cellGcmSetDefaultCommandBufferAndSegmentWordSize);
 
 	// Other
-	REG_FUNC(cellGcmSys, _cellGcmSetFlipCommand);
+	REG_FUNC(cellGcmSys, _cellGcmSetFlipCommand).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, _cellGcmSetFlipCommand2);
-	REG_FUNC(cellGcmSys, _cellGcmSetFlipCommandWithWaitLabel);
-	REG_FUNC(cellGcmSys, cellGcmSetTile);
+	REG_FUNC(cellGcmSys, _cellGcmSetFlipCommandWithWaitLabel).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellGcmSys, cellGcmSetTile).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGcmSys, _cellGcmFunc2);
 	REG_FUNC(cellGcmSys, _cellGcmFunc3);
 	REG_FUNC(cellGcmSys, _cellGcmFunc4);

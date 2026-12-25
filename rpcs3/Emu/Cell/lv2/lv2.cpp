@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include <shared_mutex>
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/Memory/vm_ptr.h"
@@ -1556,11 +1557,14 @@ bool lv2_obj::sleep_unlocked(cpu_thread& thread, u64 timeout, u64 current_time)
 			{
 				g_to_sleep.erase(it);
 				ppu->start_time = start_time;
+				ppu->end_time = timeout ? start_time + std::min<u64>(timeout, ~start_time) : u64{umax};
 				on_to_sleep_update();
 				return true;
 			}
 
 			// Already sleeping
+			ppu->start_time = start_time;
+			ppu->end_time = timeout ? start_time + std::min<u64>(timeout, ~start_time) : u64{umax};
 			ppu_log.trace("sleep(): called on already sleeping thread.");
 			return false;
 		}
@@ -1796,7 +1800,12 @@ bool lv2_obj::awake_unlocked(cpu_thread* cpu, s32 prio)
 			g_pending++;
 			ensure(!target->state.test_and_set(cpu_flag::suspend));
 
-			if (is_paused(target->state - cpu_flag::suspend))
+			const auto state = target->state.load();
+			if (is_paused(state - cpu_flag::suspend)
+#ifdef RPCS3_WEB
+				|| (state & cpu_flag::wait)
+#endif
+			)
 			{
 				target->state.notify_one();
 			}
@@ -1808,7 +1817,7 @@ bool lv2_obj::awake_unlocked(cpu_thread* cpu, s32 prio)
 	// Remove pending if necessary
 	if (current_ppu)
 	{
-		if (std::exchange(current_ppu->ack_suspend, false))
+		if (current_ppu->ack_suspend.exchange(false))
 		{
 			ensure(g_pending)--;
 		}
@@ -2056,6 +2065,77 @@ bool lv2_obj::is_scheduler_ready()
 	return g_to_sleep.empty();
 }
 
+#ifdef RPCS3_WEB
+void lv2_obj::append_web_scheduler_snapshot(std::string& snapshot)
+{
+	const std::shared_lock lock(g_mutex, std::try_to_lock);
+	if (!lock.owns_lock())
+	{
+		snapshot += "LV2 scheduler lock held\n";
+		return;
+	}
+
+	fmt::append(snapshot, "LV2 ready=%u pending-suspend=%u timed-waits=%u",
+		static_cast<u32>(g_scheduler_ready.load()), g_pending, static_cast<u32>(g_waiting.size()));
+	if (!g_to_sleep.empty())
+	{
+		fmt::append(snapshot, " restore-sleeps=%u", static_cast<u32>(g_to_sleep.size()));
+		for (usz i = 0; i < std::min<usz>(g_to_sleep.size(), 4); ++i)
+		{
+			const auto* sleeper = g_to_sleep[i];
+			fmt::append(snapshot, "%s0x%08x/0x%x", i ? "," : ":", sleeper->id, static_cast<u32>(+sleeper->state));
+			if (const auto* ppu = sleeper->try_get<ppu_thread>())
+			{
+				const auto pc = atomic_storage<u32>::load(ppu->cia);
+				fmt::append(snapshot, "/pc=0x%08x/entry=0x%08x/intr=%d", pc, +ppu->entry_func.addr, ppu->is_interrupt_thread);
+				const auto* functions = g_fxo->try_get<ppu_function_manager>();
+				if (functions && functions->is_func(pc))
+				{
+					extern std::vector<std::string> g_ppu_function_names;
+					const auto index = (pc - functions->addr) / 8;
+					if (index < g_ppu_function_names.size() && !g_ppu_function_names[index].empty())
+					{
+						fmt::append(snapshot, "/%s", g_ppu_function_names[index]);
+					}
+				}
+				if (const auto name = ppu->ppu_tname.load())
+				{
+					fmt::append(snapshot, "/%s", *name);
+				}
+			}
+		}
+	}
+	if (!g_waiting.empty())
+	{
+		const auto& [deadline, waiter] = g_waiting.front();
+		const u64 now = get_guest_system_time();
+		fmt::append(snapshot, " first-timed-thread=0x%08x deadline-us=%u guest-now-us=%u", waiter->id, deadline, now);
+	}
+	snapshot += " running-queue=";
+	auto* thread = g_ppu;
+	for (u32 i = 0; thread && i < 4; ++i, thread = thread->next_ppu)
+	{
+		fmt::append(snapshot, "%s0x%08x/0x%x/ack=%u", i ? "," : "", thread->id,
+			static_cast<u32>(+thread->state), static_cast<u32>(thread->ack_suspend.load()));
+	}
+	snapshot += '\n';
+	if (g_pending)
+	{
+		snapshot += "LV2 suspend-ack owners=";
+		u32 owners = 0;
+		for (auto* pending = g_ppu; pending; pending = pending->next_ppu)
+		{
+			if (!pending->ack_suspend) continue;
+			if (owners++ < 4)
+			{
+				fmt::append(snapshot, "%s0x%08x/0x%x", owners > 1 ? "," : "", pending->id, static_cast<u32>(+pending->state));
+			}
+		}
+		fmt::append(snapshot, " queue-owners=%u\n", owners);
+	}
+}
+#endif
+
 ppu_non_sleeping_count_t lv2_obj::count_non_sleeping_threads()
 {
 	ppu_non_sleeping_count_t total{};
@@ -2178,7 +2258,7 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 		}
 
 		u64 remaining = usec - passed;
-#ifdef __linux__
+#if defined(__linux__) || defined(__EMSCRIPTEN__)
 		// NOTE: Assumption that timer initialization has succeeded
 		constexpr u64 host_min_quantum = 10;
 #else
@@ -2196,7 +2276,7 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 		{
 			if (remaining > host_min_quantum)
 			{
-#ifdef __linux__
+#if defined(__linux__) || defined(__EMSCRIPTEN__)
 				// With timerslack set low, Linux is precise for all values above
 				wait_for(remaining);
 #else
@@ -2222,8 +2302,14 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 #endif
 			else
 			{
+#ifdef __EMSCRIPTEN__
+				// std::this_thread::yield() is a no-op on WebAssembly pthread workers, so
+				// spinning here burns 100% CPU calling performance.now() and locking task queues.
+				wait_for(remaining);
+#else
 				// Try yielding. May cause long wake latency but helps weaker CPUs a lot by alleviating resource pressure
 				std::this_thread::yield();
+#endif
 			}
 		}
 
@@ -2301,18 +2387,20 @@ void lv2_obj::notify_all() noexcept
 
 	atomic_t<u64, 128>* range_lock = nullptr;
 
-	if (cpu->get_class() == thread_class::spu)
+	if (cpu && cpu->get_class() == thread_class::spu)
 	{
 		range_lock = static_cast<spu_thread*>(cpu)->range_lock;
 	}
 
-	for (usz i = 0, checked = 0; checked < 4 && i < total_waiters; i++)
+	const u32 cpu_id = cpu ? cpu->id : 0;
+
+	for (usz i = 0, checked = 0; checked < total_waiters && i < total_waiters; i++)
 	{
-		auto& waiter = spu_thread::g_spu_waiters_by_value[(i + cpu->id) % total_waiters];
+		auto& waiter = spu_thread::g_spu_waiters_by_value[(i + cpu_id) % total_waiters];
 		const u64 value = waiter.load();
 		u32 raddr = static_cast<u32>(value) & -128;
 
-		if (vm::check_addr(raddr))
+		if (raddr && vm::check_addr(raddr))
 		{
 			if (((raddr >> 28) < 2 || (raddr >> 28) == 0xd))
 			{
@@ -2368,7 +2456,7 @@ void lv2_obj::notify_all() noexcept
 		}
 	}
 
-	if (range_lock && cpu->get_class() != thread_class::spu)
+	if (range_lock && (!cpu || cpu->get_class() != thread_class::spu))
 	{
 		vm::free_range_lock(range_lock);
 	}

@@ -1,4 +1,6 @@
 #include "stdafx.h"
+#include "Utilities/FrameTiming.h"
+#include "Input/pad_thread.h"
 #include "RSXThread.h"
 
 #include "Capture/rsx_capture.h"
@@ -114,6 +116,10 @@ bool serialize<rsx::rsx_iomap_table>(utils::serial& ar, rsx::rsx_iomap_table& o)
 
 	return true;
 }
+
+#ifdef RPCS3_WEB
+extern atomic_t<u32> g_ppu_web_watch_address;
+#endif
 
 namespace rsx
 {
@@ -623,6 +629,11 @@ namespace rsx
 		g_access_violation_handler = nullptr;
 	}
 
+	void thread::saved_color_buffer::save(utils::serial& ar)
+	{
+		ar(address, pitch, width, height, format, raster, pixels);
+	}
+
 	void thread::save(utils::serial& ar)
 	{
 		[[maybe_unused]] const s32 version = GET_OR_USE_SERIALIZATION_VERSION(ar.is_writing(), rsx);
@@ -641,6 +652,18 @@ namespace rsx
 		ar(in_begin_end);
 		ar(display_buffers, display_buffers_count, current_display_buffer);
 		ar(unsent_gcm_events, rsx::method_registers.current_draw_clause);
+		ar(isHLE, flip_status, debug_level, flip_handler, user_handler, vblank_handler, queue_handler);
+
+		u32 intr_thread_id = ar.is_writing() ? (intr_thread ? intr_thread->id : 0u) : 0u;
+		ar(intr_thread_id);
+		if (!ar.is_writing() && intr_thread_id)
+		{
+			intr_thread = idm::get_unlocked<named_thread<ppu_thread>>(intr_thread_id);
+			if (intr_thread)
+			{
+				intr_thread->stop_flag_removal_protection = false;
+			}
+		}
 
 		if (ar.is_writing() || version >= 2)
 		{
@@ -684,6 +707,23 @@ namespace rsx
 		{
 			restore_fifo_count = count;
 			ar(restore_fifo_cmd);
+		}
+
+		if (ar.is_writing() || version >= 4)
+		{
+			u32 count = ar.is_writing() ? ::narrow<u32>(saved_color_buffers.size()) : 0;
+			ar(count);
+			if (ar.is_writing())
+			{
+				for (auto& buffer : saved_color_buffers)
+					buffer.save(ar);
+			}
+			else
+			{
+				saved_color_buffers.clear();
+				for (u32 index = 0; index < count; index++)
+					saved_color_buffers.emplace_back().save(ar);
+			}
 		}
 	}
 
@@ -969,10 +1009,12 @@ namespace rsx
 
 		const u64 event_flags = unsent_gcm_events.exchange(0);
 
-		if (Emu.IsStarting())
+		if (Emu.IsStarting() || Emu.IsRunning())
 		{
 			Emu.CallFromMainThread([]
 			{
+				// Another startup path may finalize the run before this callback
+				// reaches the main thread, but the PPU threads still need waking.
 				Emu.RunPPU();
 			});
 		}
@@ -1007,7 +1049,9 @@ namespace rsx
 
 		last_guest_flip_timestamp = get_system_time() - 1000000;
 
-		vblank_count = 0;
+		// A restored pending flip compares against the serialized vblank ordinal.
+		if (!serialized)
+			vblank_count = 0;
 
 		if (restore_fifo_count)
 		{
@@ -1021,7 +1065,7 @@ namespace rsx
 
 		g_fxo->get<vblank_thread>().set_thread(std::shared_ptr<named_thread<std::function<void()>>>(new named_thread<std::function<void()>>("VBlank Thread"sv, [this]() -> void
 		{
-#ifdef __linux__
+#if defined(__linux__) || defined(__EMSCRIPTEN__)
 			constexpr u32 host_min_quantum = 10;
 #else
 			constexpr u32 host_min_quantum = 500;
@@ -1045,7 +1089,7 @@ namespace rsx
 				// Calculate time remaining to that time (0 if we passed it)
 				const u64 wait_for = current >= post_event_time ? 0 : post_event_time - current;
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__EMSCRIPTEN__)
 				const u64 wait_sleep = wait_for;
 #else
 				// Substract host operating system min sleep quantom to get sleep time
@@ -2558,6 +2602,12 @@ namespace rsx
 
 		if (info.emu_flip)
 		{
+			if (utils::frame_timing::note_flip(vblank_count.load()))
+			{
+				g_user_asked_for_frame_capture = true;
+				rsx_log.notice("Benchmark requested RSX capture at guest flip %u", utils::frame_timing::capture_frame);
+			}
+			injected_pad::advance_replay();
 			performance_counters.sampled_frames++;
 
 			if (m_pause_after_x_flips && m_pause_after_x_flips-- == 1)
@@ -2890,6 +2940,10 @@ namespace rsx
 
 		// Some cases do not need full delay
 		remaining = utils::aligned_div(remaining, div);
+#ifdef __EMSCRIPTEN__
+		thread_ctrl::wait_for(remaining, false);
+		return;
+#else
 		const u64 until = get_system_time() + remaining;
 
 		while (true)
@@ -2930,6 +2984,7 @@ namespace rsx
 
 			remaining = until - current;
 		}
+#endif
 	}
 
 	u32 thread::get_fifo_cmd() const
@@ -2982,6 +3037,18 @@ namespace rsx
 			result += '\n';
 		}
 	}
+
+#ifdef RPCS3_WEB
+	void thread::trace_memory_transfer(const char* engine, u32 src, u32 src_size, u32 dst, u32 dst_size, u32 src_pitch, u32 dst_pitch)
+	{
+		const u32 watch = g_ppu_web_watch_address.load();
+		if (watch && (watch - src < src_size || watch - dst < dst_size))
+		{
+			std::fprintf(stderr, "RPCS3 Web RSX transfer watch: engine=%s src=0x%08x size=0x%x pitch=0x%x dst=0x%08x size=0x%x pitch=0x%x watch=0x%08x\n",
+				engine, src, src_size, src_pitch, dst, dst_size, dst_pitch, watch);
+		}
+	}
+#endif
 
 	flags32_t thread::read_barrier(u32 memory_address, u32 memory_range, bool unconditional)
 	{
@@ -3446,6 +3513,7 @@ namespace rsx
 				if (target_rsx_flip_time > time + 1000)
 				{
 					const auto delay_us = target_rsx_flip_time - time;
+					utils::frame_timing::phase_scope timing(utils::frame_timing::phase::limiter);
 					lv2_obj::wait_timeout(delay_us, nullptr, false);
 					performance_counters.idle_time += delay_us;
 				}
@@ -3467,6 +3535,10 @@ namespace rsx
 
 			if (requested_vsync && (exit || vblank_at_flip == vblank_count))
 			{
+				if (exit && utils::frame_timing::enabled.load(std::memory_order_relaxed))
+				{
+					flip_vblank_wait_started = utils::frame_timing::now_us();
+				}
 				// Not yet signaled, handle it later
 				async_flip_requested |= flip_request::emu_requested;
 				async_flip_buffer = buffer;
@@ -3478,6 +3550,11 @@ namespace rsx
 		else
 		{
 			flip_notification_count = 1;
+		}
+
+		if (const double start = std::exchange(flip_vblank_wait_started, 0.0))
+		{
+			utils::frame_timing::add_phase_us(utils::frame_timing::phase::flip_vblank_wait, utils::frame_timing::now_us() - start);
 		}
 
 		int_flip_index += flip_notification_count;

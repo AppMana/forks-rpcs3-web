@@ -121,8 +121,20 @@ CMakeLists.txt.user
 /web/playwright-report/
 /web/test-results/
 /web/device-evidence/
+/web/device-runtime-evidence/
+/web/device-runtime-evidence-*/
+/web/device-origin-*-evidence*/
+/web/device-origin-evidence*/
+/web/device-library-evidence*/
+/web/device-tetris-evidence*/
+/web/device-storage-runtime-evidence-*/
+/web/device-tetris-evidence-*/
+/web/device-guided-evidence*/
+/web/device-game-evidence*/
+/web/*.png
 /web/public/core/
 /web/public/fixtures/
+/web/public/local-fixtures/
 
 # macOS
 .DS_Store
@@ -138,3 +150,55 @@ CMakeUserPresets.json
 
 # claude
 CLAUDE.md
+
+# Title-specific PPU AOT bundles built from commercial code, and the IR dumps they are built from
+web/public/local-aot/
+web/public/firmware-wasm/
+web/public/rpcs3-spu-llvm.wasm
+web/public/rpcs3-web.mjs
+web/public/rpcs3-web.wasm
+web/profile-results/
+web/--frames=*/
+performance-evidence/
+node_modules/
+tools/libghidra/build/
+https:/
+web/local-aot-ir-*/
+/web/*.cpuprofile
+/web/*.cpuprofile.*
+/web/play-chrome-report.json
+# Ephemeral working/tool state (not part of the project)
+resume.txt
+.tmp-codex-handoff/
+web/2026-09-04-*.txt
+web/tests/__pycache__/
+# Raw profiling capture artifacts (benchmark evidence = report.json/metrics.json stay tracked)
+*.perf
+*.cpuprofile
+*.farc
+*.wat
+test-results/performance/*/beamspec.json
+# Native-run fixtures/artifacts under the benchmark lane (raw captures, not evidence)
+test-results/performance/*/rpcs3/
+test-results/performance/native-*/
+*.log.gz
+# Raw scratch captures under the benchmark lane (not evidence)
+test-results/performance/chrome-debug*/
+test-results/performance/*.zip
+test-results/performance/spu-region-source-ir/
+test-results/performance/ir-return*/
+test-results/performance/*/progress*.json
+test-results/performance/native-*
+test-results/performance/*/rrc/
+test-results/performance/*/debug/
+# Raw IR/object intermediates and device-recovery scratch under the benchmark lane
+test-results/performance/**/*.ll
+test-results/performance/**/*.obj
+test-results/performance/**/*.wasm
+test-results/performance/**/*recovered*.json
+test-results/performance/ipad-*/
+test-results/
+__pycache__/
+*.pyc
+
+web/public/firmware-wasm-m64

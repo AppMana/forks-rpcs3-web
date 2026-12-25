@@ -1962,17 +1962,18 @@ void cellSysutil_GameData_init()
 
 DECLARE(ppu_module_manager::cellGame)("cellGame", []()
 {
-	REG_FUNC(cellGame, cellGameBootCheck);
-	REG_FUNC(cellGame, cellGamePatchCheck);
-	REG_FUNC(cellGame, cellGameDataCheck);
-	REG_FUNC(cellGame, cellGameContentPermit);
+	// These entry points share the HLE content-permission transaction.
+	REG_FUNC(cellGame, cellGameBootCheck).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellGame, cellGamePatchCheck).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellGame, cellGameDataCheck).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellGame, cellGameContentPermit).flag(MFF_WEB_AOT_HLE);
 
-	REG_FUNC(cellGame, cellGameCreateGameData);
+	REG_FUNC(cellGame, cellGameCreateGameData).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGame, cellGameDeleteGameData);
 
-	REG_FUNC(cellGame, cellGameGetParamInt);
-	REG_FUNC(cellGame, cellGameGetParamString);
-	REG_FUNC(cellGame, cellGameSetParamString);
+	REG_FUNC(cellGame, cellGameGetParamInt).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellGame, cellGameGetParamString).flag(MFF_WEB_AOT_HLE);
+	REG_FUNC(cellGame, cellGameSetParamString).flag(MFF_WEB_AOT_HLE);
 	REG_FUNC(cellGame, cellGameGetSizeKB);
 	REG_FUNC(cellGame, cellGameGetDiscContentInfoUpdatePath);
 	REG_FUNC(cellGame, cellGameGetLocalWebContentPath);

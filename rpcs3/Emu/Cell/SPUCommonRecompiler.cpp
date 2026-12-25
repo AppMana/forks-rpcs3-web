@@ -82,6 +82,9 @@ void fmt_class_string<spu_recompiler_base::compare_direction>::format(std::strin
 	});
 }
 
+// The web build compiles only the analysis half of this file: native trampolines, the JIT
+// runtime and the SPU cache builder live in SPUWebRuntime.cpp there.
+#ifndef RPCS3_WEB
 #ifdef ARCH_ARM64
 constexpr const char s_spu_llvm_reg_scavenge_error[] = "Cannot scavenge register without an emergency spill slot";
 
@@ -732,6 +735,8 @@ extern void utilize_spu_data_segment(u32 vaddr, const void* ls_data_vaddr, u32 s
 	g_fxo->get<spu_cache>().precompile_funcs.push(std::move(obj));
 }
 
+#endif // !RPCS3_WEB
+
 // For SPU cache validity check
 static u16 calculate_crc16(const uchar* data, usz length)
 {
@@ -746,6 +751,8 @@ static u16 calculate_crc16(const uchar* data, usz length)
 
 	return crc;
 }
+
+#ifndef RPCS3_WEB
 
 std::deque<spu_program> spu_cache::get()
 {
@@ -1330,6 +1337,11 @@ void spu_cache::initialize(bool build_existing_cache)
 		spu_log.success("SPU Runtime: Built %u functions.", func_list.size());
 	}
 
+	if (const char* exit_after = std::getenv("RPCS3_SPU_WASM_AOT_EXIT_AFTER_CACHE"); exit_after && *exit_after == '1')
+	{
+		std::_Exit(0);
+	}
+
 	// Initialize global cache instance
 	if (g_cfg.core.spu_cache && !spu_precompilation_enabled && cache)
 	{
@@ -1337,8 +1349,16 @@ void spu_cache::initialize(bool build_existing_cache)
 	}
 }
 
+#endif // !RPCS3_WEB
+
 bool spu_program::operator==(const spu_program& rhs) const noexcept
 {
+	static const bool wasm_aot_ir = std::getenv("RPCS3_SPU_WASM_AOT_IR") != nullptr;
+	if (wasm_aot_ir)
+	{
+		return entry_point == rhs.entry_point && lower_bound == rhs.lower_bound && data == rhs.data;
+	}
+
 	// TODO
 	return entry_point - lower_bound == rhs.entry_point - rhs.lower_bound && data == rhs.data;
 }
@@ -1373,6 +1393,8 @@ bool spu_program::operator<(const spu_program& rhs) const noexcept
 	// TODO
 	return lhs_offs < rhs_offs;
 }
+
+#ifndef RPCS3_WEB
 
 spu_runtime::spu_runtime()
 {
@@ -2123,6 +2145,8 @@ spu_function_t spu_runtime::make_branch_patchpoint(u16 data) const
 #endif
 }
 
+
+#endif // !RPCS3_WEB
 spu_recompiler_base::spu_recompiler_base()
 {
 }
@@ -2131,6 +2155,7 @@ spu_recompiler_base::~spu_recompiler_base()
 {
 }
 
+#ifndef RPCS3_WEB
 void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 {
 	// If code verification failed from a patched patchpoint, clear it with a dispatcher jump
@@ -2614,6 +2639,8 @@ std::vector<u32> spu_thread::discover_functions(u32 base_addr, std::span<const u
 	return addrs;
 }
 
+#endif // !RPCS3_WEB (native dispatch, branch and interpreter gateways)
+
 using reg_state_t = spu_recompiler_base::reg_state_t;
 using vf = spu_recompiler_base::vf;
 
@@ -2954,7 +2981,8 @@ struct block_reg_info
 	}
 };
 
-spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, std::map<u32, std::vector<u32>>* out_target_list)
+spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, std::map<u32, std::vector<u32>>* out_target_list,
+	std::vector<u32>* out_dispatch_targets)
 {
 	// Result: addr + raw instruction data
 	spu_program result;
@@ -3094,6 +3122,12 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			if (g_cfg.core.spu_block_size == spu_block_size_type::safe)
 			{
 				// Stop on special instructions (TODO)
+				if (out_dispatch_targets)
+				{
+					// SYNC and returning STOP helpers commit the next PC
+					// before returning to the Wasm dispatcher.
+					out_dispatch_targets->push_back(spu_branch_target(pos, 1));
+				}
 				m_targets[pos].push_back(SPU_LS_SIZE);
 				next_block();
 				break;
@@ -3137,6 +3171,13 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			const auto av = values[op.ra];
 			const bool sl = type == spu_itype::BISL || type == spu_itype::BISLED;
 
+			if (out_dispatch_targets && op.e && !sl && (vflags[0] & vf::is_const))
+			{
+				// Interrupt transitions can cross a dispatch boundary before a
+				// hand-written continuation branches back through the live LR.
+				out_dispatch_targets->push_back(spu_branch_target(values[0]));
+			}
+
 			if (sl)
 			{
 				m_regmod[pos / 4] = op.rt;
@@ -3177,6 +3218,13 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 				}
 			}
 
+			// The register-use heuristic can guide local region formation. An
+			// offline bundle must also cover a return through the saved link.
+			if (out_dispatch_targets && sl)
+			{
+				out_dispatch_targets->push_back(spu_branch_target(pos, 1));
+			}
+
 			if (af & vf::is_const)
 			{
 				const u32 target = spu_branch_target(av);
@@ -3185,7 +3233,12 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 
 				if (type == spu_itype::BI && target == pos + 4 && op.d)
 				{
-					// Disable interrupts idiom
+					// This idiom falls through in the analysis CFG, but the
+					// Wasm backend can return to the dispatcher here.
+					if (out_dispatch_targets)
+					{
+						out_dispatch_targets->push_back(target);
+					}
 					break;
 				}
 
@@ -3221,7 +3274,8 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 					add_block(pos + 4);
 				}
 			}
-			else if (type == spu_itype::BI && g_cfg.core.spu_block_size != spu_block_size_type::safe && !op.d && !op.e && !sync)
+			else if (type == spu_itype::BI &&
+				(g_cfg.core.spu_block_size != spu_block_size_type::safe || out_dispatch_targets) && !op.d && !op.e && !sync)
 			{
 				// Analyse jump table (TODO)
 				std::vector<u32> jt_abs;
@@ -3229,6 +3283,15 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 				const u32 start = pos + 4;
 				u64 dabs = 0;
 				u64 drel = 0;
+				bool allow_backward_table_targets = false;
+				if (out_dispatch_targets && g_cfg.core.spu_block_size == spu_block_size_type::safe && pos >= 8)
+				{
+					const spu_opcode_t adjust{+ls[(pos - 8) / 4]};
+					// Bounded relative tables add a selected displacement to
+					// their base before the bounds branch and indirect jump.
+					allow_backward_table_targets = g_spu_itype.decode(adjust.opcode) == spu_itype::A &&
+						adjust.rt == op.ra && g_spu_itype.decode(ls[(pos - 4) / 4]) == spu_itype::BRNZ;
+				}
 
 				for (u32 i = start, abs_fail = 0, rel_fail = 0; i < limit; i += 4)
 				{
@@ -3262,12 +3325,15 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 						abs_fail++;
 					}
 
-					if (target + start >= lsa && target + start < SPU_LS_SIZE)
+					const u32 relative_target = target + start;
+					const bool backward = allow_backward_table_targets && relative_target < lsa &&
+						ls[relative_target / 4] && g_spu_itype.decode(ls[relative_target / 4]) != spu_itype::UNK;
+					if (relative_target < SPU_LS_SIZE && (relative_target >= lsa || backward))
 					{
 						// Possible jump table entry (relative)
 						if (!rel_fail)
 						{
-							jt_rel.push_back(target + start);
+							jt_rel.push_back(relative_target);
 						}
 					}
 					else
@@ -3325,7 +3391,17 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 				}
 
 				// Add detected jump table blocks
-				if (jt_abs.size() >= 3 || jt_rel.size() >= 3)
+				const bool has_table = jt_abs.size() >= 3 || jt_rel.size() >= 3;
+				if (has_table && g_cfg.core.spu_block_size == spu_block_size_type::safe)
+				{
+					// Seed offline dispatch without adding table data to this block.
+					const auto& table = jt_abs.size() > jt_rel.size() ? jt_abs : jt_rel;
+					if (jt_abs.size() != jt_rel.size())
+					{
+						out_dispatch_targets->insert(out_dispatch_targets->end(), table.begin(), table.end());
+					}
+				}
+				else if (has_table)
 				{
 					if (jt_abs.size() == jt_rel.size())
 					{
@@ -3399,8 +3475,15 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 					// Add 8 targets (TODO)
 					for (u32 addr = start + 4; addr < start + 36; addr += 4)
 					{
-						m_targets[pos].push_back(addr);
-						add_block(addr);
+						if (out_dispatch_targets && g_cfg.core.spu_block_size == spu_block_size_type::safe)
+						{
+							out_dispatch_targets->push_back(addr);
+						}
+						else
+						{
+							m_targets[pos].push_back(addr);
+							add_block(addr);
+						}
 					}
 				}
 				else if (hbr_loc > start && hbr_loc < limit && hbr_tg == start)
@@ -3497,6 +3580,11 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 
 			m_targets[pos].push_back(target);
 
+			if (out_dispatch_targets)
+			{
+				out_dispatch_targets->push_back(spu_branch_target(pos, 1));
+			}
+
 			if (!is_no_return && g_cfg.core.spu_block_size != spu_block_size_type::safe)
 			{
 				m_ret_info.set(pos / 4 + 1, true);
@@ -3577,6 +3665,24 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			break;
 		}
 
+		case spu_itype::STQA:
+		case spu_itype::STQR:
+		{
+			const u32 store_addr = spu_ls_target(type == spu_itype::STQA ? 0 : pos, op.i16);
+			if (out_dispatch_targets && store_addr == 0 && (vflags[op.rt] & vf::is_const))
+			{
+				// Some workload loaders install the interrupt branch at LS zero.
+				// Follow its destination when the instruction is known at build time.
+				const spu_opcode_t vector{values[op.rt]};
+				const auto branch = g_spu_itype.decode(vector.opcode);
+				if (vector.rt == 0 && (branch == spu_itype::BR || branch == spu_itype::BRA))
+				{
+					out_dispatch_targets->push_back(spu_branch_target(0, vector.i16));
+				}
+			}
+			break;
+		}
+
 		case spu_itype::DSYNC:
 		case spu_itype::HEQ:
 		case spu_itype::HEQI:
@@ -3588,9 +3694,7 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 		case spu_itype::NOP:
 		case spu_itype::MTSPR:
 		case spu_itype::FSCRWR:
-		case spu_itype::STQA:
 		case spu_itype::STQD:
-		case spu_itype::STQR:
 		case spu_itype::STQX:
 		{
 			// Do nothing
@@ -4020,6 +4124,12 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			// initiate_patterns guard added below - all defense in depth.
 			if (*it2 < lsa || *it2 >= limit || !m_block_info[*it2 / 4])
 			{
+				// Keep resolved exits for the offline planner. The LLVM CFG needs
+				// only local edges, while the linked bundle needs their callees too.
+				if (out_dispatch_targets && *it2 < SPU_LS_SIZE)
+				{
+					out_dispatch_targets->push_back(*it2);
+				}
 				it2 = it->second.erase(it2);
 				removed = true;
 				continue;
@@ -8784,7 +8894,11 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 
 		if (allow_pattern)
 		{
-			add_pattern(inst_attr::putllc16, pattern.put_pc - result.entry_point, value.data);
+			// The PUTLLC16 pattern writes main memory through a host pointer; the wasm AOT output has none
+			if (!std::getenv("RPCS3_SPU_WASM_AOT_IR"))
+			{
+				add_pattern(inst_attr::putllc16, pattern.put_pc - result.entry_point, value.data);
+			}
 		}
 
 		spu_log.success("PUTLLC16 Pattern Detected! (mem_count=%d, put_pc=0x%x, pc_rel=%d, offset=0x%x, const=%u, two_regs=%d, reg=%u, runtime=%d, 0x%x-%s, pattern-hash=%s) (putllc0=%d, putllc16+0=%d, all=%d)"
@@ -9019,6 +9133,11 @@ void spu_recompiler_base::dump(const spu_program& result, std::string& out, u32 
 	out += '\n';
 }
 
+#ifdef RPCS3_WEB
+// Browser: compiles a local-store snapshot in a compiler worker and registers the side module (SPUWasmRecompiler.cpp)
+extern bool spu_web_llvm_compile_remote(const be_t<u32>* ls, u32 entry, u32 fast_index = 0);
+#endif
+
 struct spu_llvm_worker
 {
 	lf_queue<std::pair<u64, const spu_program*>> registered;
@@ -9075,7 +9194,13 @@ struct spu_llvm_worker
 			if (!compiler)
 			{
 				// Postponed initialization
+#ifdef RPCS3_WEB
+				// The browser runtime carries no LLVM: the analyser comes from the wasm recompiler and
+				// the compile runs in a compiler worker (spu_web_llvm_compile_remote)
+				compiler = spu_recompiler_base::make_asmjit_recompiler();
+#else
 				compiler = spu_recompiler_base::make_llvm_recompiler();
+#endif
 				compiler->init();
 
 				ls.resize(SPU_LS_SIZE / sizeof(be_t<u32>));
@@ -9108,6 +9233,15 @@ struct spu_llvm_worker
 			}
 			else
 			{
+#ifdef RPCS3_WEB
+				// The side module the compiler worker returns becomes the leading dispatch candidate of
+				// the entry (SPUWasmRecompiler.cpp); nothing to patch, the SPU threads pick it up at
+				// their next hot sync
+				if (!spu_web_llvm_compile_remote(ls.data(), func.entry_point, static_cast<u32>(prog->first)) && thread_ctrl::state() != thread_state::aborting)
+				{
+					spu_log.error("[0x%05x] SPU LLVM tier compile failed.", func.entry_point);
+				}
+#else
 #ifdef ARCH_ARM64
 				const auto target = compile_spu_llvm_with_retry(compiler, func2);
 #else
@@ -9136,6 +9270,7 @@ struct spu_llvm_worker
 				bytes[7] = 0x90;
 
 				atomic_storage<u64>::release(*reinterpret_cast<u64*>(prog->first), result);
+#endif
 			}
 
 			// Clear fake LS
@@ -9372,6 +9507,14 @@ struct spu_llvm
 };
 
 using spu_llvm_thread = named_thread<spu_llvm>;
+
+#ifdef RPCS3_WEB
+// The web fast tier (spu_wasm_recompiler::compile) sends its items here, as spu_fast::compile does
+extern void spu_web_llvm_enqueue_item(u64 hash, spu_item* item)
+{
+	g_fxo->get<spu_llvm_thread>().registered.push(hash, item);
+}
+#endif
 
 struct spu_fast : public spu_recompiler_base
 {
@@ -9950,7 +10093,7 @@ std::array<reg_state_t, s_reg_max>& block_reg_info::evaluate_start_state(const s
 					// TODO: The true maximum occurence count need to depend on the amount of branching-outs passed through
 					// Currently allow 2 for short-term code and 1 for long-term code
 					// Ignore large jumptables as well
-					const bool loop_terminator_detected = std::count(been_there.begin(), been_there.end(), prev_pc) >= (qi < 20 ? 2u : 1u);
+					const bool loop_terminator_detected = std::count(been_there.begin(), been_there.end(), prev_pc) >= (qi < 20 ? 2 : 1);
 					const bool avoid_extensive_analysis = qi >= (extensive_evaluation ? 22 : 16) || it->state_prev.size() >= 8;
 
 					if (!loop_terminator_detected && !avoid_extensive_analysis)
@@ -10022,3 +10165,91 @@ extern std::string format_spu_func_info(u32 addr, cpu_thread* spu)
 
 	return info;
 }
+
+#ifdef RPCS3_WEB
+// SPU AOT miss recorder: at a dispatch fallback the program at the current pc is analysed with
+// the same analyser the native recompiler uses and serialized in the SPU cache format
+// (be size|crc16<<16, be entry, program words), so the native build's wasm IR dump compiles
+// exactly these programs and the bundle grows to cover code the cache had not seen.
+namespace
+{
+	struct spu_web_analyser final : spu_recompiler_base
+	{
+		void init() override {}
+		spu_function_t compile(spu_program&&) override { return nullptr; }
+	};
+
+	shared_mutex g_spu_web_miss_mutex;
+	std::unordered_set<u64> g_spu_web_miss_prekeys;   // (pc, first words) already analysed
+	std::unordered_set<u64> g_spu_web_miss_programs;  // program hashes already recorded
+	std::vector<u8> g_spu_web_miss_bytes;             // cache-format entries
+	atomic_t<u32> g_spu_web_miss_count{0};
+	constexpr usz spu_web_miss_limit = 8u << 20;
+}
+
+extern void spu_web_record_miss_program(const spu_program& program)
+{
+	if (program.data.empty())
+	{
+		return;
+	}
+
+	u64 hash = program.entry_point;
+	for (const u32 word : program.data) hash = (hash ^ word) * 0x100000001b3ull;
+
+	const u32 size = ::size32(program.data);
+	const be_t<u32> size_crc = size | std::max<u32>(calculate_crc16(reinterpret_cast<const uchar*>(program.data.data()), size * 4), 1) << 16;
+	const be_t<u32> addr = program.entry_point;
+
+	std::lock_guard lock(g_spu_web_miss_mutex);
+	if (g_spu_web_miss_bytes.size() >= spu_web_miss_limit || !g_spu_web_miss_programs.insert(hash).second)
+	{
+		return;
+	}
+	const auto append = [&](const void* data, usz bytes)
+	{
+		const auto p = static_cast<const u8*>(data);
+		g_spu_web_miss_bytes.insert(g_spu_web_miss_bytes.end(), p, p + bytes);
+	};
+	append(&size_crc, 4);
+	append(&addr, 4);
+	append(program.data.data(), program.data.size() * 4);
+	g_spu_web_miss_count++;
+}
+
+extern void spu_web_record_miss(spu_thread& spu)
+{
+	const u32 pc = spu.pc & 0x3fffc;
+	const auto ls = spu._ptr<be_t<u32>>(0);
+
+	// Cheap pre-key: pc and the first 16 words; a program is analysed once per distinct code at a pc
+	u64 prekey = pc;
+	for (u32 i = 0; i < 16; i++)
+	{
+		prekey = (prekey ^ ls[(pc / 4 + i) & 0xffff]) * 0x100000001b3ull;
+	}
+
+	{
+		std::lock_guard lock(g_spu_web_miss_mutex);
+		if (!g_spu_web_miss_prekeys.insert(prekey).second || g_spu_web_miss_bytes.size() >= spu_web_miss_limit)
+		{
+			return;
+		}
+	}
+
+	thread_local std::unique_ptr<spu_web_analyser> analyser;
+	if (!analyser) analyser = std::make_unique<spu_web_analyser>();
+	const spu_program program = analyser->analyse(ls, pc);
+	spu_web_record_miss_program(program);
+}
+
+extern u32 spu_web_miss_count() { return g_spu_web_miss_count; }
+
+// Bytes of every recorded program in SPU cache format; valid until the next record
+extern std::pair<const u8*, u32> spu_web_miss_data()
+{
+	std::lock_guard lock(g_spu_web_miss_mutex);
+	return { g_spu_web_miss_bytes.data(), ::size32(g_spu_web_miss_bytes) };
+}
+#endif
+

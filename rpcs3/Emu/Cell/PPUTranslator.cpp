@@ -4,8 +4,10 @@
 #include "Emu/Cell/Common.h"
 #include "Emu/Cell/lv2/sys_sync.h"
 #include "PPUTranslator.h"
+#include "PPUWasmDispatch.h"
 #include "PPUThread.h"
 #include "SPUThread.h"
+#include "Utilities/PPUCodegenPolicy.h"
 
 #include "util/types.hpp"
 #include "util/endian.hpp"
@@ -28,13 +30,60 @@ const ppu_decoder<PPUTranslator> s_ppu_decoder;
 extern const ppu_decoder<ppu_itype> g_ppu_itype;
 extern const ppu_decoder<ppu_iname> g_ppu_iname;
 
-PPUTranslator::PPUTranslator(LLVMContext& context, Module* _module, const ppu_module<lv2_obj>& info, ExecutionEngine& engine)
+#ifdef RPCS3_WEB
+PPUTranslator::PPUTranslator(LLVMContext& context, Module* _module, const ppu_module<lv2_obj>& info, llvm::TargetMachine& target, bool wasm_aot, ppu_wasm_branch_mode branch_mode)
 	: cpu_translator(_module, false)
 	, m_info(info)
 	, m_pure_attr()
+	, m_wasm_branch_mode(branch_mode)
+	, m_wasm_aot(wasm_aot)
+{
+	// Bind context
+	cpu_translator::initialize(context, target);
+	prepare();
+}
+#else
+PPUTranslator::PPUTranslator(LLVMContext& context, Module* _module, const ppu_module<lv2_obj>& info, ExecutionEngine& engine, bool wasm_aot, ppu_wasm_branch_mode branch_mode)
+	: cpu_translator(_module, false)
+	, m_info(info)
+	, m_pure_attr()
+	, m_wasm_branch_mode(branch_mode)
+	, m_wasm_aot(wasm_aot)
 {
 	// Bind context
 	cpu_translator::initialize(context, engine);
+	prepare();
+}
+#endif
+
+// Everything the constructors share once the context is bound
+void PPUTranslator::prepare()
+{
+	if (m_wasm_aot)
+	{
+		const char* inline_reads = std::getenv("RPCS3_PPU_WASM_INLINE_READS");
+		m_wasm_inline_reads = inline_reads && *inline_reads == '1';
+		const char* inline_writes = std::getenv("RPCS3_PPU_WASM_INLINE_WRITES");
+		m_wasm_inline_writes = inline_writes && *inline_writes == '1';
+		m_use_ssse3 = false;
+		m_use_fma = false;
+		m_use_avx = false;
+		m_use_avx512 = false;
+		m_use_avx512_icl = false;
+
+		for (const auto& func : m_info.get_funcs())
+		{
+			if (func.size && !std::count(m_info.excluded_funcs.begin(), m_info.excluded_funcs.end(), func.addr))
+			{
+				m_wasm_part_blocks.emplace(func.addr);
+			}
+		}
+		static const bool s_shadow_lr = []() {
+			const char* env = std::getenv("RPCS3_PPU_SHADOW_LR");
+			return env && env[0] == '1';
+		}();
+		m_wasm_shadow_lr = s_shadow_lr;
+	}
 
 	// Initialize transform passes
 	clear_transforms();
@@ -98,6 +147,7 @@ PPUTranslator::PPUTranslator(LLVMContext& context, Module* _module, const ppu_mo
 	thread_struct.emplace_back(ArrayType::get(GetType<char>(), 3)); // Padding
 	thread_struct.insert(thread_struct.end(), 1, GetType<u32[4]>()); // sat
 	thread_struct.insert(thread_struct.end(), 1, GetType<u32>()); // jm_mask
+	thread_struct.insert(thread_struct.end(), 16, GetType<u32>()); // cross-instance dispatch diagnostics
 
 	m_thread_type = StructType::create(m_context, thread_struct, "context_t");
 
@@ -134,7 +184,8 @@ PPUTranslator::PPUTranslator(LLVMContext& context, Module* _module, const ppu_mo
 				continue;
 			}
 
-			// Ignore 64-bit relocations
+			// Ignore data-pointer relocations (32-bit R_PPC64_ADDR32 in trailing .rodata & 64-bit relocs)
+			case 1:
 			case 20:
 			case 22:
 			case 38:
@@ -184,15 +235,31 @@ bool ppu_test_address_may_be_mmio(std::span<const be_t<u32>> insts);
 
 Function* PPUTranslator::Translate(const ppu_function& info)
 {
+#ifndef RPCS3_WEB
+	extern u32 ppu_native_publish_probe_pc(u32& reg);
+	u32 publish_reg = 0;
+	const u32 publish_pc = m_wasm_aot ? 0 : ppu_native_publish_probe_pc(publish_reg);
+#endif
 	// Instruction address is (m_addr + base)
 	const u64 base = m_reloc ? m_reloc->addr : 0;
 	m_addr = info.addr - base;
 	m_attr = m_info.attr;
 
 	m_function = m_module->getFunction(fmt::format("__0x%x", m_addr));
+	m_wasm_local_blocks.clear();
+	ResetLocalRegisters();
 
-	std::fill(std::begin(m_globals), std::end(m_globals), nullptr);
-	std::fill(std::begin(m_locals), std::end(m_locals), nullptr);
+	std::map<u32, u32> guest_blocks = info.blocks;
+	std::erase_if(guest_blocks, [](const auto& block) { return !block.second; });
+
+	if (guest_blocks.empty())
+	{
+		guest_blocks.emplace(info.addr, info.size);
+	}
+	else if (!guest_blocks.contains(info.addr))
+	{
+		guest_blocks.emplace(info.addr, info.size);
+	}
 
 	IRBuilder<> irb(BasicBlock::Create(m_context, "__entry", m_function));
 	m_ir = &irb;
@@ -200,32 +267,35 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 	// Don't emit check in small blocks without terminator
 	bool need_check = info.size >= 16;
 
-	for (u64 addr = m_addr; addr < m_addr + info.size; addr += 4)
+	for (const auto& [block_addr, block_size] : guest_blocks)
 	{
-		const u32 op = *ensure(m_info.get_ptr<u32>(::narrow<u32>(addr + base)));
+		for (u64 addr = block_addr; addr < block_addr + block_size; addr += 4)
+		{
+			const u32 op = *ensure(m_info.get_ptr<u32>(::narrow<u32>(addr)));
 
-		switch (g_ppu_itype.decode(op))
-		{
-		case ppu_itype::UNK:
-		case ppu_itype::ECIWX:
-		case ppu_itype::ECOWX:
-		case ppu_itype::TD:
-		case ppu_itype::TDI:
-		case ppu_itype::TW:
-		case ppu_itype::TWI:
-		case ppu_itype::B:
-		case ppu_itype::BC:
-		case ppu_itype::BCCTR:
-		case ppu_itype::BCLR:
-		case ppu_itype::SC:
-		{
-			need_check = true;
-			break;
-		}
-		default:
-		{
-			break;
-		}
+			switch (g_ppu_itype.decode(op))
+			{
+			case ppu_itype::UNK:
+			case ppu_itype::ECIWX:
+			case ppu_itype::ECOWX:
+			case ppu_itype::TD:
+			case ppu_itype::TDI:
+			case ppu_itype::TW:
+			case ppu_itype::TWI:
+			case ppu_itype::B:
+			case ppu_itype::BC:
+			case ppu_itype::BCCTR:
+			case ppu_itype::BCLR:
+			case ppu_itype::SC:
+			{
+				need_check = true;
+				break;
+			}
+			default:
+			{
+				break;
+			}
+			}
 		}
 	}
 
@@ -238,7 +308,39 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 	m_gpr[1] = m_function->getArg(5);
 	m_gpr[2] = m_function->getArg(6);
 
-	const auto body = BasicBlock::Create(m_context, "__body", m_function);
+	// The AOT calling convention passes the volatile ABI registers as function
+	// arguments, while all other GPRs live in the PPU context. Preserve r0-r2 in
+	// the context before any block switch or edge. FlushRegisters() followed by
+	// ResetLocalRegisters() must be able to reload them even when the callee did
+	// not modify them.
+	for (u32 reg = 0; reg < 3; ++reg)
+	{
+		m_ir->CreateStore(m_gpr[reg], m_ir->CreateStructGEP(m_thread_type, m_thread, 3 + reg));
+	}
+	if (m_wasm_shadow_lr && m_function->getReturnType()->isIntegerTy(32))
+	{
+		m_wasm_expected_lr = Trunc(RegLoad(m_lr), GetType<u32>());
+	}
+
+	const auto entry_body = BasicBlock::Create(m_context, "__body", m_function);
+	m_wasm_local_blocks.emplace(info.addr, entry_body);
+
+	for (const auto& [block_addr, block_size] : guest_blocks)
+	{
+		if (block_addr == info.addr || !block_size)
+		{
+			continue;
+		}
+
+		auto* block = BasicBlock::Create(m_context, fmt::format("__bb_0x%x", block_addr), m_function);
+		m_wasm_local_blocks.emplace(block_addr, block);
+	}
+
+	BasicBlock* dispatch = entry_body;
+	if (m_wasm_aot && m_wasm_local_blocks.size() > 1)
+	{
+		dispatch = BasicBlock::Create(m_context, "__aot_dispatch", m_function);
+	}
 
 	//Call(GetType<void>(), "__trace", GetAddr());
 	if (need_check)
@@ -248,35 +350,84 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 		assert(ptr->getResultElementType() == GetType<u32>());
 		const auto vstate = m_ir->CreateLoad(ptr->getResultElementType(), ptr, true);
 		const auto vcheck = BasicBlock::Create(m_context, "__test", m_function);
-		m_ir->CreateCondBr(m_ir->CreateIsNull(vstate), body, vcheck, m_md_likely);
+		m_ir->CreateCondBr(m_ir->CreateIsNull(vstate), dispatch, vcheck, m_md_likely);
 
 		m_ir->SetInsertPoint(vcheck);
 
 		// Raise wait flag as soon as possible
 		m_ir->CreateAtomicRMW(llvm::AtomicRMWInst::Or, ptr, m_ir->getInt32((+cpu_flag::wait).operator u32()), llvm::MaybeAlign{4}, llvm::AtomicOrdering::AcquireRelease);
 
-		// Create tail call to the check function
-		Call(GetType<void>(), "__check", m_thread, GetAddr())->setTailCall();
+		// The dispatcher can call this function to resume an interior block.
+		// Keep its guest CIA across the scheduler check to avoid replaying the
+		// function prologue and overwriting the caller's saved registers.
+		Value* check_addr = GetAddr();
+		if (dispatch != entry_body)
+		{
+			const auto cia_ptr = m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals));
+			check_addr = m_ir->CreateZExt(m_ir->CreateLoad(GetType<u32>(), cia_ptr), GetType<u64>());
+		}
+		Call(GetType<void>(), "__check", m_thread, check_addr)->setTailCall();
 		m_ir->CreateRetVoid();
 	}
 	else
 	{
-		m_ir->CreateBr(body);
+		m_ir->CreateBr(dispatch);
 	}
 
-	m_ir->SetInsertPoint(body);
+	if (dispatch != entry_body)
+	{
+		m_ir->SetInsertPoint(dispatch);
+		Value* cia = m_ir->CreateLoad(GetType<u32>(), m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals)));
+		if (m_reloc)
+		{
+			// The block table uses offsets from segment zero. Convert the
+			// live CIA to the same offsets at the module's actual load base.
+			cia = m_ir->CreateSub(cia, Trunc(m_seg0, GetType<u32>()));
+		}
+
+		auto* sw = m_ir->CreateSwitch(cia, entry_body, ::size32(m_wasm_local_blocks) - 1);
+
+		for (const auto& [block_addr, block] : m_wasm_local_blocks)
+		{
+			if (block_addr != info.addr)
+			{
+				sw->addCase(m_ir->getInt32(block_addr - base), block);
+			}
+		}
+	}
 
 	// Process blocks
-	const auto block = std::make_pair(info.addr, info.size);
+	bool first_block = true;
+	for (const auto& [block_addr, block_size] : guest_blocks)
 	{
+		if (!block_size)
+		{
+			continue;
+		}
+
+		const auto local = m_wasm_local_blocks.find(block_addr);
+		ensure(local != m_wasm_local_blocks.end());
+
+		// A Wasm block can be reached by a local back edge as well as by
+		// the function prologue. Reload its committed registers even at
+		// the function's first block.
+		if (m_wasm_aot || !first_block)
+		{
+			ResetLocalRegisters();
+		}
+
+		first_block = false;
+		m_addr = block_addr - base;
+		m_ir->SetInsertPoint(local->second);
+
 		// Optimize BLR (prefetch LR)
-		if (*ensure(m_info.get_ptr<u32>(block.first + block.second - 4)) == ppu_instructions::BLR())
+		if (block_size >= 4 && *ensure(m_info.get_ptr<u32>(block_addr + block_size - 4)) == ppu_instructions::BLR())
 		{
 			RegLoad(m_lr);
 		}
 
 		// Process the instructions
-		for (m_addr = block.first - base; m_addr < block.first + block.second - base; m_addr += 4)
+		for (; m_addr < block_addr + block_size - base; m_addr += 4)
 		{
 			if (m_ir->GetInsertBlock()->getTerminator())
 			{
@@ -300,6 +451,10 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 
 			const u32 op = *ensure(m_info.get_ptr<u32>(::narrow<u32>(m_addr + base)));
 
+#ifndef RPCS3_WEB
+			if (publish_pc && m_addr + base == publish_pc)
+				Call(GetType<void>(), "__native_publish_probe", GetGpr(publish_reg, 32));
+#endif
 			(this->*(s_ppu_decoder.decode(op)))({op});
 
 			if (m_rel)
@@ -319,6 +474,22 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 	}
 
 	run_transforms(*m_function);
+	if (m_wasm_aot && m_wasm_branch_mode == ppu_wasm_branch_mode::return_to_dispatcher)
+	{
+		// Helpers imported from the runtime also cross Wasm instances. Keep guest
+		// musttail calls within the module, but preserve ordinary helper call frames.
+		for (auto& block : *m_function)
+		{
+			for (auto& instruction : block)
+			{
+				if (auto* call = llvm::dyn_cast<llvm::CallInst>(&instruction); call && !call->isMustTailCall())
+				{
+					if (const auto* callee = call->getCalledFunction(); callee && !callee->isIntrinsic())
+						call->setTailCallKind(llvm::CallInst::TCK_NoTail);
+				}
+			}
+		}
+	}
 	return m_function;
 }
 
@@ -541,7 +712,7 @@ Value* PPUTranslator::RotateLeft(Value* arg, Value* n)
 	return m_ir->CreateOr(m_ir->CreateShl(arg, m_ir->CreateAnd(n, mask)), m_ir->CreateLShr(arg, m_ir->CreateAnd(m_ir->CreateNeg(n), mask)));
 }
 
-void PPUTranslator::CallFunction(u64 target, Value* indirect)
+void PPUTranslator::CallFunction(u64 target, Value* indirect, bool link)
 {
 	const auto type = m_function->getFunctionType();
 	const auto block = m_ir->GetInsertBlock();
@@ -565,6 +736,31 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect)
 		}
 		else if (_target >= caddr && _target <= cend)
 		{
+			if (const auto symbol = m_wasm_hle_exports.find(static_cast<u32>(_target)); symbol != m_wasm_hle_exports.end())
+			{
+				const auto exec_pc = Trunc(m_ir->CreateAdd(seg0, m_ir->getInt64(_target - caddr)), GetType<u32>());
+				RegStore(exec_pc, m_cia);
+				FlushRegisters();
+				ResetLocalRegisters();
+				// The bridge uses the live LR for both calls and tail branches. CIA
+				// already holds the prebuilt guest target if the hook is unavailable.
+				const auto result = Call(GetType<u32>(), "__hle_call_fnid", m_thread, exec_pc, m_ir->getInt32(symbol->second), m_ir->getInt32(0));
+				const auto continuation_pc = static_cast<u32>(m_addr + base + 4);
+				if (link && !m_wasm_hle_exports.contains(continuation_pc) &&
+					(m_wasm_local_blocks.contains(continuation_pc) || m_wasm_part_blocks.contains(continuation_pc)))
+				{
+					const auto expected = Trunc(GetAddr(4), GetType<u32>());
+					const auto resume = BasicBlock::Create(m_context, "hle_export_resume", m_function);
+					const auto unwind = BasicBlock::Create(m_context, "hle_export_unwind", m_function);
+					m_ir->CreateCondBr(m_ir->CreateICmpEQ(result, expected), resume, unwind, m_md_likely);
+					m_ir->SetInsertPoint(resume);
+					CallFunction(m_addr + 4);
+					m_ir->SetInsertPoint(unwind);
+				}
+				m_ir->CreateRetVoid();
+				return;
+			}
+
 			u32 target_last = static_cast<u32>(_target);
 			std::unordered_set<u32> passed_targets{target_last};
 
@@ -605,10 +801,62 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect)
 				break;
 			}
 
+			if (m_wasm_aot)
+			{
+				const auto local = m_wasm_local_blocks.find(target_last);
+
+				if (local != m_wasm_local_blocks.end())
+				{
+					// Direct edges stay inside the compiled function. Registers are
+					// committed once at the edge and reloaded in the destination block,
+					// avoiding a guest-address table lookup and call boundary.
+					FlushRegisters();
+					ResetLocalRegisters();
+					if (target <= m_addr)
+					{
+						// A local loop can run indefinitely without entering the
+						// function prologue or returning to the dispatcher.
+						const auto state_ptr = m_ir->CreateStructGEP(m_thread_type, m_thread, 1);
+						const auto state = m_ir->CreateLoad(GetType<u32>(), state_ptr);
+						state->setAtomic(llvm::AtomicOrdering::Monotonic);
+						const auto check = BasicBlock::Create(m_context, "__loop_check", m_function);
+						m_ir->CreateCondBr(m_ir->CreateIsNull(state), local->second, check, m_md_likely);
+						m_ir->SetInsertPoint(check);
+						Call(GetType<void>(), "__check", m_thread, GetAddr(target - m_addr));
+						m_ir->CreateRetVoid();
+					}
+					else
+					{
+						m_ir->CreateBr(local->second);
+					}
+					return;
+				}
+			}
+
+			if (!indirect && m_wasm_aot && !m_wasm_part_blocks.count(target_last))
+			{
+				// The block lives in another module part: resolve it through the guest-address table at run time
+				WasmCallThroughTable(m_reloc ? m_ir->CreateAdd(m_ir->getInt64(target_last - base), seg0) : m_ir->getInt32(target_last), seg0);
+				return;
+			}
+
 			if (!indirect)
 			{
 				callee = m_module->getOrInsertFunction(fmt::format("__0x%x", target_last - base), type);
-				cast<Function>(callee.getCallee())->setCallingConv(CallingConv::GHC);
+				cast<Function>(callee.getCallee())->setCallingConv(m_wasm_aot ? CallingConv::C : CallingConv::GHC);
+
+				if (m_wasm_aot)
+				{
+					// A compiled function can be entered at any recovered basic block.
+					// Its prologue selects that block from the guest CIA.
+					Value* runtime_target = m_ir->getInt32(target_last);
+					if (m_reloc)
+					{
+						runtime_target = Trunc(m_ir->CreateAdd(m_seg0, m_ir->getInt64(target_last - base)), GetType<u32>());
+					}
+
+					m_ir->CreateStore(runtime_target, m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals)));
+				}
 
 				if (g_cfg.core.ppu_prof)
 				{
@@ -620,6 +868,12 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect)
 		{
 			indirect = m_reloc ? m_ir->CreateAdd(m_ir->getInt64(target), seg0) : m_ir->getInt64(target);
 		}
+	}
+
+	if (indirect && m_wasm_aot)
+	{
+		WasmCallThroughTable(indirect, seg0);
+		return;
 	}
 
 	if (indirect)
@@ -649,9 +903,150 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect)
 	}
 
 	m_ir->SetInsertPoint(block);
+	if (m_wasm_shadow_lr && !indirect && link && m_function->getReturnType()->isIntegerTy(32))
+	{
+		const u32 ret_pc = static_cast<u32>(m_addr + 4);
+		const auto ret_val = m_ir->CreateCall(callee, {m_exec, m_thread, seg0, m_base, GetGpr(0), GetGpr(1), GetGpr(2)});
+		ret_val->setCallingConv(CallingConv::C);
+		ret_val->setTailCallKind(llvm::CallInst::TCK_NoTail);
+		const auto cont_bb = m_wasm_local_blocks.find(ret_pc);
+		const auto unwind_bb = BasicBlock::Create(m_context, "__shadow_lr_unwind", m_function);
+		const auto is_ok = m_ir->CreateOr(
+			m_ir->CreateICmpEQ(ret_val, m_ir->getInt32(0)),
+			m_ir->CreateICmpEQ(ret_val, m_ir->getInt32(ret_pc)));
+		if (cont_bb != m_wasm_local_blocks.end())
+		{
+			m_ir->CreateCondBr(is_ok, cont_bb->second, unwind_bb, m_md_likely);
+		}
+		else
+		{
+			m_ir->CreateBr(unwind_bb);
+		}
+		m_ir->SetInsertPoint(unwind_bb);
+		m_ir->CreateRet(ret_val);
+		return;
+	}
 	const auto c = m_ir->CreateCall(callee, {m_exec, m_thread, seg0, m_base, GetGpr(0), GetGpr(1), GetGpr(2)});
-	c->setTailCallKind(llvm::CallInst::TCK_Tail);
-	c->setCallingConv(CallingConv::GHC);
+	c->setTailCallKind(m_wasm_aot ? llvm::CallInst::TCK_MustTail : llvm::CallInst::TCK_Tail);
+	c->setCallingConv(m_wasm_aot ? CallingConv::C : CallingConv::GHC);
+	m_ir->CreateRetVoid();
+}
+
+void PPUTranslator::WasmCallThroughTable(Value* target, Value* /*seg0*/)
+{
+	// The call ABI carries the live guest GPRs into another Wasm instance. Commit
+	// the current block before creating the dispatch CFG and reload the three
+	// ABI registers before the split so no sibling-block SSA value can leak
+	// across this boundary.
+	FlushRegisters();
+	ResetLocalRegisters();
+
+	// Exec base (arg 0) is the directory of 64 KiB guest pages; a page's first member is the u32 wasm table index per guest word.
+	// Unregistered blocks store cia and return, and the owning PPU thread continues in the interpreter.
+	// A slot is callable only when it is a table index: zero means no compiled block, and the top bit
+	// marks a block the runtime tier has found but not compiled (rpcs3/Emu/Cell/PPUThread.cpp).
+	const auto type = m_function->getFunctionType();
+	const auto addr = Trunc(target, GetType<u32>());
+	const auto r0 = GetGpr(0);
+	const auto r1 = GetGpr(1);
+	const auto r2 = GetGpr(2);
+
+	const auto record_dispatch = [&](BasicBlock* block, Value* dispatch_index, u32 kind)
+	{
+		static const bool trace_dispatch = []() {
+			const char* env = std::getenv("RPCS3_PPU_WASM_TRACE_DISPATCH");
+			return env && env[0] == '1';
+		}();
+		m_ir->SetInsertPoint(block);
+		if (!trace_dispatch)
+			return;
+		const auto store = [&](u32 slot, Value* value)
+		{
+			m_ir->CreateStore(value, m_ir->CreateStructGEP(m_thread_type, m_thread, 175 + slot));
+		};
+		store(0, m_ir->getInt32(static_cast<u32>(m_addr)));
+		store(1, addr);
+		store(2, dispatch_index);
+		store(3, Trunc(r0, GetType<u32>()));
+		store(4, Trunc(r1, GetType<u32>()));
+		store(5, Trunc(r2, GetType<u32>()));
+		store(6, Trunc(m_ir->CreateLoad(GetType<u64>(), m_ir->CreateStructGEP(m_thread_type, m_thread, 163)), GetType<u32>()));
+		store(7, m_ir->getInt32(kind));
+	};
+
+	const auto no_page = BasicBlock::Create(m_context, "__aot_no_page", m_function);
+	const auto have_page = BasicBlock::Create(m_context, "__aot_have_page", m_function);
+	const auto call = BasicBlock::Create(m_context, "__aot_call", m_function);
+	const auto fallback = BasicBlock::Create(m_context, "__aot_fallback", m_function);
+	const auto fallback_index = PHINode::Create(GetType<u32>(), 4, "__aot_fallback_index", fallback);
+
+	const bool is_wasm64 = m_module->getTargetTriple().isArch64Bit();
+	auto* const dir_elem_ty = is_wasm64 ? static_cast<Type*>(GetType<u64>()) : static_cast<Type*>(GetType<u32>());
+	const auto dir_slot = m_ir->CreateGEP(dir_elem_ty, m_exec, m_ir->CreateLShr(addr, 16));
+	const auto page = m_ir->CreateLoad(dir_elem_ty, dir_slot);
+	m_ir->CreateCondBr(m_ir->CreateIsNull(page), no_page, have_page, m_md_unlikely);
+
+	record_dispatch(no_page, m_ir->getInt32(0), 2);
+	fallback_index->addIncoming(m_ir->getInt32(0), no_page);
+	m_ir->CreateBr(fallback);
+
+	m_ir->SetInsertPoint(have_page);
+	const auto page_ptr = m_ir->CreateIntToPtr(page, GetType<u8*>());
+	const auto word = m_ir->CreateLShr(m_ir->CreateAnd(addr, 0xffff), 2);
+	const auto leaf_slot = m_ir->CreateGEP(GetType<u32>(), page_ptr, word);
+	const auto bundled = m_ir->CreateLoad(GetType<u32>(), leaf_slot);
+	// The runtime tier's slots follow the bundle's in the page (ppu_web_dispatch_page); a slot with
+	// the top bit set is that tier's miss count rather than a table index.
+	const auto tier_slot = m_ir->CreateGEP(GetType<u32>(), m_ir->CreatePtrAdd(page_ptr, m_ir->getInt32(0x10000)), word);
+	const auto tier = m_ir->CreateLoad(GetType<u32>(), tier_slot);
+	const auto index = m_ir->CreateSelect(m_ir->CreateIsNull(bundled), tier, bundled);
+	const auto callable = m_ir->CreateICmpULT(m_ir->CreateSub(index, m_ir->getInt32(1)), m_ir->getInt32(0x7fff'ffff));
+	if (m_wasm_branch_mode == ppu_wasm_branch_mode::return_to_dispatcher)
+	{
+		// The optional fourth argument is ppu_wasm_dispatch_context (two u32 table bounds).
+		// Only entries belonging to this instance may tail-call on Safari 27 beta.
+		// Older runtimes pass null and safely return at every indirect branch.
+		const auto context = BasicBlock::Create(m_context, "", m_function);
+		const auto bounds = BasicBlock::Create(m_context, "", m_function);
+		m_ir->CreateCondBr(callable, context, fallback, m_md_likely);
+		fallback_index->addIncoming(index, have_page);
+		m_ir->SetInsertPoint(context);
+		m_ir->CreateCondBr(m_ir->CreateIsNull(m_base), fallback, bounds);
+		fallback_index->addIncoming(index, context);
+		m_ir->SetInsertPoint(bounds);
+		const auto begin = m_ir->CreateLoad(GetType<u32>(), m_base);
+		const auto end = m_ir->CreateLoad(GetType<u32>(), m_ir->CreatePtrAdd(m_base, m_ir->getInt32(offsetof(ppu_wasm_dispatch_context, table_end))));
+		const auto local = m_ir->CreateAnd(m_ir->CreateICmpUGE(index, begin), m_ir->CreateICmpULT(index, end));
+		m_ir->CreateCondBr(local, call, fallback);
+		fallback_index->addIncoming(index, bounds);
+	}
+	else
+	{
+		m_ir->CreateCondBr(callable, call, fallback, m_md_likely);
+		fallback_index->addIncoming(index, have_page);
+	}
+
+	m_ir->SetInsertPoint(call);
+	record_dispatch(call, index, 1);
+	// The target's own address, so a slot the calling worker's table does not hold yet lands on a
+	// stub that returns and the interpreter resumes at the block the branch went to
+	m_ir->CreateStore(addr, m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals)));
+	const auto next_seg0_slot = m_ir->CreateGEP(GetType<u32>(), m_ir->CreatePtrAdd(m_exec, m_ir->getInt32(is_wasm64 ? 0x80000 : 0x40000)), m_ir->CreateLShr(addr, 16));
+	const auto next_seg0 = m_ir->CreateZExt(m_ir->CreateLoad(GetType<u32>(), next_seg0_slot), GetType<u64>());
+	const auto c = m_ir->CreateCall(FunctionCallee(type, m_ir->CreateIntToPtr(index, GetType<u8*>())), {m_exec, m_thread, next_seg0, m_base, r0, r1, r2});
+	c->setTailCallKind(llvm::CallInst::TCK_MustTail);
+	c->setCallingConv(CallingConv::C);
+	m_ir->CreateRetVoid();
+
+	m_ir->SetInsertPoint(fallback);
+	record_dispatch(fallback, fallback_index, 3);
+	m_ir->CreateStore(addr, m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals)));
+	// The host resumes from the guest context after a table miss. Commit the
+	// live AOT ABI registers here as well as at the caller-side split so the
+	// resumed hook or compiled block sees the same values as this CFG branch.
+	m_ir->CreateStore(r0, m_ir->CreateStructGEP(m_thread_type, m_thread, 3));
+	m_ir->CreateStore(r1, m_ir->CreateStructGEP(m_thread_type, m_thread, 4));
+	m_ir->CreateStore(r2, m_ir->CreateStructGEP(m_thread_type, m_thread, 5));
 	m_ir->CreateRetVoid();
 }
 
@@ -688,8 +1083,53 @@ Value* PPUTranslator::RegLoad(Value*& local)
 
 void PPUTranslator::RegStore(llvm::Value* value, llvm::Value*& local)
 {
+	if (&local == &m_lr)
+	{
+		RecordLrWrite(value);
+	}
+	else if (&local == &m_gpr[11])
+	{
+		RecordGpr11Write(value);
+	}
+
 	RegInit(local);
 	local = value;
+}
+
+void PPUTranslator::RecordLrWrite(llvm::Value* value)
+{
+	static const bool trace_dispatch = []() {
+		const char* env = std::getenv("RPCS3_PPU_WASM_TRACE_DISPATCH");
+		return env && env[0] == '1';
+	}();
+	if (!trace_dispatch || !m_wasm_aot || m_wasm_branch_mode != ppu_wasm_branch_mode::return_to_dispatcher || !m_base)
+	{
+		return;
+	}
+
+	const u64 guest_pc = m_addr + (m_reloc ? m_reloc->addr : 0);
+	m_ir->CreateStore(m_ir->getInt32(static_cast<u32>(guest_pc)),
+		m_ir->CreatePtrAdd(m_base, m_ir->getInt32(offsetof(ppu_wasm_dispatch_context, lr_write_pc))));
+	m_ir->CreateStore(Trunc(value),
+		m_ir->CreatePtrAdd(m_base, m_ir->getInt32(offsetof(ppu_wasm_dispatch_context, lr_write_value))));
+}
+
+void PPUTranslator::RecordGpr11Write(llvm::Value* value)
+{
+	static const bool trace_dispatch = []() {
+		const char* env = std::getenv("RPCS3_PPU_WASM_TRACE_DISPATCH");
+		return env && env[0] == '1';
+	}();
+	if (!trace_dispatch || !m_wasm_aot || m_wasm_branch_mode != ppu_wasm_branch_mode::return_to_dispatcher || !m_base)
+	{
+		return;
+	}
+
+	const u64 guest_pc = m_addr + (m_reloc ? m_reloc->addr : 0);
+	m_ir->CreateStore(m_ir->getInt32(static_cast<u32>(guest_pc)),
+		m_ir->CreatePtrAdd(m_base, m_ir->getInt32(offsetof(ppu_wasm_dispatch_context, gpr11_write_pc))));
+	m_ir->CreateStore(Trunc(value),
+		m_ir->CreatePtrAdd(m_base, m_ir->getInt32(offsetof(ppu_wasm_dispatch_context, gpr11_write_value))));
 }
 
 void PPUTranslator::FlushRegisters()
@@ -699,6 +1139,17 @@ void PPUTranslator::FlushRegisters()
 	for (auto& local : m_locals)
 	{
 		const auto index = ::narrow<uint>(&local - m_locals);
+
+		// AOT calls carry r0-r2 across module-instance boundaries. A register
+		// reloaded from the context has no cached global pointer, but it still
+		// must be committed before the CFG split; otherwise a sibling prologue
+		// can overwrite the context value while this live SSA value survives.
+		if (m_wasm_aot && index >= 3 && index <= 5 && local)
+		{
+			m_ir->CreateStore(local, m_ir->CreateStructGEP(m_thread_type, m_thread, index));
+			m_globals[index] = nullptr;
+			continue;
+		}
 
 		// Store value if necessary
 		if (local && m_globals[index])
@@ -718,6 +1169,12 @@ void PPUTranslator::FlushRegisters()
 	}
 
 	m_ir->SetInsertPoint(block);
+}
+
+void PPUTranslator::ResetLocalRegisters()
+{
+	std::fill(std::begin(m_globals), std::end(m_globals), nullptr);
+	std::fill(std::begin(m_locals), std::end(m_locals), nullptr);
 }
 
 Value* PPUTranslator::Solid(Value* value)
@@ -844,6 +1301,10 @@ void PPUTranslator::UseCondition(MDNode* hint, Value* cond)
 		m_ir->SetInsertPoint(next);
 		CallFunction(m_addr + 4);
 		m_ir->SetInsertPoint(local);
+		// Both successors inherit the committed parent state. The fallthrough path
+		// may have cached values in its own CFG, so the conditional path must reload
+		// from the guest context rather than retain sibling-block SSA values.
+		ResetLocalRegisters();
 	}
 }
 
@@ -874,6 +1335,98 @@ void PPUTranslator::TestAborted()
 Value* PPUTranslator::ReadMemory(Value* addr, Type* type, bool is_be, u32 align)
 {
 	const u32 size = ::narrow<u32>(+type->getPrimitiveSizeInBits());
+	if (m_wasm_aot)
+	{
+		const auto guest_addr = Trunc(addr, GetType<u32>());
+		Value* mmio_value = nullptr;
+		// Raw SPU problem state is MMIO, not memory: its pages are never
+		// backed in the web page table, so an inline or fallback flat read
+		// would return scratch data forever. Mirror the desktop path and
+		// route accesses in functions matching the MMIO patterns through
+		// the host, which dispatches to spu_thread::read_reg.
+		if (size == 32 && m_may_be_mmio)
+		{
+			struct instructions_to_test
+			{
+				be_t<u32> insts[128];
+			};
+
+			m_may_be_mmio = false;
+
+			if (auto ptr = m_info.get_ptr<instructions_to_test>(std::max<u32>(m_info.segs[0].addr, (m_reloc ? m_reloc->addr : 0) + utils::sub_saturate<u32>(::narrow<u32>(m_addr), sizeof(instructions_to_test) / 2))))
+			{
+				if (ppu_test_address_may_be_mmio(std::span(ptr->insts)))
+				{
+					m_may_be_mmio = true;
+				}
+			}
+
+			if (m_may_be_mmio)
+			{
+				// Fall through to the common tail below so the value gets
+				// the same byte-order treatment as a fallback read.
+				mmio_value = Call(GetType<u32>(), "__read_maybe_mmio32", m_base, guest_addr);
+			}
+		}
+		const auto slow_read = [&]() -> Value*
+		{
+			Value* value;
+			if (size == 128)
+			{
+				// Two raw 64-bit reads assemble the same little-endian i128 as a 16-byte load, and need no stack
+				const auto i128 = m_ir->getIntNTy(128);
+				const auto lo = Call(GetType<u64>(), "rpcs3_web_vm_read64_raw", guest_addr);
+				const auto hi = Call(GetType<u64>(), "rpcs3_web_vm_read64_raw", m_ir->CreateAdd(guest_addr, m_ir->getInt32(8)));
+				value = m_ir->CreateOr(m_ir->CreateZExt(lo, i128), m_ir->CreateShl(m_ir->CreateZExt(hi, i128), 64));
+			}
+			else
+			{
+				const auto int_type = m_ir->getIntNTy(size);
+				value = Call(int_type, fmt::format("rpcs3_web_vm_read%u_raw", size), guest_addr);
+			}
+			return value;
+		};
+		Value* value = mmio_value;
+		if (!value && m_wasm_inline_reads)
+		{
+			// The loader binds this explicit data import to vm::g_web_pages. Keeping
+			// translation here removes a cross-instance helper call for mapped reads.
+			const auto pages = m_module->getOrInsertGlobal("__rpcs3_guest_pages", ArrayType::get(GetType<u32>(), 0x100000));
+			const auto page = m_ir->CreateLoad(GetType<u32>(), m_ir->CreateGEP(GetType<u32>(), pages, m_ir->CreateLShr(guest_addr, 12)), true);
+			const auto offset = m_ir->CreateAnd(guest_addr, 0xfff);
+			const auto in_page = m_ir->CreateICmpULE(offset, m_ir->getInt32(0x1000 - size / 8));
+			const auto mapped = m_ir->CreateIsNotNull(page);
+			const auto direct = BasicBlock::Create(m_context, "vm_read_direct", m_function);
+			const auto fallback = BasicBlock::Create(m_context, "vm_read_fallback", m_function);
+			const auto merge = BasicBlock::Create(m_context, "vm_read_result", m_function);
+			const auto int_type = m_ir->getIntNTy(size);
+			m_ir->CreateCondBr(m_ir->CreateAnd(in_page, mapped), direct, fallback, m_md_likely);
+			m_ir->SetInsertPoint(direct);
+			const auto pointer = m_ir->CreateIntToPtr(m_ir->CreateAdd(page, offset), GetType<u8*>());
+			const auto loaded = m_ir->CreateAlignedLoad(int_type, pointer, llvm::Align(1), true);
+			m_ir->CreateBr(merge);
+			m_ir->SetInsertPoint(fallback);
+			const auto slow = slow_read();
+			const auto slow_block = m_ir->GetInsertBlock();
+			m_ir->CreateBr(merge);
+			m_ir->SetInsertPoint(merge);
+			const auto result = m_ir->CreatePHI(int_type, 2);
+			result->addIncoming(loaded, direct);
+			result->addIncoming(slow, slow_block);
+			value = result;
+		}
+		else if (!value)
+		{
+			value = slow_read();
+		}
+
+		if (is_be ^ m_is_be && size > 8)
+		{
+			const auto int_type = m_ir->getIntNTy(size);
+			value = Call(int_type, fmt::format("llvm.bswap.i%u", size), bitcast(value, int_type));
+		}
+		return bitcast(value, type);
+	}
 
 	if (m_may_be_mmio && size == 32)
 	{
@@ -942,6 +1495,140 @@ void PPUTranslator::WriteMemory(Value* addr, Value* value, bool is_be, u32 align
 {
 	const auto type = value->getType();
 	const u32 size = ::narrow<u32>(+type->getPrimitiveSizeInBits());
+	if (m_wasm_aot)
+	{
+		if (is_be ^ m_is_be && size > 8)
+		{
+			const auto int_type = m_ir->getIntNTy(size);
+			value = Call(int_type, fmt::format("llvm.bswap.i%u", size), bitcast(value, int_type));
+		}
+
+		const auto guest_addr = Trunc(addr, GetType<u32>());
+		// See ReadMemory: route potential raw SPU problem-state writes
+		// through the host instead of the flat page path.
+		if (size == 32 && m_may_be_mmio)
+		{
+			struct instructions_to_test
+			{
+				be_t<u32> insts[128];
+			};
+
+			m_may_be_mmio = false;
+
+			if (auto ptr = m_info.get_ptr<instructions_to_test>(std::max<u32>(m_info.segs[0].addr, (m_reloc ? m_reloc->addr : 0) + utils::sub_saturate<u32>(::narrow<u32>(m_addr), sizeof(instructions_to_test) / 2))))
+			{
+				if (ppu_test_address_may_be_mmio(std::span(ptr->insts)))
+				{
+					m_may_be_mmio = true;
+				}
+			}
+
+			if (m_may_be_mmio)
+			{
+				Call(GetType<void>(), "__write_maybe_mmio32", m_base, guest_addr, bitcast(value, GetType<u32>()));
+				return;
+			}
+		}
+		const auto slow_write = [&]()
+		{
+			static const bool trace_writes = std::getenv("RPCS3_PPU_WASM_TRACE_WRITE_PC") != nullptr;
+			if (size == 128)
+			{
+				const auto i128 = m_ir->getIntNTy(128);
+				const auto bits = bitcast(value, i128);
+				Call(GetType<void>(), "rpcs3_web_vm_write128_parts", guest_addr,
+					m_ir->CreateTrunc(bits, GetType<u64>()), m_ir->CreateTrunc(m_ir->CreateLShr(bits, 64), GetType<u64>()));
+			}
+			else
+			{
+				const auto int_type = m_ir->getIntNTy(size);
+				if (trace_writes && size == 64)
+				{
+					Call(GetType<void>(), "rpcs3_web_vm_write64_with_pc", guest_addr, bitcast(value, int_type), Trunc(GetAddr(), GetType<u32>()));
+				}
+				else
+				{
+					Call(GetType<void>(), fmt::format("rpcs3_web_vm_write%u_raw", size), guest_addr, bitcast(value, int_type));
+				}
+			}
+		};
+		if (m_wasm_inline_writes && size <= 64)
+		{
+			const auto pages = m_module->getOrInsertGlobal("__rpcs3_guest_pages", ArrayType::get(GetType<u32>(), 0x100000));
+			const auto versions = m_module->getOrInsertGlobal("__rpcs3_web_page_versions", ArrayType::get(GetType<u32>(), 0x100000));
+			const auto metadata = m_module->getOrInsertGlobal("__rpcs3_web_store_metadata",
+				ArrayType::get(GetType<u32>(), sizeof(ppu_wasm_store_metadata) / sizeof(u32)));
+			const auto field = [&](usz offset)
+			{
+				const auto address = m_ir->CreateGEP(GetType<u32>(), metadata, m_ir->getInt32(offset / sizeof(u32)));
+				const auto load = m_ir->CreateLoad(GetType<u32>(), address);
+				// The runtime publishes an immutable table of addresses. The pointed-to
+				// values still require atomic loads at each guest store.
+				load->setMetadata(LLVMContext::MD_invariant_load, MDNode::get(m_context, {}));
+				return load;
+			};
+			const auto atomic_load = [&](Type* type, Value* address, u32 alignment)
+			{
+				const auto pointer = m_ir->CreateIntToPtr(address, GetType<u8*>());
+				const auto load = m_ir->CreateAlignedLoad(type, pointer, llvm::Align(alignment));
+				load->setAtomic(llvm::AtomicOrdering::Monotonic);
+				return load;
+			};
+			const auto page_index = m_ir->CreateLShr(guest_addr, 12);
+			const auto page = m_ir->CreateLoad(GetType<u32>(), m_ir->CreateGEP(GetType<u32>(), pages, page_index), true);
+			const auto offset = m_ir->CreateAnd(guest_addr, 0xfff);
+			const auto in_line = m_ir->CreateICmpULE(m_ir->CreateAnd(offset, 127), m_ir->getInt32(128 - size / 8));
+			const auto mapped = m_ir->CreateIsNotNull(page);
+			Value* watched = atomic_load(GetType<u32>(), field(offsetof(ppu_wasm_store_metadata, watch_address)), 4);
+			if (size == 64)
+			{
+				watched = m_ir->CreateOr(watched, atomic_load(GetType<u32>(), field(offsetof(ppu_wasm_store_metadata, watch_toc_thread)), 4));
+			}
+			const auto direct = BasicBlock::Create(m_context, "vm_write_direct", m_function);
+			const auto executable = BasicBlock::Create(m_context, "vm_write_executable", m_function);
+			const auto publish = BasicBlock::Create(m_context, "vm_write_publish", m_function);
+			const auto notify = BasicBlock::Create(m_context, "vm_write_notify", m_function);
+			const auto fallback = BasicBlock::Create(m_context, "vm_write_fallback", m_function);
+			const auto done = BasicBlock::Create(m_context, "vm_write_done", m_function);
+			const auto int_type = m_ir->getIntNTy(size);
+			const auto can_store = m_ir->CreateAnd(m_ir->CreateAnd(in_line, mapped), m_ir->CreateIsNull(watched));
+			m_ir->CreateCondBr(can_store, direct, fallback, m_md_likely);
+			m_ir->SetInsertPoint(direct);
+			const auto pointer = m_ir->CreateIntToPtr(m_ir->CreateAdd(page, offset), GetType<u8*>());
+			m_ir->CreateAlignedStore(bitcast(value, int_type), pointer, llvm::Align(1))->setVolatile(true);
+			m_ir->CreateFence(llvm::AtomicOrdering::AcquireRelease, llvm::SyncScope::SingleThread);
+			const auto flags_address = m_ir->CreateAdd(field(offsetof(ppu_wasm_store_metadata, page_flags)), page_index);
+			const auto flags = atomic_load(GetType<u8>(), flags_address, 1);
+			const auto is_executable = m_ir->CreateIsNotNull(m_ir->CreateAnd(flags, vm::page_executable));
+			m_ir->CreateCondBr(is_executable, executable, publish, m_md_unlikely);
+			m_ir->SetInsertPoint(executable);
+			Call(GetType<void>(), "rpcs3_web_vm_commit_executable_store", guest_addr, m_ir->getInt32(size / 8));
+			m_ir->CreateBr(done);
+			m_ir->SetInsertPoint(publish);
+			// Match web_note_write_addr: publish the page version before checking for waiters.
+			const auto ver_ptr = m_ir->CreateGEP(GetType<u32>(), versions, page_index);
+			m_ir->CreateAtomicRMW(llvm::AtomicRMWInst::Add, ver_ptr, m_ir->getInt32(1), llvm::Align(4), llvm::AtomicOrdering::Monotonic);
+			const auto line = m_ir->CreateAnd(guest_addr, -128u);
+			const auto slot = m_ir->CreateAnd(m_ir->CreateXor(m_ir->CreateLShr(guest_addr, 7),
+				m_ir->CreateXor(m_ir->CreateLShr(guest_addr, 16), m_ir->CreateLShr(guest_addr, 24))), 0xfff);
+			const auto spu_waiter = m_ir->CreateAdd(field(offsetof(ppu_wasm_store_metadata, spu_waiters)), m_ir->CreateShl(slot, 2));
+			const auto spu_waiting = m_ir->CreateIsNotNull(atomic_load(GetType<u32>(), spu_waiter, 4));
+			const auto rsx_waiting = m_ir->CreateICmpEQ(atomic_load(GetType<u32>(), field(offsetof(ppu_wasm_store_metadata, rsx_wait_address)), 4), line);
+			m_ir->CreateCondBr(m_ir->CreateOr(spu_waiting, rsx_waiting), notify, done, m_md_unlikely);
+			m_ir->SetInsertPoint(notify);
+			Call(GetType<void>(), "rpcs3_web_vm_notify_store_line", line);
+			m_ir->CreateBr(done);
+			m_ir->SetInsertPoint(fallback);
+			slow_write();
+			m_ir->CreateBr(done);
+			m_ir->SetInsertPoint(done);
+		}
+		else
+		{
+			slow_write();
+		}
+		return;
+	}
 
 	if (is_be ^ m_is_be && size > 8)
 	{
@@ -2302,12 +2989,12 @@ void PPUTranslator::BC(ppu_opcode_t op)
 
 	if (op.lk)
 	{
-		m_ir->CreateStore(GetAddr(+4), m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_lr - m_locals)));
+		RegStore(GetAddr(+4), m_lr);
 	}
 
 	UseCondition(CheckBranchProbability(op.bo), CheckBranchCondition(op.bo, op.bi));
 
-	CallFunction(target);
+	CallFunction(target, nullptr, op.lk);
 }
 
 void PPUTranslator::SC(ppu_opcode_t op)
@@ -2328,6 +3015,14 @@ void PPUTranslator::SC(ppu_opcode_t op)
 
 		if (index < 1024)
 		{
+			if (m_wasm_aot)
+			{
+				// The native link table binds every syscall name to ppu_execute_syscall; one import does the same
+				Call(GetType<void>(), "__syscall", m_thread, m_ir->getInt64(index));
+				m_ir->CreateRetVoid();
+				return;
+			}
+
 			Call(GetType<void>(), fmt::format("%s", ppu_syscall_code(index)), m_thread);
 			//Call(GetType<void>(), "__escape", m_thread)->setTailCall();
 			m_ir->CreateRetVoid();
@@ -2356,7 +3051,7 @@ void PPUTranslator::B(ppu_opcode_t op)
 	}
 
 	FlushRegisters();
-	CallFunction(target);
+	CallFunction(target, nullptr, op.lk);
 }
 
 void PPUTranslator::MCRF(ppu_opcode_t op)
@@ -2374,10 +3069,26 @@ void PPUTranslator::BCLR(ppu_opcode_t op)
 
 	if (op.lk)
 	{
-		m_ir->CreateStore(GetAddr(+4), m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_lr - m_locals)));
+		RegStore(GetAddr(+4), m_lr);
 	}
 
 	UseCondition(CheckBranchProbability(op.bo), CheckBranchCondition(op.bo, op.bi));
+
+	// Opt-in Shadow-LR ABI (RPCS3_PPU_SHADOW_LR=1): return 0 on matching host
+	// expected_lr so synchronous blr executes a native Wasm/ARM64 ret without
+	// touching WasmCallThroughTable() or switch(cia).
+	if (m_wasm_shadow_lr && !op.lk && m_wasm_expected_lr && m_function->getReturnType()->isIntegerTy(32))
+	{
+		FlushRegisters();
+		const auto live_lr = Trunc(target, GetType<u32>());
+		const auto ret_val = m_ir->CreateSelect(
+			m_ir->CreateICmpEQ(live_lr, m_wasm_expected_lr),
+			m_ir->getInt32(0),
+			live_lr,
+			"shadow_lr_ret");
+		m_ir->CreateRet(ret_val);
+		return;
+	}
 
 	CallFunction(0, target);
 }
@@ -2437,7 +3148,7 @@ void PPUTranslator::BCCTR(ppu_opcode_t op)
 
 	if (op.lk)
 	{
-		m_ir->CreateStore(GetAddr(+4), m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_lr - m_locals)));
+		RegStore(GetAddr(+4), m_lr);
 	}
 
 	UseCondition(CheckBranchProbability(op.bo | 0x4), CheckBranchCondition(op.bo | 0x4, op.bi));
@@ -2899,7 +3610,10 @@ void PPUTranslator::LWARX(ppu_opcode_t op)
 		return;
 	}
 
-	SetGpr(op.rd, Call(GetType<u32>(), "__lwarx", m_thread, op.ra ? m_ir->CreateAdd(GetGpr(op.ra), GetGpr(op.rb)) : GetGpr(op.rb)));
+	const auto addr = op.ra ? m_ir->CreateAdd(GetGpr(op.ra), GetGpr(op.rb)) : GetGpr(op.rb);
+	SetGpr(op.rd, m_wasm_aot
+		? Call(GetType<u32>(), "__lwarx_at", m_thread, addr, GetAddr())
+		: Call(GetType<u32>(), "__lwarx", m_thread, addr));
 }
 
 void PPUTranslator::LDX(ppu_opcode_t op)
@@ -3051,7 +3765,10 @@ void PPUTranslator::LDARX(ppu_opcode_t op)
 		return;
 	}
 
-	SetGpr(op.rd, Call(GetType<u64>(), "__ldarx", m_thread, op.ra ? m_ir->CreateAdd(GetGpr(op.ra), GetGpr(op.rb)) : GetGpr(op.rb)));
+	const auto addr = op.ra ? m_ir->CreateAdd(GetGpr(op.ra), GetGpr(op.rb)) : GetGpr(op.rb);
+	SetGpr(op.rd, m_wasm_aot
+		? Call(GetType<u64>(), "__ldarx_at", m_thread, addr, GetAddr())
+		: Call(GetType<u64>(), "__ldarx", m_thread, addr));
 }
 
 void PPUTranslator::DCBF(ppu_opcode_t)
@@ -3490,7 +4207,7 @@ void PPUTranslator::STHUX(ppu_opcode_t op)
 
 void PPUTranslator::OR(ppu_opcode_t op)
 {
-	const auto result = op.rs == op.rb ? GetGpr(op.rs) : m_ir->CreateOr(GetGpr(op.rs), GetGpr(op.rb));
+	const auto result = ppu_or_is_move(op) ? GetGpr(op.rs) : m_ir->CreateOr(GetGpr(op.rs), GetGpr(op.rb));
 	SetGpr(op.ra, result);
 	if (op.rc) SetCrFieldSignedCmp(0, result, m_ir->getInt64(0));
 }
@@ -3707,6 +4424,12 @@ void PPUTranslator::STVLX(ppu_opcode_t op)
 	const auto addr = op.ra ? m_ir->CreateAdd(GetGpr(op.ra), GetGpr(op.rb)) : GetGpr(op.rb);
 	const auto data = pshufb(get_vr<u8[16]>(op.vs), build<u8[16]>(127, 126, 125, 124, 123, 122, 121, 120, 119, 118, 117, 116, 115, 114, 113, 112) + vsplat<u8[16]>(trunc<u8>(value<u64>(addr) & 0xf)));
 	const auto mask = bitcast<bool[16]>(splat<u16>(0xffff) << trunc<u16>(value<u64>(addr) & 0xf));
+	if (m_wasm_aot)
+	{
+		WasmMaskedStore16(m_ir->CreateAnd(addr, ~0xfull), data.eval(m_ir), mask.eval(m_ir));
+		return;
+	}
+
 	m_ir->CreateMaskedStore(data.eval(m_ir), GetMemory(m_ir->CreateAnd(addr, ~0xfull)), llvm::Align(16), mask.eval(m_ir));
 }
 
@@ -3735,6 +4458,12 @@ void PPUTranslator::STVRX(ppu_opcode_t op)
 	const auto addr = op.ra ? m_ir->CreateAdd(GetGpr(op.ra), GetGpr(op.rb)) : GetGpr(op.rb);
 	const auto data = pshufb(get_vr<u8[16]>(op.vs), build<u8[16]>(255, 254, 253, 252, 251, 250, 249, 248, 247, 246, 245, 244, 243, 242, 241, 240) + vsplat<u8[16]>(trunc<u8>(value<u64>(addr) & 0xf)));
 	const auto mask = bitcast<bool[16]>(trunc<u16>(splat<u64>(0xffff) << (value<u64>(addr) & 0xf) >> 16));
+	if (m_wasm_aot)
+	{
+		WasmMaskedStore16(m_ir->CreateAnd(addr, ~0xfull), data.eval(m_ir), mask.eval(m_ir));
+		return;
+	}
+
 	m_ir->CreateMaskedStore(data.eval(m_ir), GetMemory(m_ir->CreateAnd(addr, ~0xfull)), llvm::Align(16), mask.eval(m_ir));
 }
 
@@ -3914,9 +4643,70 @@ void PPUTranslator::DCBZ(ppu_opcode_t op)
 	{
 		Call(GetType<void>(), "__dcbz", addr);
 	}
+	else if (m_wasm_aot)
+	{
+		Call(GetType<void>(), "rpcs3_web_vm_zero_cache_line", Trunc(addr, GetType<u32>()));
+	}
 	else
 	{
 		Call(GetType<void>(), "llvm.memset.p0.i32", GetMemory(addr), m_ir->getInt8(0), m_ir->getInt32(128), m_ir->getFalse());
+	}
+}
+
+void PPUTranslator::WasmMaskedStore16(Value* aligned_addr, Value* data, Value* mask)
+{
+	// Byte-lane masked store without a host pointer: only the selected bytes are written.
+	const auto guest_addr = Trunc(aligned_addr, GetType<u32>());
+
+	if (m_wasm_inline_writes)
+	{
+		// aligned_addr is 16-byte aligned, so it never straddles a 4 KiB page.
+		// Fast path through the soft write-watch page table: v128.load + v128.bitselect + v128.store.
+		auto* i32_ty = GetType<u32>();
+		auto* pages_ty = ArrayType::get(i32_ty, 0x100000);
+		auto* write_pages = m_module->getOrInsertGlobal("__rpcs3_guest_write_pages", pages_ty);
+		auto* page_idx = m_ir->CreateLShr(guest_addr, 12);
+		auto* page_ptr = m_ir->CreateInBoundsGEP(pages_ty, write_pages, {m_ir->getInt32(0), page_idx});
+		auto* page_val = m_ir->CreateAlignedLoad(i32_ty, page_ptr, Align(4));
+		auto* fast_bb = BasicBlock::Create(m_context, "wmst16_fast", m_function);
+		auto* slow_bb = BasicBlock::Create(m_context, "wmst16_slow", m_function);
+		auto* done_bb = BasicBlock::Create(m_context, "wmst16_done", m_function);
+		m_ir->CreateCondBr(m_ir->CreateICmpNE(page_val, m_ir->getInt32(0)), fast_bb, slow_bb);
+
+		m_ir->SetInsertPoint(fast_bb);
+		auto* host_addr = m_ir->CreateAdd(page_val, m_ir->CreateAnd(guest_addr, 0xfff));
+		auto* host_ptr = m_ir->CreateIntToPtr(host_addr, PointerType::getUnqual(m_context));
+		auto* vec_ty = FixedVectorType::get(GetType<u8>(), 16);
+		auto* old_v = m_ir->CreateAlignedLoad(vec_ty, host_ptr, Align(16));
+		auto* new_v = m_ir->CreateSelect(mask, data, old_v);
+		m_ir->CreateAlignedStore(new_v, host_ptr, Align(16));
+		m_ir->CreateBr(done_bb);
+
+		m_ir->SetInsertPoint(slow_bb);
+		for (u32 lane = 0; lane < 16; lane++)
+		{
+			const auto store = BasicBlock::Create(m_context, "", m_function);
+			const auto next = BasicBlock::Create(m_context, "", m_function);
+			m_ir->CreateCondBr(m_ir->CreateExtractElement(mask, lane), store, next);
+			m_ir->SetInsertPoint(store);
+			Call(GetType<void>(), "rpcs3_web_vm_write8_raw", m_ir->CreateAdd(guest_addr, m_ir->getInt32(lane)), m_ir->CreateExtractElement(data, lane));
+			m_ir->CreateBr(next);
+			m_ir->SetInsertPoint(next);
+		}
+		m_ir->CreateBr(done_bb);
+		m_ir->SetInsertPoint(done_bb);
+		return;
+	}
+
+	for (u32 lane = 0; lane < 16; lane++)
+	{
+		const auto store = BasicBlock::Create(m_context, "", m_function);
+		const auto next = BasicBlock::Create(m_context, "", m_function);
+		m_ir->CreateCondBr(m_ir->CreateExtractElement(mask, lane), store, next);
+		m_ir->SetInsertPoint(store);
+		Call(GetType<void>(), "rpcs3_web_vm_write8_raw", m_ir->CreateAdd(guest_addr, m_ir->getInt32(lane)), m_ir->CreateExtractElement(data, lane));
+		m_ir->CreateBr(next);
+		m_ir->SetInsertPoint(next);
 	}
 }
 
@@ -4760,6 +5550,14 @@ void PPUTranslator::FRSP(ppu_opcode_t op)
 void PPUTranslator::FCTIW(ppu_opcode_t op)
 {
 	const auto b = GetFpr(op.frb);
+	if (m_wasm_aot)
+	{
+		const auto rounded = Call(GetType<f64>(), "llvm.roundeven.f64", b);
+		const auto converted = Call(GetType<s32>(), "llvm.fptosi.sat.i32.f64", rounded);
+		const auto indefinite = ConstantInt::getSigned(GetType<s32>(), s32{smin});
+		SetFpr(op.frd, m_ir->CreateSelect(m_ir->CreateFCmpUNO(b, b), indefinite, converted));
+		return;
+	}
 
 #if defined(ARCH_X64)
 	const auto xormask = m_ir->CreateSExt(m_ir->CreateFCmpOGE(b, ConstantFP::get(GetType<f64>(), std::exp2l(31.))), GetType<s32>());
@@ -4781,6 +5579,13 @@ void PPUTranslator::FCTIW(ppu_opcode_t op)
 void PPUTranslator::FCTIWZ(ppu_opcode_t op)
 {
 	const auto b = GetFpr(op.frb);
+	if (m_wasm_aot)
+	{
+		const auto converted = Call(GetType<s32>(), "llvm.fptosi.sat.i32.f64", b);
+		const auto indefinite = ConstantInt::getSigned(GetType<s32>(), s32{smin});
+		SetFpr(op.frd, m_ir->CreateSelect(m_ir->CreateFCmpUNO(b, b), indefinite, converted));
+		return;
+	}
 
 #if defined(ARCH_X64)
 	const auto xormask = m_ir->CreateSExt(m_ir->CreateFCmpOGE(b, ConstantFP::get(GetType<f64>(), std::exp2l(31.))), GetType<s32>());
@@ -5064,6 +5869,14 @@ void PPUTranslator::FABS(ppu_opcode_t op)
 void PPUTranslator::FCTID(ppu_opcode_t op)
 {
 	const auto b = GetFpr(op.frb);
+	if (m_wasm_aot)
+	{
+		const auto rounded = Call(GetType<f64>(), "llvm.roundeven.f64", b);
+		const auto converted = Call(GetType<s64>(), "llvm.fptosi.sat.i64.f64", rounded);
+		const auto indefinite = ConstantInt::getSigned(GetType<s64>(), s64{smin});
+		SetFpr(op.frd, m_ir->CreateSelect(m_ir->CreateFCmpUNO(b, b), indefinite, converted));
+		return;
+	}
 
 #if defined(ARCH_X64)
 	const auto xormask = m_ir->CreateSExt(m_ir->CreateFCmpOGE(b, ConstantFP::get(GetType<f64>(), std::exp2l(63.))), GetType<s64>());
@@ -5086,6 +5899,13 @@ void PPUTranslator::FCTID(ppu_opcode_t op)
 void PPUTranslator::FCTIDZ(ppu_opcode_t op)
 {
 	const auto b = GetFpr(op.frb);
+	if (m_wasm_aot)
+	{
+		const auto converted = Call(GetType<s64>(), "llvm.fptosi.sat.i64.f64", b);
+		const auto indefinite = ConstantInt::getSigned(GetType<s64>(), s64{smin});
+		SetFpr(op.frd, m_ir->CreateSelect(m_ir->CreateFCmpUNO(b, b), indefinite, converted));
+		return;
+	}
 
 #if defined(ARCH_X64)
 	const auto xormask = m_ir->CreateSExt(m_ir->CreateFCmpOGE(b, ConstantFP::get(GetType<f64>(), std::exp2l(63.))), GetType<s64>());

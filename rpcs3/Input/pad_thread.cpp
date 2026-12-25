@@ -1,11 +1,16 @@
 #include "stdafx.h"
 #include "pad_thread.h"
 #include "product_info.h"
+#ifdef RPCS3_WEB
+#include <emscripten.h>
+#endif
+#ifndef RPCS3_WEB
 #include "ds3_pad_handler.h"
 #include "ds4_pad_handler.h"
 #include "dualsense_pad_handler.h"
 #include "skateboard_pad_handler.h"
 #include "ps_move_handler.h"
+#endif
 #ifdef _WIN32
 #include "xinput_pad_handler.h"
 #include "mm_joystick_handler.h"
@@ -15,7 +20,7 @@
 #ifdef HAVE_SDL3
 #include "sdl_pad_handler.h"
 #endif
-#ifndef ANDROID
+#if !defined(ANDROID) && !defined(RPCS3_WEB)
 #include "keyboard_pad_handler.h"
 #endif
 #include "Emu/Io/Null/NullPadHandler.h"
@@ -31,6 +36,8 @@
 #include "Emu/Cell/timers.hpp"
 #include "Utilities/Thread.h"
 #include "util/atomic.hpp"
+
+#include <atomic>
 
 LOG_CHANNEL(sys_log, "SYS");
 
@@ -54,6 +61,332 @@ namespace rsx
 	void set_native_ui_flip();
 }
 
+namespace injected_pad
+{
+	struct state
+	{
+		u32 digital1 = 0;
+		u32 digital2 = 0;
+		u8 left_x = 128;
+		u8 left_y = 128;
+		u8 right_x = 128;
+		u8 right_y = 128;
+	};
+
+	static std::mutex s_writer_mutex;
+	static std::atomic<u32> s_sequence{0};
+	static std::atomic<u32> s_digital1{0};
+	static std::atomic<u32> s_digital2{0};
+	static std::atomic<u32> s_sticks{0x80808080u};
+	static std::atomic<bool> s_active{false};
+
+	bool active()
+	{
+#ifdef RPCS3_WEB
+		return true;
+#else
+		return s_active.load(std::memory_order_acquire);
+#endif
+	}
+
+	void enable()
+	{
+		s_active.store(true, std::memory_order_release);
+	}
+
+	void set_state(u32 digital1, u32 digital2, u32 left_x, u32 left_y, u32 right_x, u32 right_y)
+	{
+		s_active.store(true, std::memory_order_release);
+		std::lock_guard lock(s_writer_mutex);
+		s_sequence.fetch_add(1, std::memory_order_acq_rel);
+		s_digital1.store(digital1, std::memory_order_relaxed);
+		s_digital2.store(digital2, std::memory_order_relaxed);
+		s_sticks.store((std::min(left_x, 255u) << 24) | (std::min(left_y, 255u) << 16) |
+			(std::min(right_x, 255u) << 8) | std::min(right_y, 255u), std::memory_order_relaxed);
+		s_sequence.fetch_add(1, std::memory_order_release);
+	}
+
+	static std::mutex s_schedule_mutex;
+	static std::vector<scheduled_state> s_schedule;
+	static usz s_cursor = 0;
+	static std::atomic<u32> s_frame{0};
+	static std::atomic<bool> s_replaying{false};
+	static std::atomic<u32> s_applied{0};
+	struct delivery_sample
+	{
+		scheduled_state requested;
+		u32 applied_frame;
+		u32 sequence;
+		u32 unavailable = 0;
+		u32 unchanged = 0;
+		u32 reports = 0;
+		std::optional<scheduled_state> first_report;
+	};
+	static std::atomic<bool> s_trace_delivery{false};
+	static std::vector<delivery_sample> s_deliveries;
+
+	bool replaying() { return s_replaying.load(std::memory_order_acquire); }
+	u32 applied() { return s_applied.load(std::memory_order_relaxed); }
+	u32 frame() { return s_frame.load(std::memory_order_relaxed); }
+	u32 sequence() { return s_sequence.load(std::memory_order_acquire); }
+	void enable_delivery_trace(bool enabled)
+	{
+		std::lock_guard lock(s_schedule_mutex);
+		s_deliveries.clear();
+		s_trace_delivery.store(enabled, std::memory_order_relaxed);
+	}
+
+	std::optional<u32> delivery_sequence()
+	{
+		if (!s_trace_delivery.load(std::memory_order_relaxed))
+			return {};
+
+		const u32 seq = sequence();
+		if (seq & 1)
+			return {};
+		return seq;
+	}
+
+	void record_delivery(u32 seq, const CellPadData* data)
+	{
+		std::lock_guard lock(s_schedule_mutex);
+		if (s_deliveries.empty() || s_deliveries.back().sequence != seq || sequence() != seq)
+			return;
+
+		auto& sample = s_deliveries.back();
+		if (!data)
+			sample.unavailable++;
+		else if (data->len <= CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y)
+			sample.unchanged++;
+		else
+		{
+			sample.reports++;
+			if (!sample.first_report)
+			{
+				sample.first_report = scheduled_state{frame(),
+					data->button[CELL_PAD_BTN_OFFSET_DIGITAL1], data->button[CELL_PAD_BTN_OFFSET_DIGITAL2],
+					data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X], data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y],
+					data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X], data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y]};
+			}
+		}
+	}
+
+	std::string delivery_report()
+	{
+		std::lock_guard lock(s_schedule_mutex);
+		std::string result = "[";
+		const auto append_state = [&](const scheduled_state& sample)
+		{
+			fmt::append(result, R"({"frame":%u,"digital1":%u,"digital2":%u,"leftX":%u,"leftY":%u,"rightX":%u,"rightY":%u})",
+				sample.frame, sample.digital1, sample.digital2, sample.left_x, sample.left_y, sample.right_x, sample.right_y);
+		};
+		const char* separator = "";
+		for (const auto& sample : s_deliveries)
+		{
+			fmt::append(result, R"(%s{"appliedFrame":%u,"unavailable":%u,"unchanged":%u,"reports":%u,"requested":)",
+				separator, sample.applied_frame, sample.unavailable, sample.unchanged, sample.reports);
+			append_state(sample.requested);
+			if (sample.first_report)
+			{
+				result += R"(,"firstReport":)";
+				append_state(*sample.first_report);
+			}
+			result += '}';
+			separator = ",";
+		}
+		result += ']';
+		return result;
+	}
+
+	void reset_frame()
+	{
+		std::lock_guard lock(s_schedule_mutex);
+		s_frame.store(0, std::memory_order_relaxed);
+		s_cursor = 0;
+		s_deliveries.clear();
+		s_applied.store(0, std::memory_order_relaxed);
+	}
+
+	void clear_schedule()
+	{
+		std::lock_guard lock(s_schedule_mutex);
+		s_schedule.clear();
+		s_deliveries.clear();
+		s_cursor = 0;
+		s_frame.store(0, std::memory_order_relaxed);
+		s_applied = 0;
+		s_replaying.store(false, std::memory_order_release);
+		s_active.store(true, std::memory_order_release);
+		set_state(0, 0, 128, 128, 128, 128);
+	}
+
+	void add_schedule(scheduled_state entry)
+	{
+		std::lock_guard lock(s_schedule_mutex);
+		s_schedule.push_back(entry);
+		s_replaying.store(true, std::memory_order_release);
+		s_active.store(true, std::memory_order_release);
+	}
+
+	void advance_replay()
+	{
+		const u32 cur_frame = s_frame.fetch_add(1, std::memory_order_acq_rel) + 1;
+		if (!replaying()) return;
+		std::lock_guard lock(s_schedule_mutex);
+		while (s_cursor < s_schedule.size() && s_schedule[s_cursor].frame <= cur_frame)
+		{
+			const auto& e = s_schedule[s_cursor++];
+			set_state(e.digital1, e.digital2, e.left_x, e.left_y, e.right_x, e.right_y);
+			if (s_trace_delivery.load(std::memory_order_relaxed))
+				s_deliveries.push_back({e, cur_frame, sequence()});
+			++s_applied;
+		}
+	}
+
+	static state get_state()
+	{
+		state result;
+		u32 sticks = 0;
+		for (;;)
+		{
+			const u32 before = s_sequence.load(std::memory_order_acquire);
+			if (before & 1)
+			{
+				continue;
+			}
+			result.digital1 = s_digital1.load(std::memory_order_relaxed);
+			result.digital2 = s_digital2.load(std::memory_order_relaxed);
+			sticks = s_sticks.load(std::memory_order_relaxed);
+			const u32 after = s_sequence.load(std::memory_order_acquire);
+			if (before == after && !(after & 1))
+			{
+				break;
+			}
+		}
+
+		result.left_x = static_cast<u8>(sticks >> 24);
+		result.left_y = static_cast<u8>(sticks >> 16);
+		result.right_x = static_cast<u8>(sticks >> 8);
+		result.right_y = static_cast<u8>(sticks);
+		return result;
+	}
+}
+
+#ifdef RPCS3_WEB
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_trace_pad_delivery(u32 enabled)
+{
+	injected_pad::enable_delivery_trace(enabled != 0);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE const char* rpcs3_web_pad_delivery_report()
+{
+	thread_local std::string report;
+	report = injected_pad::delivery_report();
+	return report.c_str();
+}
+#endif
+
+class injected_pad_handler final : public PadHandlerBase
+{
+public:
+	injected_pad_handler()
+		: PadHandlerBase(pad_handler::keyboard)
+	{
+		m_name_string = "Injected controller";
+		m_max_devices = 1;
+		b_has_pressure_intensity_button = false;
+		b_has_analog_limiter_button = false;
+	}
+
+	void init_config(cfg_pad* cfg) override
+	{
+		if (cfg)
+		{
+			cfg->from_default();
+		}
+	}
+
+	std::vector<pad_list_entry> list_devices() override
+	{
+		return {pad_list_entry(std::string(pad::keyboard_device_name), false)};
+	}
+
+	bool bindPadToDevice(std::shared_ptr<Pad> pad) override
+	{
+		if (!pad || pad->m_player_id != 0)
+		{
+			return false;
+		}
+
+		pad->Init(CELL_PAD_STATUS_CONNECTED | CELL_PAD_STATUS_ASSIGN_CHANGES,
+			CELL_PAD_CAPABILITY_PS3_CONFORMITY | CELL_PAD_CAPABILITY_PRESS_MODE | CELL_PAD_CAPABILITY_HP_ANALOG_STICK,
+			CELL_PAD_DEV_TYPE_STANDARD, CELL_PAD_PCLASS_TYPE_STANDARD, 0, 0, 0, 100);
+
+		const auto add_button = [&pad](u32 offset, u32 code)
+		{
+			pad->m_buttons.emplace_back(offset, std::vector<std::set<u32>>{}, code);
+		};
+
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL1, CELL_PAD_CTRL_UP);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL1, CELL_PAD_CTRL_DOWN);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL1, CELL_PAD_CTRL_LEFT);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL1, CELL_PAD_CTRL_RIGHT);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL1, CELL_PAD_CTRL_START);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL1, CELL_PAD_CTRL_SELECT);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL1, CELL_PAD_CTRL_L3);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL1, CELL_PAD_CTRL_R3);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL1, CELL_PAD_CTRL_PS);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL2, CELL_PAD_CTRL_SQUARE);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL2, CELL_PAD_CTRL_CROSS);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL2, CELL_PAD_CTRL_CIRCLE);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL2, CELL_PAD_CTRL_TRIANGLE);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL2, CELL_PAD_CTRL_L1);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL2, CELL_PAD_CTRL_L2);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL2, CELL_PAD_CTRL_R1);
+		add_button(CELL_PAD_BTN_OFFSET_DIGITAL2, CELL_PAD_CTRL_R2);
+
+		pad->m_sticks[0].m_offset = CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X;
+		pad->m_sticks[1].m_offset = CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y;
+		pad->m_sticks[2].m_offset = CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X;
+		pad->m_sticks[3].m_offset = CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y;
+		pad->m_sensors[0] = AnalogSensor(CELL_PAD_BTN_OFFSET_SENSOR_X, 0, false, 0, DEFAULT_MOTION_X);
+		pad->m_sensors[1] = AnalogSensor(CELL_PAD_BTN_OFFSET_SENSOR_Y, 0, false, 0, DEFAULT_MOTION_Y);
+		pad->m_sensors[2] = AnalogSensor(CELL_PAD_BTN_OFFSET_SENSOR_Z, 0, false, 0, DEFAULT_MOTION_Z);
+		pad->m_sensors[3] = AnalogSensor(CELL_PAD_BTN_OFFSET_SENSOR_G, 0, false, 0, DEFAULT_MOTION_G);
+
+		m_bindings.emplace_back(std::move(pad), nullptr, nullptr);
+		process();
+		return true;
+	}
+
+	void process() override
+	{
+		const injected_pad::state current = injected_pad::get_state();
+		connected_devices = m_bindings.empty() ? 0 : 1;
+
+		for (pad_ensemble& binding : m_bindings)
+		{
+			Pad& pad = *binding.pad;
+			if (!pad.is_connected())
+			{
+				pad.m_port_status |= CELL_PAD_STATUS_CONNECTED | CELL_PAD_STATUS_ASSIGN_CHANGES;
+			}
+
+			for (Button& button : pad.m_buttons)
+			{
+				const u32 buttons = button.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL1 ? current.digital1 : current.digital2;
+				button.m_pressed = (buttons & button.m_outKeyCode) != 0;
+				button.m_value = button.m_pressed ? 255 : 0;
+			}
+
+			pad.m_sticks[0].m_value = current.left_x;
+			pad.m_sticks[1].m_value = current.left_y;
+			pad.m_sticks[2].m_value = current.right_x;
+			pad.m_sticks[3].m_value = current.right_y;
+		}
+	}
+};
+
 struct pad_setting
 {
 	u32 port_status = 0;
@@ -70,6 +403,11 @@ pad_thread::pad_thread(void* curthread, void* curwindow, std::string_view title_
 	pad::g_title_id = title_id;
 	pad::g_pad_thread = this;
 	pad::g_started = false;
+	if (injected_pad::active())
+	{
+		Init();
+		pad::g_started = true;
+	}
 }
 
 pad_thread::~pad_thread()
@@ -154,7 +492,7 @@ void pad_thread::Init()
 
 	input_log.trace("Using pad config:\n%s", g_cfg_input);
 
-#ifndef ANDROID
+#if !defined(ANDROID) && !defined(RPCS3_WEB)
 	std::shared_ptr<keyboard_pad_handler> keyptr;
 #endif
 
@@ -167,7 +505,7 @@ void pad_thread::Init()
 		cfg_player* cfg = g_cfg_input.player[i];
 		std::shared_ptr<PadHandlerBase> cur_pad_handler;
 
-		const pad_handler handler_type = pad_settings[i].is_ldd_pad ? pad_handler::null : cfg->handler.get();
+		const pad_handler handler_type = (i == 0 && injected_pad::active()) ? pad_handler::keyboard : pad_settings[i].is_ldd_pad ? pad_handler::null : cfg->handler.get();
 
 		if (m_handlers.contains(handler_type))
 		{
@@ -175,9 +513,15 @@ void pad_thread::Init()
 		}
 		else
 		{
-			if (handler_type == pad_handler::keyboard)
+			if (handler_type == pad_handler::keyboard && injected_pad::active())
 			{
-#ifndef ANDROID
+				cur_pad_handler = std::make_shared<injected_pad_handler>();
+			}
+			else if (handler_type == pad_handler::keyboard)
+			{
+#if defined(RPCS3_WEB)
+				cur_pad_handler = std::make_shared<injected_pad_handler>();
+#elif !defined(ANDROID)
 				keyptr = std::make_shared<keyboard_pad_handler>();
 				keyptr->moveToThread(static_cast<QThread*>(m_curthread));
 				keyptr->SetTargetWindow(static_cast<QWindow*>(m_curwindow));
@@ -252,8 +596,21 @@ void pad_thread::Init()
 		}
 	}
 
+	apply_copilots_locked();
+
+	u32 connected_devices = 0;
+	for (const auto& [_, handler] : m_handlers)
+	{
+		connected_devices += handler->connected_devices;
+	}
+	m_info.now_connect = connected_devices + num_ldd_pad;
+	m_inited = true;
+	m_last_injected_sequence = umax;
+	sync_injected_pad_locked();
+
 	// Initialize active mouse and keyboard. Activate pad handler if one exists.
-	input::set_mouse_and_keyboard(m_handlers.contains(pad_handler::keyboard) ? input::active_mouse_and_keyboard::pad : input::active_mouse_and_keyboard::emulated);
+	const bool has_real_kb_pad = m_handlers.contains(pad_handler::keyboard) && !injected_pad::active();
+	input::set_mouse_and_keyboard(has_real_kb_pad ? input::active_mouse_and_keyboard::pad : input::active_mouse_and_keyboard::emulated);
 }
 
 void pad_thread::SetRumble(u32 pad, u8 large_motor, u8 small_motor)
@@ -294,12 +651,16 @@ void pad_thread::SetIntercepted(bool intercepted)
 
 void pad_thread::apply_copilots()
 {
+	std::lock_guard lock(pad::g_pad_mutex);
+	apply_copilots_locked();
+}
+
+void pad_thread::apply_copilots_locked()
+{
 	const auto normalize = [](s32 value)
 	{
 		return (value - 128) / 127.0f;
 	};
-
-	std::lock_guard lock(pad::g_pad_mutex);
 
 	for (auto& pad : m_pads)
 	{
@@ -427,9 +788,44 @@ void pad_thread::update_pad_states()
 	}
 }
 
+void pad_thread::sync_injected_pad_locked()
+{
+	if (!injected_pad::active() || !m_inited)
+	{
+		return;
+	}
+
+	const u32 seq = injected_pad::sequence();
+	if ((seq & 1) == 0 && seq == m_last_injected_sequence && m_pads[0] && !m_pads[0]->m_buttons_external.empty())
+	{
+		return;
+	}
+
+	if (const auto it = m_handlers.find(pad_handler::keyboard); it != m_handlers.end() && it->second)
+	{
+		it->second->process();
+	}
+
+	apply_copilots_locked();
+
+	u32 connected_devices = 0;
+	for (const auto& [_, handler] : m_handlers)
+	{
+		connected_devices += handler->connected_devices;
+	}
+	m_info.now_connect = connected_devices + num_ldd_pad;
+	if ((seq & 1) == 0)
+	{
+		m_last_injected_sequence = seq;
+	}
+}
+
 void pad_thread::operator()()
 {
-	Init();
+	if (!m_inited)
+	{
+		Init();
+	}
 
 	const bool is_vsh = Emu.IsVsh();
 
@@ -829,6 +1225,10 @@ s32 pad_thread::AddLddPad()
 	// Look for first null pad
 	for (u32 i = 0; i < CELL_PAD_MAX_PORT_NUM; i++)
 	{
+		if (i == 0 && injected_pad::active())
+		{
+			continue;
+		}
 		if (g_cfg_input.player[i]->handler == pad_handler::null && !m_pads[i]->ldd)
 		{
 			InitLddPad(i, nullptr);
@@ -852,16 +1252,29 @@ void pad_thread::UnregisterLddPad(u32 handle)
 
 std::shared_ptr<PadHandlerBase> pad_thread::GetHandler(pad_handler type)
 {
+	if (type == pad_handler::keyboard && injected_pad::active()) return std::make_shared<injected_pad_handler>();
 	switch (type)
 	{
 	case pad_handler::null:
 		return std::make_shared<NullPadHandler>();
 	case pad_handler::keyboard:
-#ifdef ANDROID
+#if defined(RPCS3_WEB)
+		return std::make_shared<injected_pad_handler>();
+#elif defined(ANDROID)
 		return std::make_shared<NullPadHandler>();
 #else
 		return std::make_shared<keyboard_pad_handler>();
 #endif
+#ifdef RPCS3_WEB
+	// Native HID handlers require host device APIs and remain disconnected. The
+	// Web keyboard/touch handler above is the portable Player 1 input path.
+	case pad_handler::ds3:
+	case pad_handler::ds4:
+	case pad_handler::dualsense:
+	case pad_handler::skateboard:
+	case pad_handler::move:
+		return std::make_shared<NullPadHandler>();
+#else
 	case pad_handler::ds3:
 		return std::make_shared<ds3_pad_handler>();
 	case pad_handler::ds4:
@@ -872,6 +1285,7 @@ std::shared_ptr<PadHandlerBase> pad_thread::GetHandler(pad_handler type)
 		return std::make_shared<skateboard_pad_handler>();
 	case pad_handler::move:
 		return std::make_shared<ps_move_handler>();
+#endif
 #ifdef _WIN32
 	case pad_handler::xinput:
 		return std::make_shared<xinput_pad_handler>();

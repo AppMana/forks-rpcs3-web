@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/FrameTiming.h"
 
 #include "Emu/System.h"
 #include "RSXFIFO.h"
@@ -337,6 +338,56 @@ namespace rsx
 			m_remaining_commands = 0;
 		}
 
+#ifdef RPCS3_WEB
+		void FIFO_control::wait_for_guest_write(u32 put_addr) const
+		{
+			u32 addr = put_addr;
+			be_t<u32> expected = m_ctrl->put.load();
+			const bool watching_command = m_memwatch_addr && m_memwatch_addr == m_internal_get;
+			if (watching_command)
+			{
+				addr = m_iotable->get_addr(m_memwatch_addr);
+				expected = m_memwatch_cmp;
+				if (addr == umax || (addr & 3) || !vm::check_addr<4>(addr)) return;
+			}
+			else if ((+expected & ~3u) != m_internal_get)
+			{
+				return;
+			}
+
+			const auto& word = vm::_ref<atomic_t<be_t<u32>>>(addr);
+			auto* const wait_word = reinterpret_cast<s32*>(const_cast<be_t<u32>*>(&word.raw()));
+			vm::g_web_rsx_wait_ptr.store(wait_word, std::memory_order_release);
+			vm::web_set_write_page_waiter(addr, true);
+			vm::g_web_rsx_wait_raddr.store(addr & -128u, std::memory_order_release);
+			// The expected word comes from the FIFO check. If it has since
+			// changed, the atomic wait returns immediately even without a wake.
+			constexpr u64 timeout_us = 50;
+#if defined(ARCH_WASM32) || defined(ARCH_WASM64)
+			if (utils::frame_timing::detailed_enabled() && !emscripten_is_main_runtime_thread())
+			{
+				using namespace utils::frame_timing;
+				const double start = now_us();
+				const int result = __builtin_wasm_memory_atomic_wait32(wait_word, std::bit_cast<s32>(expected), timeout_us * 1000);
+				if (result != 1)
+				{
+					const double elapsed = now_us() - start;
+					add_phase_us(watching_command ? phase::fifo_command_wait : phase::fifo_put_wait, elapsed);
+					if (result == 0)
+						add_phase_us(phase::fifo_notified_wait, elapsed);
+					else if (word.load() != expected)
+						add_phase_us(phase::fifo_ready_after_timeout, elapsed);
+				}
+			}
+			else
+#endif
+				utils::spin_on_cacheline_once(word, expected, timeout_us);
+			vm::g_web_rsx_wait_raddr.store(umax, std::memory_order_relaxed);
+			vm::web_set_write_page_waiter(addr, false);
+			vm::g_web_rsx_wait_ptr.store(nullptr, std::memory_order_relaxed);
+		}
+#endif
+
 		void FIFO_control::read(register_pair& data)
 		{
 			if (m_remaining_commands)
@@ -641,6 +692,7 @@ namespace rsx
 
 	void thread::run_FIFO()
 	{
+		using fifo_idle_reason = utils::frame_timing::fifo_idle_reason;
 		FIFO::register_pair command;
 		fifo_ctrl->read(command);
 		const auto cmd = command.reg;
@@ -655,6 +707,7 @@ namespace rsx
 				if (performance_counters.state == FIFO::state::running)
 				{
 					performance_counters.FIFO_idle_timestamp = get_system_time();
+					utils::frame_timing::set_fifo_idle(fifo_idle_reason::nop);
 					performance_counters.state = FIFO::state::nop;
 				}
 
@@ -662,6 +715,8 @@ namespace rsx
 			}
 			case FIFO::FIFO_EMPTY:
 			{
+				utils::frame_timing::set_fifo_idle(performance_counters.state == FIFO::state::spinning
+					? fifo_idle_reason::spin : fifo_idle_reason::empty);
 				if (performance_counters.state == FIFO::state::running)
 				{
 					performance_counters.FIFO_idle_timestamp = get_system_time();
@@ -669,7 +724,16 @@ namespace rsx
 				}
 				else
 				{
-					std::this_thread::yield();
+#ifdef __EMSCRIPTEN__
+					if (!m_eng_interrupt_mask && !(async_flip_requested & flip_request::any))
+					{
+						fifo_ctrl->wait_for_guest_write(dma_address + offsetof(RsxDmaControl, put));
+					}
+					else
+#endif
+					{
+						std::this_thread::yield();
+					}
 				}
 
 				return;
@@ -704,6 +768,7 @@ namespace rsx
 					}
 
 					performance_counters.state = FIFO::state::spinning;
+					utils::frame_timing::set_fifo_idle(fifo_idle_reason::spin);
 				}
 				else
 				{
@@ -780,7 +845,9 @@ namespace rsx
 			}
 
 			// Update performance counters with time spent in idle mode
-			performance_counters.idle_time += (get_system_time() - performance_counters.FIFO_idle_timestamp);
+			const auto idle_us = get_system_time() - performance_counters.FIFO_idle_timestamp;
+			performance_counters.idle_time += idle_us;
+			utils::frame_timing::set_fifo_idle(fifo_idle_reason::running);
 		}
 
 		do
