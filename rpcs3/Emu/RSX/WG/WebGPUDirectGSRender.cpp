@@ -822,13 +822,14 @@ void WebGPUDirectGSRender::on_exit()
 	// The base shutdown still services pending RSX work, including flips.
 	GSRender::on_exit();
 #ifdef RPCS3_WEB
-	std::fprintf(stderr, "RPCS3 Web RSX summary: programs=%llu pipelines=%llu translateMs=%.1f shaderModMs=%.1f pipelineMs=%.1f texUploads=%llu draws=%llu\n",
+	std::fprintf(stderr, "RPCS3 Web RSX summary: programs=%llu pipelines=%llu translateMs=%.1f shaderModMs=%.1f pipelineMs=%.1f texUploads=%llu texUploadMs=%.1f draws=%llu\n",
 		static_cast<unsigned long long>(m_stats.programs),
 		static_cast<unsigned long long>(m_stats.pipelines),
 		m_stats.translate_us / 1000.0,
 		m_stats.shader_module_us / 1000.0,
 		m_stats.pipeline_create_us / 1000.0,
 		static_cast<unsigned long long>(m_stats.texture_uploads),
+		m_stats.texture_upload_us / 1000.0,
 		static_cast<unsigned long long>(m_stats.draws));
 #endif
 
@@ -2539,11 +2540,34 @@ WebGPUDirectGSRender::gpu_texture* WebGPUDirectGSRender::upload_texture(const rs
 		return nullptr;
 	}
 
-	// Keyed by placement (descriptor, address, size). The upload stays valid while the write
-	// versions of its guest pages are unchanged (vm::web_page_version_sum): every guest write
-	// path bumps them, which is what RPCS3's texture cache gets from page protection.
-	struct placement_key { rsx::webgpu::texture_packet_record record; u32 address; u32 size; } placement{ record, address, size };
-	std::memset(reinterpret_cast<u8*>(&placement.record) + sizeof(record) - 8, 0, 8);
+	// Keyed strictly by texture data identity (address, size, pixel layout/format, dimensions,
+	// mips, border type). Excludes sampler/binding metadata (stage, slot, remap, unnormalized
+	// flag, address/filter modes) so binding the same texture to multiple slots or with different
+	// swizzles/samplers reuses a single decoded WGPUTexture.
+	struct placement_key
+	{
+		u32 address;
+		u32 size;
+		u32 format;
+		u32 width;
+		u32 height;
+		u32 depth;
+		u32 pitch;
+		u32 mip_count;
+		u32 dimension;
+		u32 border_type;
+	} placement{
+		address,
+		size,
+		gcm_format | (record.format & CELL_GCM_TEXTURE_LN),
+		record.width,
+		record.height,
+		record.depth,
+		record.pitch,
+		record.mip_count,
+		record.dimension,
+		static_cast<u32>(texture.border_type())
+	};
 	const u64 key = XXH64(&placement, sizeof(placement), 0);
 	const auto found = m_textures.find(key);
 	if (found != m_textures.end() && found->second.last_use == m_frame_serial)
@@ -2596,6 +2620,7 @@ WebGPUDirectGSRender::gpu_texture* WebGPUDirectGSRender::upload_texture(const rs
 		}
 	}
 
+	const u64 t_tex0 = get_system_time();
 	const bool cube = record.dimension == 2;
 	const u32 mip_count = std::max<u32>(record.mip_count, 1);
 	const bool swizzled = !(record.format & CELL_GCM_TEXTURE_LN);
@@ -2678,6 +2703,7 @@ WebGPUDirectGSRender::gpu_texture* WebGPUDirectGSRender::upload_texture(const rs
 	result.content_hash = content_hash;
 	m_texture_bytes += result.bytes;
 	m_stats.texture_uploads++;
+	m_stats.texture_upload_us += get_system_time() - t_tex0;
 	if (reuse_existing)
 	{
 		found->second = result;

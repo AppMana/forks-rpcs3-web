@@ -435,6 +435,7 @@ public:
 		u64 translate_us = 0;
 		u64 shader_module_us = 0;
 		u64 pipeline_create_us = 0;
+		u64 texture_upload_us = 0;
 		u64 texture_uploads = 0;
 		u64 texture_invalidations = 0;
 		u64 texture_hits = 0;
