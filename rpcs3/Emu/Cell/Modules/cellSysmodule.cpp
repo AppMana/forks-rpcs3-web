@@ -7,7 +7,9 @@
 #include "Emu/Cell/lv2/sys_prx.h"
 #include "Emu/Cell/lv2/sys_ss.h"
 #include "Emu/Cell/PPUModule.h"
+#include "Emu/VFS.h"
 #include "Emu/savestate_utils.hpp"
+#include "Emu/system_config.h"
 #include "sysPrxForUser.h"
 #include "util/bit_set.hpp"
 
@@ -818,6 +820,21 @@ error_code cellSysmoduleLoadModule(ppu_thread& ppu, u16 id)
 	}
 
 	cellSysmodule.notice("cellSysmoduleLoadModule(id=0x%x)", id);
+
+#ifdef RPCS3_WEB
+	// On PS3, sysmoduleModuleStart loads DEFAULT_MODULES (including CELL_SYSMODULE_SPURS
+	// -> external/libsre.sprx) before main(). When liblv2/libsysmodule are HLE'd on web,
+	// ensure libsre.sprx is loaded and started through the normal sys_prx path on the
+	// first cellSysmoduleLoadModule call so games that rely on DEFAULT_MODULES (e.g.
+	// Tekken 6 calling cellSpursQueuePopBody) get real libsre.sprx exports.
+	if (id != CELL_SYSMODULE_SPURS
+		&& s_sysmodule_context->module_states[CELL_SYSMODULE_SPURS].loaded_count == 0
+		&& !g_cfg.core.libraries_control.get_set().count("libsre.sprx:hle")
+		&& fs::is_file(vfs::get("/dev_flash/sys/external/libsre.sprx")))
+	{
+		load_module(ppu, CELL_SYSMODULE_SPURS, 0, vm::null);
+	}
+#endif
 
 	if (id < INTERNAL_MODULES_OFFSET)
 	{

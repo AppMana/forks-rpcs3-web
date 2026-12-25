@@ -179,8 +179,7 @@ namespace wasm_codegen
 			llvm::Type* context_ty = nullptr;
 			llvm::Value* target_pc_val = nullptr;
 			llvm::CallInst* indirect_musttail_call = nullptr;
-			llvm::CallInst* direct_stub_call = nullptr;
-			const sce_stub_entry* direct_stub_target = nullptr;
+			llvm::SmallVector<std::pair<llvm::CallInst*, const sce_stub_entry*>, 4> direct_stub_calls;
 			const sce_stub_entry* target_stub = nullptr;
 
 			for (auto& bb : function)
@@ -194,10 +193,9 @@ namespace wasm_codegen
 							uint32_t callee_pc = 0;
 							if (!self_stub && parse_guest_fn_pc(callee->getName(), callee_pc))
 							{
-								if (const auto* st = lookup_sce_stub_in(stubs, callee_pc))
+								if (const auto* st = lookup_sce_stub_in(stubs, callee_pc); st && st->is_direct_hle)
 								{
-									direct_stub_call = call;
-									direct_stub_target = st;
+									direct_stub_calls.emplace_back(call, st);
 								}
 							}
 						}
@@ -253,6 +251,20 @@ namespace wasm_codegen
 				|| (target_stub && target_stub->is_direct_hle && target_stub->stub_pc == func_pc);
 
 			bool have_exact_regs = false;
+			struct hle_rewrite_site
+			{
+				llvm::BasicBlock* bailout_bb = nullptr;
+				const sce_stub_entry* target_stub = nullptr;
+				llvm::Value* target_pc_val = nullptr;
+				llvm::StoreInst* cia_store = nullptr;
+				uint32_t const_lr = 0;
+				llvm::Value* r0_latest = nullptr;
+				llvm::Value* r1_latest = nullptr;
+				llvm::Value* r2_latest = nullptr;
+				bool have_exact_regs = false;
+			};
+			llvm::SmallVector<hle_rewrite_site, 4> rewrite_sites;
+
 			if (function_is_direct_hle_stub)
 			{
 				// On non-relocatable static builds (e.g. monolithic wasm64 without
@@ -282,21 +294,28 @@ namespace wasm_codegen
 						slot_bb->eraseFromParent();
 					}
 				}
+				if (context_ty && bailout_bb && ((target_stub && target_stub->is_direct_hle) || (self_stub && self_stub->is_direct_hle)))
+				{
+					rewrite_sites.push_back({bailout_bb, target_stub, target_pc_val, cia_store, const_lr, r0_latest, r1_latest, r2_latest, false});
+				}
 			}
-			else if (direct_stub_call && direct_stub_target && direct_stub_target->is_direct_hle && context_ty)
+			else if (!direct_stub_calls.empty() && context_ty)
 			{
-				// A translated function may have several independent exits.
-				// The direct call's target, registers, and block belong together.
-				target_stub = direct_stub_target;
-				target_pc_val = nullptr;
-				cia_store = nullptr;
-				const_lr = find_const_lr_for_call(function, direct_stub_call);
-				r0_latest = direct_stub_call->getArgOperand(4);
-				r1_latest = direct_stub_call->getArgOperand(5);
-				r2_latest = direct_stub_call->getArgOperand(6);
-				have_exact_regs = true;
-				bailout_bb = direct_stub_call->getParent();
-				direct_stub_call->eraseFromParent();
+				// A translated function may have several independent direct HLE stub exits
+				// (e.g. sys_lwmutex_lock and sys_lwmutex_unlock). Lower every site.
+				for (const auto& [dcall, dstub] : direct_stub_calls)
+				{
+					hle_rewrite_site site{};
+					site.target_stub = dstub;
+					site.const_lr = find_const_lr_for_call(function, dcall);
+					site.r0_latest = dcall->getArgOperand(4);
+					site.r1_latest = dcall->getArgOperand(5);
+					site.r2_latest = dcall->getArgOperand(6);
+					site.have_exact_regs = true;
+					site.bailout_bb = dcall->getParent();
+					dcall->eraseFromParent();
+					rewrite_sites.push_back(site);
+				}
 			}
 			else if (indirect_musttail_call && bailout_bb && target_stub && target_stub->is_direct_hle)
 			{
@@ -331,16 +350,36 @@ namespace wasm_codegen
 						call_bb->eraseFromParent();
 						slot_bb->eraseFromParent();
 					}
+					if (context_ty)
+					{
+						rewrite_sites.push_back({bailout_bb, target_stub, target_pc_val, cia_store, const_lr, r0_latest, r1_latest, r2_latest, have_exact_regs});
+					}
 				}
 				else
 				{
 					continue;
 				}
 			}
+			else if (context_ty && bailout_bb && ((target_stub && target_stub->is_direct_hle) || (self_stub && self_stub->is_direct_hle)))
+			{
+				rewrite_sites.push_back({bailout_bb, target_stub, target_pc_val, cia_store, const_lr, r0_latest, r1_latest, r2_latest, false});
+			}
 
-			if (!context_ty || !bailout_bb) continue;
-			if (!(target_stub && target_stub->is_direct_hle) && !(self_stub && self_stub->is_direct_hle)) continue;
-			if (!have_exact_regs && !function_is_direct_hle_stub && (writes_r0 || writes_r1 || writes_r2))
+			if (rewrite_sites.empty()) continue;
+
+			for (auto& site : rewrite_sites)
+			{
+				bailout_bb = site.bailout_bb;
+				target_stub = site.target_stub;
+				target_pc_val = site.target_pc_val;
+				cia_store = site.cia_store;
+				const_lr = site.const_lr;
+				r0_latest = site.r0_latest;
+				r1_latest = site.r1_latest;
+				r2_latest = site.r2_latest;
+				have_exact_regs = site.have_exact_regs;
+
+				if (!have_exact_regs && !function_is_direct_hle_stub && (writes_r0 || writes_r1 || writes_r2))
 			{
 				llvm::IRBuilder<> ir_regs(bailout_bb->getTerminator());
 				if (writes_r0)
@@ -744,6 +783,7 @@ namespace wasm_codegen
 			iru.CreateRetVoid();
 
 			++rewritten;
+			}
 		}
 
 		// Pass 2: Inline same-shard return continuations (@__0x<const_lr>) into HLE callers

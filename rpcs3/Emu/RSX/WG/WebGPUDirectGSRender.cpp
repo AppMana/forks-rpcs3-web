@@ -821,6 +821,16 @@ void WebGPUDirectGSRender::on_exit()
 {
 	// The base shutdown still services pending RSX work, including flips.
 	GSRender::on_exit();
+#ifdef RPCS3_WEB
+	std::fprintf(stderr, "RPCS3 Web RSX summary: programs=%llu pipelines=%llu translateMs=%.1f shaderModMs=%.1f pipelineMs=%.1f texUploads=%llu draws=%llu\n",
+		static_cast<unsigned long long>(m_stats.programs),
+		static_cast<unsigned long long>(m_stats.pipelines),
+		m_stats.translate_us / 1000.0,
+		m_stats.shader_module_us / 1000.0,
+		m_stats.pipeline_create_us / 1000.0,
+		static_cast<unsigned long long>(m_stats.texture_uploads),
+		static_cast<unsigned long long>(m_stats.draws));
+#endif
 
 #ifdef RPCS3_WEB_JSPI
 	if (saving_renderer_state.load())
@@ -2082,11 +2092,13 @@ WebGPUDirectGSRender::gpu_program& WebGPUDirectGSRender::get_program(const progr
 	}
 	const u32 color_target_count = key.target_count;
 	const u32 alpha_func = key.alpha_func;
+	const u64 t_tr0 = get_system_time();
 	char* translated = rpcs3_web_direct_translate(
 		reinterpret_cast<const u8*>(current_vertex_program.data.data()), static_cast<u32>(current_vertex_program.data.size() * sizeof(u32)),
 		current_vertex_program.entry, current_vertex_program.ctrl, rsx::method_registers.vertex_attrib_output_mask(),
 		static_cast<const u8*>(current_fragment_program.get_data()), current_fragment_program.ucode_length, rsx::method_registers.shader_control(),
 		dims.data(), swizzles.c_str(), color_target_count, alpha_func, key.color_output_map);
+	m_stats.translate_us += get_system_time() - t_tr0;
 	std::string text = translated ? translated : "error\ntranslator returned null";
 	std::free(translated);
 
@@ -2146,7 +2158,9 @@ WebGPUDirectGSRender::gpu_program& WebGPUDirectGSRender::get_program(const progr
 	WGPUShaderModuleDescriptor module_descriptor{};
 	module_descriptor.nextInChain = &source.chain;
 	module_descriptor.label = sv("RPCS3 translated RSX program");
+	const u64 t_sm0 = get_system_time();
 	program.module = wgpuDeviceCreateShaderModule(m_device, &module_descriptor);
+	m_stats.shader_module_us += get_system_time() - t_sm0;
 
 	std::vector<WGPUBindGroupLayoutEntry> entries;
 	auto buffer_entry = [&](u32 binding, WGPUShaderStage stage, WGPUBufferBindingType type)
@@ -2273,7 +2287,9 @@ WGPURenderPipeline WebGPUDirectGSRender::get_pipeline(const pipeline_key& key, c
 	descriptor.multisample.mask = 0xffffffff;
 	descriptor.depthStencil = targets.depth ? &depth : nullptr;
 	descriptor.fragment = &fragment;
+	const u64 t_pl0 = get_system_time();
 	WGPURenderPipeline pipeline = wgpuDeviceCreateRenderPipeline(m_device, &descriptor);
+	m_stats.pipeline_create_us += get_system_time() - t_pl0;
 	m_stats.pipelines++;
 	m_pipelines.emplace(key, pipeline);
 	m_last_pipeline_key = key;
@@ -2421,7 +2437,9 @@ WGPURenderPipeline WebGPUDirectGSRender::get_clear_pipeline(const targets& targe
 	descriptor.multisample.mask = 0xffffffff;
 	descriptor.depthStencil = targets.depth ? &depth : nullptr;
 	descriptor.fragment = &fragment;
+	const u64 t_pl0 = get_system_time();
 	WGPURenderPipeline pipeline = wgpuDeviceCreateRenderPipeline(m_device, &descriptor);
+	m_stats.pipeline_create_us += get_system_time() - t_pl0;
 	wgpuPipelineLayoutRelease(layout);
 	wgpuShaderModuleRelease(module);
 	m_clear_pipelines.emplace(key, pipeline);
@@ -2502,7 +2520,9 @@ WGPURenderPipeline WebGPUDirectGSRender::get_blit_pipeline(WGPUTextureFormat for
 	descriptor.multisample.mask = 0xffffffff;
 	descriptor.depthStencil = depth ? &depth_state : nullptr;
 	descriptor.fragment = &fragment;
+	const u64 t_pl0 = get_system_time();
 	WGPURenderPipeline pipeline = wgpuDeviceCreateRenderPipeline(m_device, &descriptor);
+	m_stats.pipeline_create_us += get_system_time() - t_pl0;
 	wgpuPipelineLayoutRelease(layout);
 	wgpuShaderModuleRelease(module);
 	m_blit_pipelines.emplace(key, pipeline);
@@ -3497,18 +3517,35 @@ void WebGPUDirectGSRender::end()
 		}
 
 		draw_scope.next(utils::frame_timing::phase::draw_encode);
+		// Canonicalize pipeline_key to match only state consumed by get_pipeline(),
+		// avoiding duplicate wgpuDeviceCreateRenderPipeline compilations from stale
+		// blend/depth/unused-MRT state during cold 3D shader warm-up.
+		u32 canonical_blend_mask = 0;
+		u32 canonical_color_write = 0;
+		for (usz i = 0; i < targets.colors.size(); i++)
+		{
+			const u32 output = (targets.color_output_map >> (i * 2)) & 3u;
+			if (state.blend_enabled_mask & (1u << output))
+				canonical_blend_mask |= (1u << i);
+			canonical_color_write |= (state.color_write_mask[output] & 0xfu) << (i * 4);
+		}
 		pipeline_key pipeline_id{};
 		pipeline_id.program = &program;
 		pipeline_id.formats = targets.formats;
 		pipeline_id.topology = static_cast<u32>(topology);
 		pipeline_id.index_format = static_cast<u32>(strip_index_format);
-		pipeline_id.front_face = state.front_face_mode;
-		pipeline_id.cull_face = state.cull_face_enabled ? state.cull_face_mode : 0;
-		pipeline_id.depth_state = state.depth_test_enabled | (state.depth_write_enabled << 1) | (state.depth_func << 2);
-		pipeline_id.blend_mask = state.blend_enabled_mask;
-		pipeline_id.blend_rgb = state.blend_sfactor_rgb | (state.blend_dfactor_rgb << 8) | (state.blend_equation_rgb << 16);
-		pipeline_id.blend_alpha = state.blend_sfactor_a | (state.blend_dfactor_a << 8) | (state.blend_equation_a << 16);
-		pipeline_id.color_write = state.color_write_mask[0] | (state.color_write_mask[1] << 4) | (state.color_write_mask[2] << 8) | (state.color_write_mask[3] << 12);
+		pipeline_id.front_face = state.front_face_mode == 0x0901 ? 1u : 0u;
+		pipeline_id.cull_face = state.cull_face_enabled ? (state.cull_face_mode == 0x0404 ? 1u : 2u) : 0u;
+		pipeline_id.depth_state = (targets.depth && state.depth_test_enabled)
+			? (1u | (state.depth_write_enabled ? 2u : 0u) | ((state.depth_func & 0xffffu) << 2))
+			: 0u;
+		pipeline_id.blend_mask = canonical_blend_mask;
+		if (canonical_blend_mask)
+		{
+			pipeline_id.blend_rgb = state.blend_sfactor_rgb | (state.blend_dfactor_rgb << 8) | (state.blend_equation_rgb << 16);
+			pipeline_id.blend_alpha = state.blend_sfactor_a | (state.blend_dfactor_a << 8) | (state.blend_equation_a << 16);
+		}
+		pipeline_id.color_write = canonical_color_write;
 		WGPURenderPipeline pipeline = get_pipeline(pipeline_id, program, targets, topology, strip_index_format, state);
 
 		(void)get_scissor(m_scissor, true);

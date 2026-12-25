@@ -449,7 +449,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       type: "boot",
       directRenderer: direct,
       bindGroupCache: options.bindGroupCache === true,
-      presentationYield: options.presentationYield ?? "timer",
+      presentationYield: options.presentationYield ?? "message",
       gpuCanvas: directCanvas,
       capture: wantsCapture || options.presentationHashFrame ? {
         frame: wantsCapture ? requestedFrames - 1 : undefined,
