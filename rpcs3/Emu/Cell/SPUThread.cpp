@@ -2154,27 +2154,38 @@ extern "C" bool spu_web_fast_mfc_cmd(spu_thread& spu) noexcept
 		return false;
 	const u32 sz = spu.ch_mfc_cmd.size;
 	const u32 eal = spu.ch_mfc_cmd.eal;
-	if (!sz || sz > 0x4000u || eal >= 0x20000000u || ((eal ^ (eal + sz - 1u)) >> 12) != 0u)
+	if (!sz || sz > 0x4000u || eal >= 0x40000000u || eal + sz > 0x40000000u)
+		return false;
+	const u32 p0 = eal >> 12;
+	const u32 p1 = (eal + sz - 1u) >> 12;
+	if (p1 > p0 + 1u)
 		return false;
 	const u32 lsa = spu.ch_mfc_cmd.lsa & (SPU_LS_SIZE - 1u);
 	if (lsa + sz > SPU_LS_SIZE || !vm::g_web_flat_guest_base)
 		return false;
 	if (!((vm::g_web_flat_rw_64k[eal >> 22].load(std::memory_order_relaxed) >> ((eal >> 16) & 63u)) & 1ull))
 		return false;
-	const u32 page = eal >> 12;
-	const u64 rsrv0 = vm::g_web_page_rsrv_state[page].load(std::memory_order_acquire);
+	if ((eal >> 16) != ((eal + sz - 1u) >> 16)
+		&& !((vm::g_web_flat_rw_64k[(eal + sz - 1u) >> 22].load(std::memory_order_relaxed) >> (((eal + sz - 1u) >> 16) & 63u)) & 1ull))
+		return false;
+	const u64 rsrv0 = vm::g_web_page_rsrv_state[p0].load(std::memory_order_acquire);
 	if ((rsrv0 & vm::web_page_rsrv_waiter_mask) != 0)
+		return false;
+	const u64 rsrv1 = (p1 != p0) ? vm::g_web_page_rsrv_state[p1].load(std::memory_order_acquire) : 0ull;
+	if (p1 != p0 && (rsrv1 & vm::web_page_rsrv_waiter_mask) != 0)
 		return false;
 	u8* const guest_ptr = vm::g_web_flat_guest_base + eal;
 	if (cmd_base == MFC_GET_CMD)
 	{
 		std::memcpy(spu.ls + lsa, guest_ptr, sz);
 		std::atomic_thread_fence(std::memory_order_acquire);
-		if (vm::g_web_page_rsrv_state[page].load(std::memory_order_acquire) == rsrv0) [[likely]]
+		if (vm::g_web_page_rsrv_state[p0].load(std::memory_order_acquire) == rsrv0
+			&& (p1 == p0 || vm::g_web_page_rsrv_state[p1].load(std::memory_order_acquire) == rsrv1)) [[likely]]
 			return true;
 		return false;
 	}
-	if ((vm::g_web_flat_fast_write_4k[page >> 6].load(std::memory_order_acquire) >> (page & 63u)) & 1ull)
+	if (((vm::g_web_flat_fast_write_4k[p0 >> 6].load(std::memory_order_acquire) >> (p0 & 63u)) & 1ull)
+		&& (p1 == p0 || ((vm::g_web_flat_fast_write_4k[p1 >> 6].load(std::memory_order_acquire) >> (p1 & 63u)) & 1ull)))
 	{
 		std::memcpy(guest_ptr, spu.ls + lsa, sz);
 		return true;
