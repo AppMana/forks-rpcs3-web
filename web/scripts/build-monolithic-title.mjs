@@ -54,6 +54,7 @@ const spuArgs = [
   ...(pruneUnused ? ["--spu-prune-unused"] : []),
   ...(memory64 ? ["--memory64"] : []),
   ...(opt("spu-overlays") ? [`--spu-overlays=${opt("spu-overlays")}`] : []),
+  ...args.filter((a) => a.startsWith("--spu-misses=")),
 ];
 execFileSync(process.execPath, spuArgs, { cwd: repoRoot, stdio: "inherit" });
 

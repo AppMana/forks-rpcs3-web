@@ -500,6 +500,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       spuWgslMinPrefix: options.spuWgslMinPrefix,
       spuTraceRange: Array.isArray(options.spuTraceRange) ? options.spuTraceRange : undefined,
       spuFallbackHistogram: options.spuFallbackHistogram === true,
+      spuInterpFallback: options.spuInterpFallback === true,
       spuDecoder: options.spuDecoder,
       ppuProfile: options.ppuProfile === true,
       spuProfileStartFlip: options.spuProfileStartFlip,

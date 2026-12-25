@@ -296,6 +296,7 @@ const runOptions = {
   spuProfileStartFlip: env.RPCS3_SPU_PROFILE_START_FLIP === undefined ? undefined : Number(env.RPCS3_SPU_PROFILE_START_FLIP),
   spuReservationTraceUs: env.RPCS3_SPU_RESERVATION_TRACE_US === undefined ? undefined : Number(env.RPCS3_SPU_RESERVATION_TRACE_US),
   spuFallbackHistogram: env.RPCS3_SPU_FALLBACK_HIST === "1",
+  spuInterpFallback: env.RPCS3_SPU_INTERP_FALLBACK === "1",
   spuDecoder: env.RPCS3_SPU_DECODER || undefined,
   ppuProfile: env.RPCS3_PPU_PROFILE === "1",
   ppuJit: env.RPCS3_PPU_JIT === undefined ? undefined : env.RPCS3_PPU_JIT === "1",

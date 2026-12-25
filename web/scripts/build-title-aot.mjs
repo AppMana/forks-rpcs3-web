@@ -120,6 +120,7 @@ const spuOverlays = [
   { ...lbp2JobArchive, discoverJobs: true },
 ];
 const overlayPath = option("spu-overlays");
+const spuMissPaths = args.filter((a) => a.startsWith("--spu-misses=")).map((a) => a.slice("--spu-misses=".length)).filter(Boolean);
 if (overlayPath) {
   const config = JSON.parse(readFileSync(overlayPath, "utf8"));
   if (config?.version !== 1 || !Array.isArray(config.overlays)) throw new Error("Unsupported SPU overlay configuration");
@@ -660,6 +661,42 @@ function buildTitle(scratch) {
       // programs only when the live LS matches the capture's signature.
       buildSpuImage(overlay, entries, label, Boolean(raw));
     }
+  }
+  for (const missPath of ppuOnly ? [] : spuMissPaths) {
+    const missBuf = readFileSync(resolve(missPath));
+    // Pack captured miss programs (SPU cache format: be32 size_crc, be32 addr, size*4 bytes)
+    // into non-overlapping 256 KiB synthetic Local Store images and lift each entry PC via ps3recomp spu-ir.
+    const bins = [];
+    for (let off = 0; off + 8 <= missBuf.length;) {
+      const sizeCrc = missBuf.readUInt32BE(off);
+      const words = sizeCrc & 0xffff;
+      const addr = missBuf.readUInt32BE(off + 4) & 0x3fffc;
+      const byteLen = words * 4;
+      if (!words || off + 8 + byteLen > missBuf.length) break;
+      const payload = missBuf.subarray(off + 8, off + 8 + byteLen);
+      off += 8 + byteLen;
+      if (addr + byteLen > 0x40000) continue;
+      let target = bins.find((bin) => {
+        for (let w = 0; w < words; w++) {
+          const idx = (addr >>> 2) + w;
+          if (bin.used[idx] && bin.ls.readUInt32BE(idx * 4) !== payload.readUInt32BE(w * 4)) return false;
+        }
+        return true;
+      });
+      if (!target) {
+        target = { ls: Buffer.alloc(0x40000), used: new Uint8Array(0x10000), entries: new Set() };
+        bins.push(target);
+      }
+      payload.copy(target.ls, addr);
+      for (let w = 0; w < words; w++) target.used[(addr >>> 2) + w] = 1;
+      target.entries.add(addr);
+    }
+    for (let i = 0; i < bins.length; i++) {
+      const imgPath = join(scratch, `spu-misses-${basename(missPath)}-${i}.ls`);
+      writeFileSync(imgPath, bins[i].ls);
+      buildSpuImage(imgPath, [...bins[i].entries], `spu-misses/${basename(missPath)}#${i}`, false);
+    }
+    console.error(`[title AOT] packed ${missPath} into ${bins.length} synthetic LS image(s) (${bins.reduce((s, b) => s + b.entries.size, 0)} entries)`);
   }
   const spu = images.size ? "spu/manifest.json" : null;
   const isBoot = ({ file, manifest }) => manifest && /(?:^|\/)USRDIR\/EBOOT\.BIN$/i.test(file);

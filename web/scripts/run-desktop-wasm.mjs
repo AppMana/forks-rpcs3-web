@@ -174,6 +174,8 @@ function parseArgs(argv) {
     else if (a === "--workers" && argv[i + 1]) opts.workers = Number(argv[++i]);
     else if (a === "--pthreads" && argv[i + 1]) opts.pthreadPoolSize = Number(argv[++i]);
     else if (a === "--spu-decoder" && argv[i + 1]) opts.spuDecoder = argv[++i];
+    else if (a === "--spu-interp-fallback") opts.spuInterpFallback = true;
+    else if (a === "--spu-fallback-hist") opts.spuFallbackHistogram = true;
     else if (a === "--spu-block-size" && argv[i + 1]) opts.spuBlockSize = argv[++i];
     else if (a === "--clock-scale" && argv[i + 1]) opts.clockScale = Number(argv[++i]);
     else if (a === "--accurate-spu-dma") opts.accurateSpuDma = true;
@@ -641,6 +643,8 @@ async function main() {
       spuLlvmWorkers: opts.workers,
       pthreadPoolSize: opts.pthreadPoolSize,
       spuDecoder: opts.spuDecoder,
+      spuInterpFallback: opts.spuInterpFallback === true,
+      spuFallbackHistogram: opts.spuFallbackHistogram === true,
       spuBlockSize: opts.spuBlockSize,
       clockScale: bundleOptions.clockScale,
       accurateSpuDma: bundleOptions.accurateSpuDma,

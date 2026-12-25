@@ -123,7 +123,7 @@ namespace
 		std::vector<u8> bytes;
 		u32 elem_base;
 		u32 table_size;
-		u32 memory_base;
+		u64 memory_base;
 		u32 imports_table;
 	};
 
@@ -386,7 +386,7 @@ static u32 ppu_web_jit_register(const ppu_web_jit_request& slot)
 	}
 
 	std::vector<u8> module(slot.result, slot.result + slot.result_size);
-	u32 memory_base = 0;
+	u64 memory_base = 0;
 
 	uptr allocation = 0;
 
@@ -394,7 +394,7 @@ static u32 ppu_web_jit_register(const ppu_web_jit_request& slot)
 	{
 		const u32 align = std::max<u32>(16, 1u << std::min<u32>(slot.memory_align, 16)); // dylink.0 carries log2
 		allocation = reinterpret_cast<uptr>(std::malloc(slot.memory_size + align));
-		memory_base = static_cast<u32>((allocation + align - 1) & ~uptr{align - 1});
+		memory_base = static_cast<u64>((allocation + align - 1) & ~uptr{align - 1});
 		std::memset(reinterpret_cast<void*>(static_cast<uptr>(memory_base)), 0, slot.memory_size);
 	}
 
@@ -432,7 +432,7 @@ extern u32 ppu_web_jit_count()
 
 // Seven words for the per-worker placement (rpcs3_web_pre.js): index, bytes, size, elem base,
 // table size, memory base, imports table
-extern void ppu_web_jit_info(u32 i, u32* out)
+extern void ppu_web_jit_info(u32 i, u64* out)
 {
 	reader_lock lock(g_ppu_web_jit_mutex);
 
@@ -444,7 +444,7 @@ extern void ppu_web_jit_info(u32 i, u32* out)
 
 	const auto& e = g_ppu_web_jit_entries[i];
 	out[0] = e.index;
-	out[1] = static_cast<u32>(reinterpret_cast<uptr>(e.bytes.data()));
+	out[1] = static_cast<u64>(reinterpret_cast<uptr>(e.bytes.data()));
 	out[2] = ::size32(e.bytes);
 	out[3] = e.elem_base;
 	out[4] = e.table_size;
@@ -452,7 +452,7 @@ extern void ppu_web_jit_info(u32 i, u32* out)
 	out[6] = e.imports_table;
 }
 
-extern u32 ppu_web_jit_find_entry(u32 target_index, u32* out)
+extern u32 ppu_web_jit_find_entry(u32 target_index, u64* out)
 {
 	reader_lock lock(g_ppu_web_jit_mutex);
 
@@ -473,13 +473,13 @@ extern u32 ppu_web_jit_find_entry(u32 target_index, u32* out)
 		if (target_index >= begin && target_index < end)
 		{
 			out[0] = prev->index;
-			out[1] = static_cast<u32>(reinterpret_cast<uptr>(prev->bytes.data()));
+			out[1] = static_cast<u64>(reinterpret_cast<uptr>(prev->bytes.data()));
 			out[2] = ::size32(prev->bytes);
 			out[3] = prev->elem_base;
 			out[4] = prev->table_size;
 			out[5] = prev->memory_base;
 			out[6] = prev->imports_table;
-			out[7] = static_cast<u32>(std::distance(g_ppu_web_jit_entries.begin(), prev));
+			out[7] = static_cast<u64>(std::distance(g_ppu_web_jit_entries.begin(), prev));
 			return 1;
 		}
 	}
@@ -1183,13 +1183,13 @@ extern u32 ppu_web_recomp_register_shard(
 	}
 
 	std::vector<u8> mod_vec(wasm_bytes, wasm_bytes + wasm_size);
-	u32 memory_base = 0;
+	u64 memory_base = 0;
 	uptr allocation = 0;
 	if (memory_size)
 	{
 		const u32 align = std::max<u32>(16, 1u << std::min<u32>(memory_align, 16));
 		allocation = reinterpret_cast<uptr>(std::malloc(memory_size + align));
-		memory_base = static_cast<u32>((allocation + align - 1) & ~uptr{align - 1});
+		memory_base = static_cast<u64>((allocation + align - 1) & ~uptr{align - 1});
 		std::memset(reinterpret_cast<void*>(static_cast<uptr>(memory_base)), 0, memory_size);
 	}
 

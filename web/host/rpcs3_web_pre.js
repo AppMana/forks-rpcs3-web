@@ -465,13 +465,15 @@ function rpcs3PpuHotSyncImpl() {
   let placed = self.__rpcs3PpuHotPlaced >>> 0;
   if (placed >= count) return self.__rpcs3PpuHotMaxIndex >>> 0;
   const is64 = Boolean(wasmExports["rpcs3_web_is_memory64"]?.());
-  const info = self.__rpcs3PpuHotInfo ??= Number(wasmExports["malloc"](is64 ? 32n : 32));
+  const info = self.__rpcs3PpuHotInfo ??= Number(wasmExports["malloc"](is64 ? 64n : 64));
   const infoArg = is64 ? BigInt(info) : (info >>> 0);
   let maxIndex = self.__rpcs3PpuHotMaxIndex >>> 0;
   for (; placed < count; placed++) {
     try {
       wasmExports["rpcs3_web_ppu_hot_info"](placed, infoArg);
-      const [index, pointer, size, elemBase, tableSize, memoryBase, importsTable] = new Uint32Array(wasmMemory.buffer, info, 7);
+      const raw = new BigUint64Array(wasmMemory.buffer, info, 7);
+      const index = Number(raw[0]), pointer = Number(raw[1]), size = Number(raw[2]),
+        elemBase = Number(raw[3]), tableSize = Number(raw[4]), memoryBase = Number(raw[5]), importsTable = Number(raw[6]);
       const module = self.__rpcs3SharedHotModules?.get(placed)
         ?? new WebAssembly.Module(new Uint8Array(wasmMemory.buffer, pointer, size).slice());
       const need = Math.max(index ? index + 1 : 0, elemBase + tableSize);
@@ -501,11 +503,14 @@ function rpcs3PpuHotEnsureImpl(targetIndex, outSpanPtr) {
   rpcs3ReserveHotRegion(table);
   const unplaced = wasmExports["rpcs3_web_ppu_direct_unplaced"];
   const is64 = Boolean(wasmExports["rpcs3_web_is_memory64"]?.());
-  const info = self.__rpcs3PpuHotInfo ??= Number(wasmExports["malloc"](is64 ? 32n : 32));
+  const info = self.__rpcs3PpuHotInfo ??= Number(wasmExports["malloc"](is64 ? 64n : 64));
   const infoArg = is64 ? BigInt(info) : (info >>> 0);
   const found = wasmExports["rpcs3_web_ppu_hot_find_entry"](targetIndex >>> 0, infoArg) >>> 0;
   if (!found) return 0;
-  const [index, pointer, size, elemBase, tableSize, memoryBase, importsTable, entryIdx] = new Uint32Array(wasmMemory.buffer, info, 8);
+  const raw = new BigUint64Array(wasmMemory.buffer, info, 8);
+  const index = Number(raw[0]), pointer = Number(raw[1]), size = Number(raw[2]),
+    elemBase = Number(raw[3]), tableSize = Number(raw[4]), memoryBase = Number(raw[5]),
+    importsTable = Number(raw[6]), entryIdx = Number(raw[7]);
   const placedSet = self.__rpcs3PlacedEntries ??= new Set();
   // A sync can place a whole-module shard without visiting Ensure. Conversely, a
   // table slot can still be the unplaced stub after bookkeeping was initialized,

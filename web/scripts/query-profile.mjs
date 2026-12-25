@@ -585,6 +585,8 @@ function summarizeReportJson(data, opts) {
     recomp: data.recomp ?? lastFrame?.spuLlvm?.recomp ?? data.spuLlvm?.recomp ?? null,
     ppuJit: lastFrame?.ppuJitReport ?? data.ppuJit ?? null,
     spuHot: lastFrame?.spuHotReport ?? data.spuHot ?? null,
+    spuMissCount: lastFrame?.spuMissCount ?? data.spuMissCount ?? undefined,
+    spuFallbackReport: lastFrame?.spuFallbackReport ?? data.spuFallbackReport ?? undefined,
     spuWgsl: lastFrame?.spuLlvm?.spuWgsl ?? data.spuWgsl ?? null,
     workerErrors: (result.workerErrors ?? []).slice(0, 5),
     logTail: (data.logTail ?? []).slice(-10),

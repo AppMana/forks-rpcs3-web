@@ -124,6 +124,7 @@ extern u32 ppu_web_copy_used(u32* out, u32 max);
 extern void ppu_web_set_block_base(u32 base);
 extern atomic_t<u32> g_spu_web_hot_threshold;
 extern atomic_t<bool> g_web_strict_aot;
+extern atomic_t<bool> g_spu_web_allow_interp_fallback;
 extern void spu_web_hot_info(u32 i, u32* out);
 extern void spu_web_llvm_set_enabled(bool enabled);
 extern s32 spu_web_llvm_poll();
@@ -203,9 +204,9 @@ extern const u8* ppu_web_jit_slot_code(u32 i);
 extern u32 ppu_web_jit_slot_attr(u32 i);
 extern void ppu_web_jit_slot_finish(u32 i, u8* bytes, u32 size, u32 memory_size, u32 memory_align, u32 table_size, u32 imports_table);
 extern u32 ppu_web_jit_count();
-extern void ppu_web_jit_info(u32 i, u32* out);
+extern void ppu_web_jit_info(u32 i, u64* out);
 extern std::string ppu_web_jit_report();
-extern u32 ppu_web_jit_find_entry(u32 target_index, u32* out);
+extern u32 ppu_web_jit_find_entry(u32 target_index, u64* out);
 extern void ppu_web_auto_recomp_set_enabled(bool enabled);
 extern u32 ppu_web_auto_recomp_enabled();
 extern s32 ppu_web_recomp_poll();
@@ -1725,6 +1726,11 @@ extern "C"
 		g_web_strict_aot = enabled != 0;
 	}
 
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_interp_fallback(s32 enabled)
+	{
+		g_spu_web_allow_interp_fallback = enabled != 0;
+	}
+
 	// Hot module registry (rpcs3_web_spu_hot_sync places entries [placed, count) in a worker's table)
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_set_hot_table_base(u32 base)
 	{
@@ -1902,12 +1908,12 @@ extern "C"
 		return ppu_web_jit_count();
 	}
 
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_hot_info(u32 i, u32* out)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_hot_info(u32 i, u64* out)
 	{
 		ppu_web_jit_info(i, out);
 	}
 
-	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_hot_find_entry(u32 target_index, u32* out)
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_hot_find_entry(u32 target_index, u64* out)
 	{
 		return ppu_web_jit_find_entry(target_index, out);
 	}

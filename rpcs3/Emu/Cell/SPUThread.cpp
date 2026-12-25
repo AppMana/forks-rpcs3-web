@@ -1126,6 +1126,7 @@ u64 spu_web_aot_fallback_count()
 // Default 1 = compile immediately before executing so SPU code never interprets while warming up.
 atomic_t<u32> g_spu_web_hot_threshold{1};
 atomic_t<bool> g_web_strict_aot{false};
+atomic_t<bool> g_spu_web_allow_interp_fallback{false};
 atomic_t<u32> g_spu_web_watch_ls_address{umax};
 atomic_t<u32> g_spu_web_watch_dma_size{0};
 static atomic_t<u32> g_spu_web_capture_dma_opcode{umax};
@@ -4800,7 +4801,7 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 					continue;
 				}
 
-				if (g_spu_web_fallback_histogram && !spu.jit)
+				if (g_spu_web_fallback_histogram)
 				{
 					g_spu_web_fallback_listed[(spu.pc & 0x3fffc) / 4]++;
 					spu_web_note_fallback_sample(spu);
@@ -4822,13 +4823,13 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 						{
 							continue;
 						}
-						if (g_spu_web_fallback_histogram && !spu.jit) spu_web_record_miss(spu);
+						if (g_spu_web_fallback_histogram) spu_web_record_miss(spu);
 					}
 				}
 			}
 		}
 		extern bool spu_web_llvm_is_enabled();
-		if (strict_aot && !spu_web_llvm_is_enabled()) [[unlikely]]
+		if (strict_aot && !spu_web_llvm_is_enabled() && !g_spu_web_allow_interp_fallback.load()) [[unlikely]]
 		{
 			if (aot_ready && at_branch_target && !aot_same_pc &&
 				(spu_web_link_aot_overlay(spu) || aot_epoch != g_spu_web_aot_list_epoch.load()))

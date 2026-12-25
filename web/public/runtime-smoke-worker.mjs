@@ -66,6 +66,7 @@ const pendingScheduledInput = [];
 let inputScheduleReady = false;
 let scheduledInputLastFrame = 0;
 let spuFallbackHistogram = false;
+let spuInterpFallback = false;
 let spuMlaaMode = "off";
 let ppuProfile = false;
 let diagnostics = false;
@@ -546,8 +547,8 @@ async function waitForFlip(timeoutMs) {
 // that flips empty frames for seconds cannot back the host queue up.
 // Recorded SPU AOT misses (SPU cache format) for the native compile pass
 function spuMissBase64() {
-  const size = module.ccall("rpcs3_web_spu_miss_size", "number", [], []) >>> 0;
-  const pointer = module.ccall("rpcs3_web_spu_miss_data", "number", [], []) >>> 0;
+  const size = Number(module.ccall("rpcs3_web_spu_miss_size", "number", [], [])) >>> 0;
+  const pointer = Number(module.ccall("rpcs3_web_spu_miss_data", "number", [], []));
   if (!size || !pointer) return "";
   const bytes = module.HEAPU8.subarray(pointer, pointer + size);
   const chunks = [];
@@ -683,7 +684,8 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     const shardsCompiled = recomp?.shardsCompiled ?? 0;
     const spuCompiled = spuHotReport.compiled ?? 0;
     const spuLlvmEnabled = (spuHotReport?.llvm?.enabled ?? 0) > 0;
-    if (ppuInstructions || (!spuLlvmEnabled && (spuInstructions || spuCompiled)) || modulesCompiled || shardsCompiled) {
+    const allowSpuFallback = spuLlvmEnabled || spuInterpFallback;
+    if (ppuInstructions || (!allowSpuFallback && (spuInstructions || spuCompiled)) || modulesCompiled || shardsCompiled) {
       throw new Error(`Strict AOT executed outside the prebuilt bundle (PPU interpreted=${ppuInstructions}, SPU interpreted=${spuInstructions}, runtime modules=${modulesCompiled}, runtime shards=${shardsCompiled}, runtime SPU blocks=${spuCompiled})`);
     }
   }
@@ -1504,6 +1506,10 @@ scope.addEventListener("message", async (event) => {
       }
       if (module._rpcs3_web_set_strict_aot || strictAot) {
         module.ccall("rpcs3_web_set_strict_aot", null, ["number"], [strictAot ? 1 : 0]);
+      }
+      spuInterpFallback = event.data.spuInterpFallback === true;
+      if (module._rpcs3_web_set_spu_interp_fallback) {
+        module.ccall("rpcs3_web_set_spu_interp_fallback", null, ["number"], [spuInterpFallback ? 1 : 0]);
       }
       persistentStrictAot = strictAot;
       strictAotFailure = false;
