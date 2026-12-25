@@ -268,8 +268,9 @@ async function start() {
     spuMlaaMode: search.get("spuMlaaMode") ?? undefined,
     directSubmitDraws: search.has("directSubmitDraws") ? Number(search.get("directSubmitDraws")) : undefined,
     clockScale: Number(search.get("clockScale")) || (introSkip ? introSkipScale : 100),
-    suspending: search.get("core") === "release" || search.get("core") === "profile" ? false : undefined,
-    coreUrl: search.has("core") ? `./core/${search.get("core") === "release" ? "" : search.get("core") + "/"}rpcs3-web.mjs` : undefined,
+    spuInterpFallback: search.has("spuInterpFallback") ? search.get("spuInterpFallback") === "1" : undefined,
+    suspending: search.has("suspending") ? search.get("suspending") !== "0" : (search.get("core") === "release" || search.get("core") === "profile" ? false : undefined),
+    coreUrl: search.get("coreUrl") ?? (search.has("core") ? `./core/${search.get("core") === "release" ? "" : search.get("core") + "/"}rpcs3-web.mjs` : undefined),
   });
   suspending = options.suspending;
   // Render at the size the canvas is actually displayed at. A backing store smaller than the display

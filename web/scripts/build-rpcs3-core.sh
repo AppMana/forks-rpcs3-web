@@ -34,27 +34,39 @@ fi
 # RPCS3_WEB_JSPI=1 builds the variant whose guest threads can suspend, staged under
 # web/public/core/jspi/. The page probes for JavaScript Promise Integration and loads it when the
 # browser has it, falling back to the core beside it.
+# RPCS3_WEB_MEMORY64=1 (or ON) builds the dynamically linked wasm64 JSPI core
+# into build-rpcs3-web-jspi-m64 and stages it under web/public/core/jspi-m64/,
+# so games can dynamically link their wasm64 PPU/SPU side modules (build-title-aot.mjs
+# --memory64) against shared firmware-wasm-m64/*.wasm without monolithic linking.
+web_memory64="${RPCS3_WEB_MEMORY64:-OFF}"
+if [[ "${web_memory64}" == "1" ]]; then web_memory64=ON; fi
+if [[ "${web_memory64}" == "0" ]]; then web_memory64=OFF; fi
+m64_suffix=""
+if [[ "${web_memory64}" == "ON" ]]; then
+  m64_suffix="-m64"
+fi
+
 jspi_flag=OFF
 if [[ "${RPCS3_WEB_PROFILE:-0}" == "1" && "${RPCS3_WEB_JSPI:-0}" == "1" ]]; then
-  build_dir="${repo_root}/build-rpcs3-web-profile-jspi"
-  stage_dir="${repo_root}/web/public/core/profile-jspi"
+  build_dir="${repo_root}/build-rpcs3-web-profile-jspi${m64_suffix}"
+  stage_dir="${repo_root}/web/public/core/profile-jspi${m64_suffix}"
   profile_flag=ON
   jspi_flag=ON
   targets=(rpcs3_web_runtime)
 elif [[ "${RPCS3_WEB_PROFILE:-0}" == "1" ]]; then
-  build_dir="${repo_root}/build-rpcs3-web-profile"
-  stage_dir="${repo_root}/web/public/core/profile"
+  build_dir="${repo_root}/build-rpcs3-web-profile${m64_suffix}"
+  stage_dir="${repo_root}/web/public/core/profile${m64_suffix}"
   profile_flag=ON
   targets=(rpcs3_web_runtime)
 elif [[ "${RPCS3_WEB_JSPI:-0}" == "1" ]]; then
-  build_dir="${repo_root}/build-rpcs3-web-jspi"
-  stage_dir="${repo_root}/web/public/core/jspi"
+  build_dir="${repo_root}/build-rpcs3-web-jspi${m64_suffix}"
+  stage_dir="${repo_root}/web/public/core/jspi${m64_suffix}"
   profile_flag=OFF
   jspi_flag=ON
   targets=(rpcs3_web_runtime)
 else
-  build_dir="${repo_root}/build-rpcs3-web"
-  stage_dir="${repo_root}/web/public/core"
+  build_dir="${repo_root}/build-rpcs3-web${m64_suffix}"
+  stage_dir="${repo_root}/web/public/core${m64_suffix}"
   profile_flag=OFF
   targets=(rpcs3_web_runtime rpcs3_web_unit_tests)
 fi
@@ -103,10 +115,6 @@ cache_value() { grep -E "^$1:[A-Z]+=" "${build_dir}/CMakeCache.txt" 2>/dev/null 
 # wasm SIMD128 in the runtime + emulator code, the SIMD-centric codegen lever).
 web_lto="${RPCS3_WEB_LTO:-OFF}"
 web_simd="${RPCS3_WEB_SIMD:-ON}"
-# Memory64 is unstable in current Chrome/Safari builds and cannot link the
-# wasm32 LLVM compiler module, so core builds default to wasm32. The monolithic
-# title build (build-monolithic-title.mjs) opts into memory64 itself.
-web_memory64="${RPCS3_WEB_MEMORY64:-OFF}"
 # Compose one set of codegen flags for C and CXX (thin-LTO + SIMD128 compose additively).
 compiler_opt=""
 if [[ "${web_simd}" == "ON" ]]; then
@@ -172,10 +180,11 @@ fi
 ls -l "${stage_dir}/rpcs3-web.wasm"
 
 compiler_llvm_dir="${RPCS3_WEB_LLVM_DIR:-${HOME}/llvm-wasm/build-wasm}"
-if [[ "${jspi_flag}" == "ON" && -z "${RPCS3_WEB_TARGETS:-}" && -f "${compiler_llvm_dir}/lib/cmake/llvm/LLVMConfig.cmake" ]]; then
+if [[ "${jspi_flag}" == "ON" && "${web_memory64}" != "ON" && -z "${RPCS3_WEB_TARGETS:-}" && -f "${compiler_llvm_dir}/lib/cmake/llvm/LLVMConfig.cmake" ]]; then
   echo "Refreshing the non-JSPI compiler worker used by the JSPI runtime" >&2
   RPCS3_WEB_PROFILE=0 \
   RPCS3_WEB_JSPI=0 \
+  RPCS3_WEB_MEMORY64=OFF \
   RPCS3_WEB_TARGETS=rpcs3_web_spu_llvm \
   RPCS3_WEB_JOBS="${build_jobs}" \
     "${BASH_SOURCE[0]}"
