@@ -4827,7 +4827,8 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 				}
 			}
 		}
-		if (strict_aot) [[unlikely]]
+		extern bool spu_web_llvm_is_enabled();
+		if (strict_aot && !spu_web_llvm_is_enabled()) [[unlikely]]
 		{
 			if (aot_ready && at_branch_target && !aot_same_pc &&
 				(spu_web_link_aot_overlay(spu) || aot_epoch != g_spu_web_aot_list_epoch.load()))

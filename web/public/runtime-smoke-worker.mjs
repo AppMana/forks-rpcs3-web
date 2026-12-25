@@ -682,7 +682,8 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     const modulesCompiled = recomp?.modulesCompiled ?? 0;
     const shardsCompiled = recomp?.shardsCompiled ?? 0;
     const spuCompiled = spuHotReport.compiled ?? 0;
-    if (ppuInstructions || spuInstructions || modulesCompiled || shardsCompiled || spuCompiled) {
+    const spuLlvmEnabled = (spuHotReport?.llvm?.enabled ?? 0) > 0;
+    if (ppuInstructions || (!spuLlvmEnabled && (spuInstructions || spuCompiled)) || modulesCompiled || shardsCompiled) {
       throw new Error(`Strict AOT executed outside the prebuilt bundle (PPU interpreted=${ppuInstructions}, SPU interpreted=${spuInstructions}, runtime modules=${modulesCompiled}, runtime shards=${shardsCompiled}, runtime SPU blocks=${spuCompiled})`);
     }
   }
@@ -1214,7 +1215,7 @@ scope.addEventListener("message", async (event) => {
     module.ccall("rpcs3_webgpu_set_capture_level", null, ["number"], [Number(event.data.packetCaptureLevel ?? 4)]);
     if (clockScale) module.ccall("rpcs3_web_set_clock_scale", null, ["number"], [clockScale]);
     // RPCS3's SPU decoder: static (interpreter only), asmjit (SPU->wasm recompiler), llvm (adds the LLVM tier)
-    const spuDecoder = strictAot ? "static" : (["static", "asmjit", "llvm"].includes(event.data.spuDecoder) ? event.data.spuDecoder : "asmjit");
+    const spuDecoder = event.data.spuDecoder === "llvm" ? "llvm" : strictAot ? "static" : (["static", "asmjit", "llvm"].includes(event.data.spuDecoder) ? event.data.spuDecoder : "asmjit");
     module.ccall("rpcs3_web_set_spu_decoder", null, ["number"], [{ static: 0, asmjit: 1, llvm: 2 }[spuDecoder]]);
     // How much code one SPU program may cover: safe, mega or giga (RPCS3's own setting)
     const spuBlockSize = ["safe", "mega", "giga"].includes(event.data.spuBlockSize) ? event.data.spuBlockSize : "safe";
@@ -1418,8 +1419,8 @@ scope.addEventListener("message", async (event) => {
     // Prebuilt firmware modules are wasm64 in the m64 index, so they can link
     // on memory64 even without strict AOT; without them the boot firmware
     // would fall back to interpreted PPU execution and crawl.
-    const linkPrebuiltPrx = (strictAot || mainMemory64) && typeof event.data.prxAotIndex === "string";
     const ppuBackend = mainMemory64 || strictAot || event.data.ppuBackend === "aot" || event.data.ppuAot === true ? "aot" : "jit";
+    const linkPrebuiltPrx = (strictAot || mainMemory64 || ppuBackend === "aot") && typeof event.data.prxAotIndex === "string";
     if (strictAot && (!suspendingCore || (!hasStaticPpu && typeof event.data.ppuAotBundle !== "string") || (!hasStaticSpu && typeof event.data.spuAotBundle !== "string"))) {
       throw new Error("Strict AOT requires JSPI and prebuilt PPU and SPU bundles");
     }
@@ -1473,7 +1474,7 @@ scope.addEventListener("message", async (event) => {
       // Reserve a dedicated 16384-slot SPU hot/LLVM region immediately above SPU AOT before PPU AOT
       // claims 575k slots, so SPU workers never grow their WebAssembly.Table across the PPU AOT span.
       const table = mainInstance?.exports?.__indirect_function_table;
-      if (!strictAot && table && module._rpcs3_web_spu_set_hot_table_base) {
+      if ((!strictAot || spuDecoder === "llvm") && table && module._rpcs3_web_spu_set_hot_table_base) {
         const spuHotBase = Math.max(Number(table.length), (spuAotTable.tableBase >>> 0) + (spuAotTable.tableSize >>> 0));
         const spuHotEnd = spuHotBase + 16384;
         if (Number(table.length) < spuHotEnd) table.grow(spuHotEnd - Number(table.length));

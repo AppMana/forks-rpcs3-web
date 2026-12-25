@@ -822,13 +822,14 @@ void WebGPUDirectGSRender::on_exit()
 	// The base shutdown still services pending RSX work, including flips.
 	GSRender::on_exit();
 #ifdef RPCS3_WEB
-	std::fprintf(stderr, "RPCS3 Web RSX summary: programs=%llu pipelines=%llu translateMs=%.1f shaderModMs=%.1f pipelineMs=%.1f texUploads=%llu texUploadMs=%.1f draws=%llu\n",
+	std::fprintf(stderr, "RPCS3 Web RSX summary: programs=%llu pipelines=%llu translateMs=%.1f shaderModMs=%.1f pipelineMs=%.1f texUploads=%llu texInvalidations=%llu texUploadMs=%.1f draws=%llu\n",
 		static_cast<unsigned long long>(m_stats.programs),
 		static_cast<unsigned long long>(m_stats.pipelines),
 		m_stats.translate_us / 1000.0,
 		m_stats.shader_module_us / 1000.0,
 		m_stats.pipeline_create_us / 1000.0,
 		static_cast<unsigned long long>(m_stats.texture_uploads),
+		static_cast<unsigned long long>(m_stats.texture_invalidations),
 		m_stats.texture_upload_us / 1000.0,
 		static_cast<unsigned long long>(m_stats.draws));
 #endif
@@ -2667,23 +2668,35 @@ WebGPUDirectGSRender::gpu_texture* WebGPUDirectGSRender::upload_texture(const rs
 	// The sparse web page table cannot hand out flat guest spans: layouts over the staged copy
 	const auto layouts = rsx::get_subresources_layout(guest_bytes, gcm_format,
 		static_cast<u16>(record.width), layout_height, layout_depth, layout_layers, static_cast<u16>(mip_count), record.pitch, swizzled, !texture.border_type());
+	const bool linear_dxt = !swizzled && (gcm_format == CELL_GCM_TEXTURE_COMPRESSED_DXT1
+		|| gcm_format == CELL_GCM_TEXTURE_COMPRESSED_DXT23
+		|| gcm_format == CELL_GCM_TEXTURE_COMPRESSED_DXT45);
 	for (const auto& layout : layouts)
 	{
 		if (layout.level >= descriptor.mipLevelCount) continue;
 		const u32 row_pitch = utils::align(layout.width_in_block * block_bytes, 256u);
 		const usz bytes = static_cast<usz>(row_pitch) * layout.height_in_block * std::max<u16>(layout.depth, 1);
-		m_decode_staging.resize(utils::align<usz>(bytes, 16) + 16);
-		std::byte* staging_bytes = reinterpret_cast<std::byte*>(utils::align(reinterpret_cast<uptr>(m_decode_staging.data()), 16));
-		std::span<std::byte> staging_span(staging_bytes, bytes);
-		rsx::io_buffer buffer(staging_span);
-		rsx::upload_texture_subresource(buffer, layout, gcm_format, swizzled, caps);
+		const void* upload_ptr = nullptr;
+		if (linear_dxt && layout.depth <= 1 && layout.pitch_in_block * block_bytes == row_pitch && layout.data.size() >= bytes)
+		{
+			upload_ptr = layout.data.data();
+		}
+		else
+		{
+			m_decode_staging.resize(utils::align<usz>(bytes, 16) + 16);
+			std::byte* staging_bytes = reinterpret_cast<std::byte*>(utils::align(reinterpret_cast<uptr>(m_decode_staging.data()), 16));
+			std::span<std::byte> staging_span(staging_bytes, bytes);
+			rsx::io_buffer buffer(staging_span);
+			rsx::upload_texture_subresource(buffer, layout, gcm_format, swizzled, caps);
+			upload_ptr = staging_bytes;
+		}
 		WGPUTexelCopyTextureInfo destination{ result.texture, layout.level, { 0, 0, layout.layer }, WGPUTextureAspect_All };
 		WGPUTexelCopyBufferLayout data_layout{ 0, row_pitch, layout.height_in_block };
 		const u32 mip_width = utils::align<u32>(std::max<u32>(tex_width >> layout.level, 1), block_texels);
 		const u32 mip_height = record.dimension == 0 ? 1u : utils::align<u32>(std::max<u32>(tex_height >> layout.level, 1), block_texels);
 		WGPUExtent3D extent{ std::min<u32>(mip_width, layout.width_in_block * block_texels), std::min<u32>(mip_height, layout.height_in_block * block_texels),
 			record.dimension == 3 ? std::max<u32>(layout.depth, 1) : 1u };
-		wgpuQueueWriteTexture(m_queue, &destination, staging_bytes, bytes, &data_layout, &extent);
+		wgpuQueueWriteTexture(m_queue, &destination, upload_ptr, bytes, &data_layout, &extent);
 		result.bytes += static_cast<u32>(bytes);
 	}
 

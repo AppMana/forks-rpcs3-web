@@ -685,7 +685,7 @@ export async function createLlvmCompilerPool({
   const [db, firmwareIndex] = await Promise.all([
     prebuiltOnly ? null : warmMemoryCacheFromIdb(),
     loadFirmwareWasmIndex(),
-    ...Array.from({ length: prebuiltOnly ? 0 : workers }, (_, i) => spawn(i)),
+    ...Array.from({ length: (prebuiltOnly && !spu) ? 0 : workers }, (_, i) => spawn(i)),
   ]);
   if (prebuiltOnly) {
     if (!firmwareIndex?.modules) {

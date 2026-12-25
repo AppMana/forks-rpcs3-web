@@ -2308,6 +2308,11 @@ extern void spu_web_llvm_set_enabled(bool enabled)
 	g_spu_web_llvm_enabled = enabled ? 1 : 0;
 }
 
+extern bool spu_web_llvm_is_enabled()
+{
+	return g_spu_web_llvm_enabled.load() != 0;
+}
+
 // Module thread: next ready slot (taken), -1 when none
 extern s32 spu_web_llvm_poll()
 {
