@@ -92,14 +92,14 @@ function startSpuProfile() {
 let collectFrameTiming = false;
 
 function spuAotStats() {
-  if (!spuAotTable) return null;
+  if (!spuAotTable && !module?._rpcs3_web_spu_mlaa_dispatches) return null;
   const verifiedStage = module._rpcs3_web_spu_mlaa_verified_stage;
   const mlaaVerifiedByStage = verifiedStage && spuMlaaMode?.startsWith("verify")
     ? { edges: verifiedStage(0) >>> 0, runs: verifiedStage(1) >>> 0,
       compact: verifiedStage(2) >>> 0, transpose: verifiedStage(3) >>> 0 }
     : undefined;
   return {
-    ...spuAotTable,
+    ...(spuAotTable || {}),
     dispatches: Number(module.ccall("rpcs3_web_spu_aot_dispatches", "number", [], [])),
     fallbacks: Number(module.ccall("rpcs3_web_spu_aot_fallbacks", "number", [], [])),
     overlaysLinked: module._rpcs3_web_spu_aot_overlays_linked?.() >>> 0,

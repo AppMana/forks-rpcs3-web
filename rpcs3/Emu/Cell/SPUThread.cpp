@@ -706,6 +706,63 @@ static bool spu_web_mlaa_transpose_step(spu_thread& spu, bool verify)
 	return true;
 }
 
+static void spu_web_mlaa_aot_edges(spu_thread* spu, u8*, u64)
+{
+	const auto mode = g_spu_web_mlaa_mode.load();
+	if ((mode == spu_web_mlaa_mode::hle || mode == spu_web_mlaa_mode::hle_edges || mode == spu_web_mlaa_mode::hle_without_transpose)
+		&& spu_web_mlaa_step(*spu, mode))
+	{
+		return;
+	}
+	spu->block_failure++;
+}
+
+static void spu_web_mlaa_aot_runs(spu_thread* spu, u8*, u64)
+{
+	const auto mode = g_spu_web_mlaa_mode.load();
+	if ((mode == spu_web_mlaa_mode::hle || mode == spu_web_mlaa_mode::hle_runs || mode == spu_web_mlaa_mode::hle_without_transpose)
+		&& spu_web_mlaa_run_step(*spu, mode))
+	{
+		return;
+	}
+	spu->block_failure++;
+}
+
+static void spu_web_mlaa_aot_compact(spu_thread* spu, u8*, u64)
+{
+	const auto mode = g_spu_web_mlaa_mode.load();
+	if ((mode == spu_web_mlaa_mode::hle || mode == spu_web_mlaa_mode::hle_compact || mode == spu_web_mlaa_mode::hle_without_transpose)
+		&& spu_web_mlaa_compact_step(*spu, false))
+	{
+		return;
+	}
+	spu->block_failure++;
+}
+
+static void spu_web_mlaa_aot_transpose(spu_thread* spu, u8*, u64)
+{
+	const auto mode = g_spu_web_mlaa_mode.load();
+	if ((mode == spu_web_mlaa_mode::hle || mode == spu_web_mlaa_mode::hle_transpose)
+		&& spu_web_mlaa_transpose_step(*spu, false))
+	{
+		return;
+	}
+	spu->block_failure++;
+}
+
+extern void spu_web_aot_register_front(const u32* pairs, u32 count);
+
+extern "C" void spu_web_register_mlaa_aot_hooks()
+{
+	const u32 pairs[8] = {
+		spu_mlaa_entry, static_cast<u32>(reinterpret_cast<uptr>(&spu_web_mlaa_aot_edges)),
+		spu_mlaa_run_entry, static_cast<u32>(reinterpret_cast<uptr>(&spu_web_mlaa_aot_runs)),
+		spu_mlaa_compact_entry, static_cast<u32>(reinterpret_cast<uptr>(&spu_web_mlaa_aot_compact)),
+		spu_mlaa_transpose_entry, static_cast<u32>(reinterpret_cast<uptr>(&spu_web_mlaa_aot_transpose)),
+	};
+	spu_web_aot_register_front(pairs, 4u);
+}
+
 static std::unordered_set<u64> g_spu_web_wgsl_entries;
 static std::array<u32, SPU_CHAIN_CACHE_SLOTS / 32> g_spu_web_dispatch_boundaries{};
 static atomic_t<u32> g_spu_web_wgsl_dispatches{0};
@@ -2080,6 +2137,53 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_reservation_trace_us(u32 
 
 // Single diagnostic mask collapsing all 7 per-DMA watch/profile/trace atomics into 1 relaxed load.
 static std::atomic<u32> g_spu_web_dma_diag_mask{0};
+
+// Rank-1 single-4K-page wasm64 main-RAM GET/PUT fast path for direct spu_exec_mfc_cmd.
+// Falls through to process_mfc_cmd() for queued/multi-page/reserved/RSX/MMIO/diagnostic transfers.
+extern "C" bool spu_web_fast_mfc_cmd(spu_thread& spu) noexcept
+{
+#ifdef RPCS3_WEB_MEMORY64
+	if (spu.mfc_size != 0 || g_spu_web_dma_diag_mask.load(std::memory_order_relaxed) != 0) [[unlikely]]
+		return false;
+	if (g_spu_web_capture_mode.load() != spu_web_capture_mode::disabled
+		|| g_spu_web_watch_ls_address.load() < SPU_LS_SIZE || spu_web_dma_watch_address()
+		|| g_spu_web_fault_watch_eas.front().load(std::memory_order_relaxed)) [[unlikely]]
+		return false;
+	const u32 cmd_base = spu.ch_mfc_cmd.cmd & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK);
+	if (cmd_base != MFC_GET_CMD && cmd_base != MFC_PUT_CMD)
+		return false;
+	const u32 sz = spu.ch_mfc_cmd.size;
+	const u32 eal = spu.ch_mfc_cmd.eal;
+	if (!sz || sz > 0x4000u || eal >= 0x20000000u || ((eal ^ (eal + sz - 1u)) >> 12) != 0u)
+		return false;
+	const u32 lsa = spu.ch_mfc_cmd.lsa & (SPU_LS_SIZE - 1u);
+	if (lsa + sz > SPU_LS_SIZE || !vm::g_web_flat_guest_base)
+		return false;
+	if (!((vm::g_web_flat_rw_64k[eal >> 22].load(std::memory_order_relaxed) >> ((eal >> 16) & 63u)) & 1ull))
+		return false;
+	const u32 page = eal >> 12;
+	const u64 rsrv0 = vm::g_web_page_rsrv_state[page].load(std::memory_order_acquire);
+	if ((rsrv0 & vm::web_page_rsrv_waiter_mask) != 0)
+		return false;
+	u8* const guest_ptr = vm::g_web_flat_guest_base + eal;
+	if (cmd_base == MFC_GET_CMD)
+	{
+		std::memcpy(spu.ls + lsa, guest_ptr, sz);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (vm::g_web_page_rsrv_state[page].load(std::memory_order_acquire) == rsrv0) [[likely]]
+			return true;
+		return false;
+	}
+	if ((vm::g_web_flat_fast_write_4k[page >> 6].load(std::memory_order_acquire) >> (page & 63u)) & 1ull)
+	{
+		std::memcpy(guest_ptr, spu.ls + lsa, sz);
+		return true;
+	}
+#else
+	(void)spu;
+#endif
+	return false;
+}
 
 // Rank 2: Deadlock-free batched PUT locking for reserved pages (up to 32 lines / 4 KiB).
 // Acquires line 0 with reservation_lock, then try_locks lines 1..count-1.
@@ -4405,7 +4509,13 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 						chain.budget = web_slice_enabled ? std::min<u32>(1024, 65536 - web_slice_iterations) : 16384;
 						u32 chain_runner = span.runner;
 #ifdef RPCS3_WEB_JSPI
-						if (span.wgsl_runner && ((mlaa_mode != spu_web_mlaa_mode::disabled && !rpcs3_web_gpu_mlaa_active()) || !g_spu_web_wgsl_entries.empty()))
+						const bool mlaa_needs_wgsl_breakout =
+#ifdef RPCS3_STATIC_SPU_LINK
+							(mlaa_mode == spu_web_mlaa_mode::verify || mlaa_mode == spu_web_mlaa_mode::verify_compact || mlaa_mode == spu_web_mlaa_mode::verify_transpose);
+#else
+							(mlaa_mode != spu_web_mlaa_mode::disabled);
+#endif
+						if (span.wgsl_runner && (mlaa_needs_wgsl_breakout || !g_spu_web_wgsl_entries.empty()))
 						{
 							chain_runner = span.wgsl_runner;
 							chain.wgsl_entries = reinterpret_cast<uptr>(g_spu_web_dispatch_boundaries.data());

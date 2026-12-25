@@ -255,10 +255,33 @@ namespace wasm_codegen
 			bool have_exact_regs = false;
 			if (function_is_direct_hle_stub)
 			{
-				// A self stub can also dispatch to a compiled LLE PRX through the
-				// indirect call path. Keep that path intact, but lower its separate
-				// HLE fallback even when the surrounding page-test CFG does not have
-				// the caller-rewrite predecessor shape matched below.
+				// On non-relocatable static builds (e.g. monolithic wasm64 without
+				// --return-dispatch), collapse self_stub's indirect PRX slot branch
+				// to bailout_bb -> @__hle_call_fnid so ppu_web_find_forced_import_hle
+				// (SPURS/Fiber HLE) runs before falling back to compiled LLE PRXs.
+				if (!is_relocatable_wasm && self_stub && self_stub->is_direct_hle && indirect_musttail_call && bailout_bb)
+				{
+					auto* call_bb = indirect_musttail_call->getParent();
+					auto* slot_bb = call_bb->getSinglePredecessor();
+					auto* pred_bb = slot_bb ? slot_bb->getSinglePredecessor() : nullptr;
+					auto* pred_br = pred_bb ? llvm::dyn_cast<llvm::BranchInst>(pred_bb->getTerminator()) : nullptr;
+					if (pred_br && pred_br->isConditional()
+						&& ((pred_br->getSuccessor(0) == bailout_bb && pred_br->getSuccessor(1) == slot_bb)
+							|| (pred_br->getSuccessor(1) == bailout_bb && pred_br->getSuccessor(0) == slot_bb)))
+					{
+						llvm::BranchInst::Create(bailout_bb, pred_br->getIterator());
+						pred_br->eraseFromParent();
+						for (auto& phi : bailout_bb->phis())
+						{
+							if (const int incoming = phi.getBasicBlockIndex(slot_bb); incoming >= 0)
+							{
+								phi.removeIncomingValue(static_cast<unsigned>(incoming));
+							}
+						}
+						call_bb->eraseFromParent();
+						slot_bb->eraseFromParent();
+					}
+				}
 			}
 			else if (direct_stub_call && direct_stub_target && direct_stub_target->is_direct_hle && context_ty)
 			{

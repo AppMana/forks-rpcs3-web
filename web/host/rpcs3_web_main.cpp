@@ -180,6 +180,7 @@ extern "C" u32 rpcs3_web_register_static_title_blocks();
 #endif
 #ifdef RPCS3_STATIC_SPU_LINK
 extern "C" u32 rpcs3_web_register_static_spu_blocks();
+extern "C" void spu_web_register_mlaa_aot_hooks();
 extern "C" void rpcs3_spu_run_chain(u32 thread, u32 ls, u64 context);
 extern "C" void rpcs3_spu_run_chain_wgsl(u32 thread, u32 ls, u64 context);
 extern bool spu_web_register_chain_span_wgsl(u32 begin, u32 end, u32 runner, u32 profile_runner, const u32* region_runners, bool region_handoff, u32 wgsl_runner);
@@ -856,6 +857,7 @@ extern "C"
 #ifdef RPCS3_STATIC_SPU_LINK
 		if (const u32 count = rpcs3_web_register_static_spu_blocks())
 		{
+			spu_web_register_mlaa_aot_hooks();
 			std::fprintf(stderr, "RPCS3 Web: registered %u statically linked SPU programs\n", count);
 			const u32 runner = static_cast<u32>(reinterpret_cast<uptr>(&rpcs3_spu_run_chain));
 			const u32 wgsl_runner = static_cast<u32>(reinterpret_cast<uptr>(&rpcs3_spu_run_chain_wgsl));
@@ -2210,9 +2212,15 @@ extern "C"
 		return spu_direct(thread).check_state();
 	}
 
+	extern bool spu_web_fast_mfc_cmd(spu_thread& spu) noexcept;
+
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_direct_mfc_cmd(uintptr_t thread)
 	{
 		auto& spu = spu_direct(thread);
+		if (spu_web_fast_mfc_cmd(spu)) [[likely]]
+		{
+			return;
+		}
 		spu.unsavable = true;
 
 		if (!spu.process_mfc_cmd() || spu.state & cpu_flag::again)

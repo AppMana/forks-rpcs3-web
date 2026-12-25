@@ -35,7 +35,7 @@ test("Win #3: SPU chain skips wgsl_runner when GPU MLAA handles MLAA and no WGSL
   const idx = spu.indexOf("if (span.wgsl_runner &&");
   assert.ok(idx >= 0, "wgsl_runner condition not found");
   const line = spu.slice(idx, idx + 160);
-  assert.match(line, /!rpcs3_web_gpu_mlaa_active\(\)/, "wgsl_runner must be skipped when GPU MLAA is active and no WGSL entries exist");
+  assert.match(line, /mlaa_needs_wgsl_breakout/, "wgsl_runner must only activate when verify-mode MLAA or WGSL entries require breakout (static HLE uses Priority-0 MLAA AOT hooks)");
 });
 
 test("Win #4: Rank 1 page-epoch table covers 1 GiB (0x40000 pages)", () => {
