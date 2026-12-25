@@ -6983,6 +6983,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 					std::array<const u8*, fetch_size> sources;
 					std::array<u32, fetch_size> offsets;
 					std::array<u64, fetch_size> stamps{};
+					std::array<u64, fetch_size> page_stamps{};
 					bool can_single_fence = accurate;
 					for (u32 i = 0; i < fetch_size; ++i)
 					{
@@ -6992,13 +6993,17 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 						sources[i] = spu_web_dma_contiguous_ptr(ea, static_cast<u16>(element_size));
 						if (!sources[i]) return false;
 						offsets[i] = ea & 0xf;
-						if (can_single_fence && ea < rsx::constants::local_mem_base && ((ea >> 7) == ((ea + element_size - 1) >> 7)))
+						if (can_single_fence && ea < (vm::web_page_rsrv_pages << 12) && ((ea >> 7) == ((ea + element_size - 1) >> 7)))
 						{
+							const u64 ps = vm::g_web_page_rsrv_state[ea >> 12].load(std::memory_order_acquire);
 							const u64 s = vm::reservation_acquire(ea).load();
-							if (s & vm::rsrv_lock_mask)
+							if ((ps & (vm::web_page_rsrv_writer_mask | vm::web_page_rsrv_waiter_mask)) || (s & vm::rsrv_lock_mask))
 								can_single_fence = false;
 							else
+							{
+								page_stamps[i] = ps;
 								stamps[i] = s;
+							}
 						}
 						else
 						{
@@ -7013,7 +7018,8 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 						bool all_ok = true;
 						for (u32 i = 0; i < fetch_size; ++i)
 						{
-							if (vm::reservation_acquire(items[i].ea).load() != stamps[i])
+							if (vm::reservation_acquire(items[i].ea).load() != stamps[i]
+								|| vm::g_web_page_rsrv_state[items[i].ea >> 12].load(std::memory_order_acquire) != page_stamps[i])
 							{
 								all_ok = false;
 								break;
