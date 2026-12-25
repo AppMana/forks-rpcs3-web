@@ -63,7 +63,7 @@ test("Win #1/#4/#5: reservation-sound batched PUTL/GETL and single-fence do_putl
   const getlIdx = spu.indexOf("const auto web_batch_get_fixed =");
   assert.ok(getlIdx >= 0, "web_batch_get_fixed not found");
   const getlBlock = spu.slice(getlIdx, getlIdx + 2500);
-  assert.doesNotMatch(getlBlock, /g_web_page_rsrv_state/, "web_batch_get_fixed must not bypass 128-byte reservations");
+  assert.match(getlBlock, /g_web_page_rsrv_state\[ea >> 12\]/, "web_batch_get_fixed must cross-verify g_web_page_rsrv_state against concurrent Rank-1 PUTs");
   assert.match(getlBlock, /vm::reservation_acquire\(ea\)\.load\(\)/, "web_batch_get_fixed must verify 128-byte reservation stamps");
 
   const putllcIdx = spu.indexOf("Single SEQ_CST fence orders all Pass 2 CASes");
