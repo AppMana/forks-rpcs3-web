@@ -2155,42 +2155,82 @@ extern "C" bool spu_web_fast_mfc_cmd(spu_thread& spu) noexcept
 	const u32 sz = spu.ch_mfc_cmd.size;
 	if (!sz) return true;
 	const u32 eal = spu.ch_mfc_cmd.eal;
-	if (sz > 0x4000u || eal >= 0x40000000u || eal + sz > 0x40000000u)
+	if (sz > 0x4000u)
 		return false;
-	const u32 p0 = eal >> 12;
-	const u32 p1 = (eal + sz - 1u) >> 12;
-	if (p1 > p0 + 1u)
+	const bool is_main_ram = (eal < 0x40000000u && eal + sz <= 0x40000000u);
+	const bool is_vram = (eal >= 0xc0000000u && eal < 0xd0000000u && eal + sz <= 0xd0000000u);
+	if (!is_main_ram && !is_vram)
 		return false;
 	const u32 lsa = spu.ch_mfc_cmd.lsa & (SPU_LS_SIZE - 1u);
 	if (lsa + sz > SPU_LS_SIZE || !vm::g_web_flat_guest_base)
 		return false;
-	if (!((vm::g_web_flat_rw_64k[eal >> 22].load(std::memory_order_relaxed) >> ((eal >> 16) & 63u)) & 1ull))
+	const u32 b0 = eal >> 16;
+	const u32 b1 = (eal + sz - 1u) >> 16;
+	if (!((vm::g_web_flat_rw_64k[b0 >> 6].load(std::memory_order_relaxed) >> (b0 & 63u)) & 1ull))
 		return false;
-	if ((eal >> 16) != ((eal + sz - 1u) >> 16)
-		&& !((vm::g_web_flat_rw_64k[(eal + sz - 1u) >> 22].load(std::memory_order_relaxed) >> (((eal + sz - 1u) >> 16) & 63u)) & 1ull))
+	if (b1 != b0 && !((vm::g_web_flat_rw_64k[b1 >> 6].load(std::memory_order_relaxed) >> (b1 & 63u)) & 1ull))
 		return false;
-	const u64 rsrv0 = vm::g_web_page_rsrv_state[p0].load(std::memory_order_acquire);
-	if ((rsrv0 & vm::web_page_rsrv_waiter_mask) != 0)
-		return false;
-	const u64 rsrv1 = (p1 != p0) ? vm::g_web_page_rsrv_state[p1].load(std::memory_order_acquire) : 0ull;
-	if (p1 != p0 && (rsrv1 & vm::web_page_rsrv_waiter_mask) != 0)
-		return false;
+	const u32 p0 = eal >> 12;
+	const u32 p1 = (eal + sz - 1u) >> 12;
 	u8* const guest_ptr = vm::g_web_flat_guest_base + eal;
-	if (cmd_base == MFC_GET_CMD)
+	if (is_vram)
 	{
-		std::memcpy(spu.ls + lsa, guest_ptr, sz);
-		std::atomic_thread_fence(std::memory_order_acquire);
-		if (vm::g_web_page_rsrv_state[p0].load(std::memory_order_acquire) == rsrv0
-			&& (p1 == p0 || vm::g_web_page_rsrv_state[p1].load(std::memory_order_acquire) == rsrv1)) [[likely]]
+		if (cmd_base == MFC_GET_CMD)
+		{
+			std::memcpy(spu.ls + lsa, guest_ptr, sz);
 			return true;
-		return false;
-	}
-	if (((vm::g_web_flat_fast_write_4k[p0 >> 6].load(std::memory_order_acquire) >> (p0 & 63u)) & 1ull)
-		&& (p1 == p0 || ((vm::g_web_flat_fast_write_4k[p1 >> 6].load(std::memory_order_acquire) >> (p1 & 63u)) & 1ull)))
-	{
+		}
+		for (u32 p = p0; p <= p1; ++p)
+		{
+			if (!((vm::g_web_flat_fast_write_4k[p >> 6].load(std::memory_order_acquire) >> (p & 63u)) & 1ull))
+				return false;
+		}
 		std::memcpy(guest_ptr, spu.ls + lsa, sz);
 		return true;
 	}
+	u64 rsrv[5];
+	const u32 pcount = p1 - p0 + 1u;
+	if (pcount > 5u)
+		return false;
+	if (cmd_base == MFC_GET_CMD)
+	{
+		for (u32 i = 0; i < pcount; ++i)
+		{
+			rsrv[i] = vm::g_web_page_rsrv_state[p0 + i].load(std::memory_order_acquire);
+			if ((rsrv[i] & (vm::web_page_rsrv_waiter_mask | vm::web_page_rsrv_writer_mask)) != 0)
+				return false;
+		}
+		std::memcpy(spu.ls + lsa, guest_ptr, sz);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		for (u32 i = 0; i < pcount; ++i)
+		{
+			if (vm::g_web_page_rsrv_state[p0 + i].load(std::memory_order_acquire) != rsrv[i]) [[unlikely]]
+				return false;
+		}
+		return true;
+	}
+	for (u32 i = 0; i < pcount; ++i)
+	{
+		const u32 p = p0 + i;
+		if (!((vm::g_web_flat_fast_write_4k[p >> 6].load(std::memory_order_acquire) >> (p & 63u)) & 1ull))
+			return false;
+	}
+	for (u32 i = 0; i < pcount; ++i)
+	{
+		const u64 prev = vm::g_web_page_rsrv_state[p0 + i].fetch_add(1u, std::memory_order_acq_rel);
+		if ((prev & vm::web_page_rsrv_waiter_mask) != 0)
+		{
+			for (u32 j = 0; j <= i; ++j)
+				vm::g_web_page_rsrv_state[p0 + j].fetch_sub(1u, std::memory_order_release);
+			return false;
+		}
+	}
+	std::memcpy(guest_ptr, spu.ls + lsa, sz);
+	for (u32 i = 0; i < pcount; ++i)
+	{
+		vm::g_web_page_rsrv_state[p0 + i].fetch_add(vm::web_page_rsrv_epoch_inc - 1u, std::memory_order_release);
+	}
+	return true;
 #else
 	(void)spu;
 #endif
@@ -6943,7 +6983,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 					std::array<const u8*, fetch_size> sources;
 					std::array<u32, fetch_size> offsets;
 					std::array<u64, fetch_size> stamps{};
-					bool can_rank1 = accurate;
+					bool can_single_fence = accurate;
 					for (u32 i = 0; i < fetch_size; ++i)
 					{
 						const u32 ea = items[i].ea;
@@ -6952,20 +6992,20 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 						sources[i] = spu_web_dma_contiguous_ptr(ea, static_cast<u16>(element_size));
 						if (!sources[i]) return false;
 						offsets[i] = ea & 0xf;
-						if (can_rank1 && ea < (vm::web_page_rsrv_pages << 12) && ((ea >> 12) == ((ea + element_size - 1) >> 12)))
+						if (can_single_fence && ea < rsx::constants::local_mem_base && ((ea >> 7) == ((ea + element_size - 1) >> 7)))
 						{
-							const u64 s = vm::g_web_page_rsrv_state[ea >> 12].load(std::memory_order_acquire);
-							if (s & vm::web_page_rsrv_waiter_mask)
-								can_rank1 = false;
+							const u64 s = vm::reservation_acquire(ea).load();
+							if (s & vm::rsrv_lock_mask)
+								can_single_fence = false;
 							else
 								stamps[i] = s;
 						}
 						else
 						{
-							can_rank1 = false;
+							can_single_fence = false;
 						}
 					}
-					if (can_rank1)
+					if (can_single_fence)
 					{
 						for (u32 i = 0; i < fetch_size; ++i)
 							std::memcpy(ls + arg_lsa + i * stride + offsets[i], sources[i], element_size);
@@ -6973,7 +7013,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 						bool all_ok = true;
 						for (u32 i = 0; i < fetch_size; ++i)
 						{
-							if (vm::g_web_page_rsrv_state[items[i].ea >> 12].load(std::memory_order_acquire) != stamps[i])
+							if (vm::reservation_acquire(items[i].ea).load() != stamps[i])
 							{
 								all_ok = false;
 								break;
