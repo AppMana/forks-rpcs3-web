@@ -23,6 +23,10 @@ const ppuOnly = args.includes("--ppu-only");
 const adoptExistingPpu = args.includes("--adopt-existing-ppu");
 const spuChain = args.includes("--spu-chain");
 const spuStaticLib = args.includes("--spu-static-lib");
+const memory64 = args.includes("--memory64") || process.env.RPCS3_WASM64 === "1";
+// ps3recomp picks its IR target triple from this variable; the bundler and the
+// lift cache below key on the same mode so wasm32 and wasm64 lifts never mix.
+if (memory64) process.env.RPCS3_WASM64 = "1";
 const spuPruneUnused = args.includes("--spu-prune-unused");
 // Firmware SPU modules never used by PS3 game gameplay (Blu-ray players, PS2/PSP
 // emulators, video/audio encoders, and HLE-replaced media decoders).
@@ -66,8 +70,11 @@ const spuBundler = fileURLToPath(new URL("./build-spu-aot-bundle.mjs", import.me
 const output = resolve(outputArg);
 const ppuRegions = args.includes("--no-ppu-regions") ? ["--no-regions"] : [];
 const ppuStores = args.includes("--inline-ppu-writes") ? ["--inline-writes"] : [];
-const ppuReturnDispatch = (args.includes("--return-dispatch") || process.env.RPCS3_RETURN_DISPATCH === "1")
-  ? ["--return-dispatch"] : [];
+// The web core only registers bundles built with return dispatch
+// (the worker rejects returnDispatch=false), so it is the default;
+// RPCS3_RETURN_DISPATCH=0 opts out for non-web experiments.
+const ppuReturnDispatch = process.env.RPCS3_RETURN_DISPATCH === "0" && !args.includes("--return-dispatch")
+  ? [] : ["--return-dispatch"];
 const ppuCodegenEnvironment = Object.fromEntries([
   "RPCS3_PPU_BACKEND", "RPCS3_PPU_LLVM_OPT", "RPCS3_PPU_WASM_INLINE_READS",
   "RPCS3_PPU_WASM_INLINE_WRITES", "RPCS3_PPU_WASM_TRACE_WRITE_PC",
@@ -343,6 +350,7 @@ function buildTitle(scratch) {
     const sourceHash = createHash("sha256").update(JSON.stringify({
       sha256, entries, mode, relocatable, collectSpuPrograms, compiler, compilerSize, compilerModified,
       noImportTails: process.env.RPCS3_SPU_WASM_NO_IMPORT_TAILS,
+      targetAbi: memory64 ? "wasm64-abi2" : "wasm32",
     })).digest("hex");
     const cached = join(cacheRoot, sourceHash);
     const artifacts = paths(cached, join(cached, "programs"));
@@ -641,7 +649,9 @@ function buildTitle(scratch) {
       const decoding = zlibOffset === undefined ? [] : ["--sdata", "--zlib-offset", String(zlibOffset)];
       run(compiler, ["spu-overlay", source.descriptor, "-o", overlay, raw ? "--file-range" : "--range", `${begin}:${begin + rangeSize}`,
         "--load-at", String(loadAddress), "--base-image", path, ...decoding], label);
-      buildSpuImage(overlay, entries, label);
+      // A captured local-store snapshot is relocatable: the runtime links its
+      // programs only when the live LS matches the capture's signature.
+      buildSpuImage(overlay, entries, label, Boolean(raw));
     }
   }
   const spu = images.size ? "spu/manifest.json" : null;
@@ -676,6 +686,7 @@ function buildTitle(scratch) {
       spuBundler, spuIr, join(output, "spu"), "--regions", `--jobs=${jobs}`, `--overlay-catalog=${overlayCatalog}`,
       ...(spuChain ? ["--chain"] : []),
       ...(spuStaticLib ? ["--static-lib"] : []),
+      ...(memory64 ? ["--memory64"] : []),
       ...(profileSpuEdges ? ["--profile-edges"] : []),
       ...(spuEdgeProfile || shardSpuByImage ? [`--program-catalog=${programCatalog}`] : []),
       ...(spuEdgeProfile ? [`--edge-profile=${resolve(spuEdgeProfile)}`] : []),

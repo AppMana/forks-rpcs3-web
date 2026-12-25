@@ -103,6 +103,10 @@ cache_value() { grep -E "^$1:[A-Z]+=" "${build_dir}/CMakeCache.txt" 2>/dev/null 
 # wasm SIMD128 in the runtime + emulator code, the SIMD-centric codegen lever).
 web_lto="${RPCS3_WEB_LTO:-OFF}"
 web_simd="${RPCS3_WEB_SIMD:-ON}"
+# Memory64 is unstable in current Chrome/Safari builds and cannot link the
+# wasm32 LLVM compiler module, so core builds default to wasm32. The monolithic
+# title build (build-monolithic-title.mjs) opts into memory64 itself.
+web_memory64="${RPCS3_WEB_MEMORY64:-OFF}"
 # Compose one set of codegen flags for C and CXX (thin-LTO + SIMD128 compose additively).
 compiler_opt=""
 if [[ "${web_simd}" == "ON" ]]; then
@@ -127,6 +131,7 @@ if [[ ! -f "${build_dir}/build.ninja" \
    || "$(cache_value RPCS3_WEB_PROFILE)" != "${profile_flag}" \
    || "$(cache_value RPCS3_WEB_JSPI)" != "${jspi_flag}" \
    || "$(cache_value RPCS3_WEB_LTO)" != "${web_lto}" \
+   || "$(cache_value RPCS3_WEB_MEMORY64)" != "${web_memory64}" \
    || "$(cache_value RPCS3_WEB_SIMD)" != "${web_simd}" ]]; then
   # No C++ modules here: the Ninja generator's module dependency scan (emscan-deps) fails on the
   # emdawnwebgpu port headers and would only add a pass over every source
@@ -138,6 +143,7 @@ if [[ ! -f "${build_dir}/build.ninja" \
     -DRPCS3_WEB_LLVM_DIR="${llvm_dir}" \
     -DRPCS3_WEB_FAST_LINK="${fast_link}" \
     -DRPCS3_WEB_LTO="${web_lto}" \
+    -DRPCS3_WEB_MEMORY64="${web_memory64}" \
     -DRPCS3_WEB_SIMD="${web_simd}" \
     "${opt_flags[@]}" \
     -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \

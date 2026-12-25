@@ -276,6 +276,20 @@ function summarizeReportJson(data, opts) {
       .slice(-opts.top).map(({ emuFlipId, debugWords }) => ({ flip: emuFlipId, words: debugWords }));
   }
   const gameplaySummary = !frames.length && typeof data.gameplayFlips === "number" ? data : undefined;
+  // The runner's gameplay-summary.json is the acceptance FPS: it divides by the
+  // full gameplayElapsedMs including unobserved flips. A report.json's own
+  // gameplay.fps uses only observed frame intervals and reads higher; expose
+  // both, labelled, instead of silently disagreeing.
+  const siblingSummary = (() => {
+    try {
+      const candidate = path.join(path.dirname(targetFile), "gameplay-summary.json");
+      if (path.resolve(candidate) !== path.resolve(targetFile) && fs.existsSync(candidate)) {
+        const parsed = JSON.parse(fs.readFileSync(candidate, "utf8"));
+        return typeof parsed?.fps === "number" ? parsed : undefined;
+      }
+    } catch { /* sibling is optional */ }
+    return undefined;
+  })();
   const replayMode = data.acceptance?.replayMode ?? gameplaySummary?.mode;
   const probe = replayMode === "probe";
   const checkpointDiagnostic = data.acceptance?.checkpointDiagnostic ?? gameplaySummary?.checkpointDiagnostic
@@ -534,7 +548,10 @@ function summarizeReportJson(data, opts) {
         meanUs: Object.fromEntries([...rsxPhases].map(([phase, duration]) => [phase, Math.round(duration / timedFlips)])) },
     } : {}),
     dpfMax: data.gameplay?.dpfMax ?? gameplaySummary?.dpfMax ?? maxDpf,
-    gameplayFps: probe ? null : data.gameplay?.fps ?? gameplaySummary?.fps ?? (meanMs > 0 ? Number((1000 / meanMs).toFixed(2)) : 0),
+    gameplayFps: probe ? null : siblingSummary?.fps ?? data.gameplay?.fps ?? gameplaySummary?.fps ?? (meanMs > 0 ? Number((1000 / meanMs).toFixed(2)) : 0),
+    ...(siblingSummary ? { fpsSource: "gameplay-summary.json (full elapsed, includes unobserved flips)",
+      reportGameplayFps: data.gameplay?.fps ?? (meanMs > 0 ? Number((1000 / meanMs).toFixed(2)) : undefined), summaryGameplayFlips: siblingSummary.gameplayFlips,
+      summaryUnobservedFlips: siblingSummary.msPerFrame?.unobserved } : {}),
     meanMsPerFrame: probe ? null : Number(meanMs.toFixed(2)),
     ppuInstructions: lastFrame?.ppuInstructions ?? data.ppuInstructionsTotal ?? data.workingSet?.ppuInstructions ?? data.status?.ppuInstructions,
     spuInstructions: lastFrame?.spuInstructions ?? data.spuInstructionsTotal ?? data.workingSet?.spuInstructions ?? data.status?.spuInstructions,

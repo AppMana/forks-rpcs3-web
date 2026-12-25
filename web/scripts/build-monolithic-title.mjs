@@ -15,8 +15,9 @@ const args = process.argv.slice(2);
 const opt = (name) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
 const disc = opt("disc");
 const firmware = opt("firmware");
-const outDir = opt("out");
 const name = opt("name") || "title";
+const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+const outDir = opt("out") || join(repoRoot, ".cache", "monolithic", name);
 const jobs = opt("jobs") || "16";
 const fastLink = args.includes("--fast-link");
 const lto = args.includes("--lto");
@@ -24,17 +25,16 @@ const memory64 = args.includes("--memory64");
 const noMemoryGrowth = args.includes("--no-memory-growth");
 const returnDispatch = args.includes("--return-dispatch");
 const prxLibs = opt("prx-libs") || "";
-const spuLiftCache = opt("spu-lift-cache") || join(outDir || "/tmp", "spu-lift-cache");
+const spuLiftCache = opt("spu-lift-cache") || join(outDir, "spu-lift-cache");
 const pruneUnused = !args.includes("--no-spu-prune-unused");
 
-if (!disc || !firmware || !outDir) {
-  throw new Error("usage: build-monolithic-title.mjs --disc=ISO --firmware=DEV_FLASH --out=DIR [--name=TITLE] [--spu-lift-cache=DIR] [--fast-link] [--jobs=N]");
+if (!disc || !firmware) {
+  throw new Error("usage: build-monolithic-title.mjs --disc=ISO --firmware=DEV_FLASH [--out=DIR] [--name=TITLE] [--ppu-dir=DIR] [--spu-lift-cache=DIR] [--fast-link] [--jobs=N]");
 }
 
-const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const buildRoot = resolve(outDir);
 const spuOut = join(buildRoot, "spu");
-const ppuOut = join(buildRoot, "ppu");
+const ppuOut = opt("ppu-dir") ? resolve(opt("ppu-dir")) : join(buildRoot, "ppu");
 const wasmBuildDir = join(repoRoot, `build-rpcs3-web-static-${name}`);
 mkdirSync(spuOut, { recursive: true });
 mkdirSync(ppuOut, { recursive: true });
@@ -53,6 +53,7 @@ const spuArgs = [
   `--jobs=${jobs}`,
   ...(pruneUnused ? ["--spu-prune-unused"] : []),
   ...(memory64 ? ["--memory64"] : []),
+  ...(opt("spu-overlays") ? [`--spu-overlays=${opt("spu-overlays")}`] : []),
 ];
 execFileSync(process.execPath, spuArgs, { cwd: repoRoot, stdio: "inherit" });
 
@@ -79,8 +80,19 @@ const cmakeArgs = [
   "-DCMAKE_CXX_SCAN_FOR_MODULES=OFF",
   "-DCMAKE_BUILD_TYPE=Release",
 ];
-execFileSync("emcmake", ["cmake", ...cmakeArgs], { cwd: repoRoot, stdio: "inherit" });
+// Locate Emscripten the same way build-rpcs3-core.sh does, so this script
+// works from a plain shell without a sourced emsdk environment.
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+const emsdkRoot = process.env.RPCS3_WEB_EMSDK || join(homedir(), ".cache", "emsdk-6.0.8");
+const emcmake = existsSync(join(emsdkRoot, "upstream/emscripten/emcmake"))
+  ? join(emsdkRoot, "upstream/emscripten/emcmake") : "emcmake";
+const emEnv = existsSync(join(emsdkRoot, "upstream/emscripten"))
+  ? { ...process.env, EMSDK: emsdkRoot, PATH: `${join(emsdkRoot, "upstream/emscripten")}:${join(emsdkRoot, "upstream/bin")}:${process.env.PATH}` }
+  : process.env;
+execFileSync(emcmake, ["cmake", ...cmakeArgs], { cwd: repoRoot, stdio: "inherit", env: emEnv });
 execFileSync("cmake", ["--build", wasmBuildDir, "--target", "rpcs3_web_runtime", "-j", jobs], {
   cwd: repoRoot,
   stdio: "inherit",
+  env: emEnv,
 });

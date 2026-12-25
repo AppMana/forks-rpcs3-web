@@ -90,9 +90,41 @@ namespace vm
 	std::array<u32, 0x100000> g_web_reverse_pages{};
 	// Write version per guest page (web_note_write / web_page_version_sum)
 	std::array<std::atomic<u32>, 0x100000> g_web_page_versions{};
+	std::array<std::atomic<u32>, 0x8000> g_web_version_tracked{};
 	std::array<std::atomic<u64>, web_page_rsrv_pages> g_web_page_rsrv_state{};
 	std::array<std::atomic<u64>, 1024> g_web_flat_rw_64k{};
+	std::array<std::atomic<u64>, 16384> g_web_flat_fast_write_4k{};
+#ifdef RPCS3_WEB
+	extern "C" std::array<std::atomic<u64>, 16384> __rpcs3_flat_fast_write_4k __attribute__((alias("_ZN2vm24g_web_flat_fast_write_4kE")));
+#endif
 	std::array<std::atomic<u32>, 4096> g_web_spu_waiter_addr{};
+
+	// Track the single 4 KiB page where the current PPU/SPU thread holds an
+	// active reservation (LWARX/LDARX/GETLLAR). Ensures Rank 1 page-level SPU
+	// DMA bypasses never skip 128-byte reservation updates on reserved pages.
+	void web_set_thread_rsrv_page(u32 new_raddr) noexcept
+	{
+		struct guard_t
+		{
+			u32 page = umax;
+			void set(u32 new_page) noexcept
+			{
+				if (page == new_page) [[likely]] return;
+				if (page < web_page_rsrv_pages)
+				{
+					g_web_page_rsrv_state[page].fetch_add(web_page_rsrv_epoch_inc - web_page_rsrv_waiter_inc, std::memory_order_release);
+				}
+				page = new_page;
+				if (page < web_page_rsrv_pages)
+				{
+					g_web_page_rsrv_state[page].fetch_add(web_page_rsrv_waiter_inc | web_page_rsrv_epoch_inc, std::memory_order_seq_cst);
+				}
+			}
+			~guard_t() { set(umax); }
+		};
+		static thread_local guard_t tl_guard;
+		tl_guard.set(new_raddr ? (new_raddr >> 12) : umax);
+	}
 
 	void web_update_flat_rw_64k(u32 addr, u32 size) noexcept
 	{
@@ -226,13 +258,21 @@ namespace vm
 	{
 		if (page >= 0x100000) return;
 		u8* const host_page = g_web_pages[page];
-		if (!host_page || (g_pages[page].load() & page_executable) ||
-			g_web_write_page_watches[page].load(std::memory_order_acquire) != 0)
-		{
-			__atomic_store_n(&g_web_write_pages[page], nullptr, __ATOMIC_RELEASE);
-			return;
-		}
-		__atomic_store_n(&g_web_write_pages[page], host_page, __ATOMIC_RELEASE);
+		const u32 flags = g_pages[page].load();
+		const bool watched = g_web_write_page_watches[page].load(std::memory_order_acquire) != 0;
+		const bool fast_w32 = host_page && !(flags & page_executable) && !watched;
+		__atomic_store_n(&g_web_write_pages[page], fast_w32 ? host_page : nullptr, __ATOMIC_RELEASE);
+#ifdef RPCS3_WEB_MEMORY64
+		const bool tracked = (g_web_version_tracked[page >> 5].load(std::memory_order_acquire) & (1u << (page & 31))) != 0;
+		const bool flat_ok = fast_w32 && !tracked && page < 0xe0000u && g_web_flat_guest_base
+			&& host_page == g_web_flat_guest_base + (static_cast<u64>(page) << 12);
+		const u64 bit = 1ull << (page & 63);
+		auto& word = g_web_flat_fast_write_4k[page >> 6];
+		if (flat_ok)
+			word.fetch_or(bit, std::memory_order_release);
+		else
+			word.fetch_and(~bit, std::memory_order_seq_cst);
+#endif
 	}
 
 	void web_note_write_slow(u32 addr, u32 size) noexcept
@@ -286,6 +326,23 @@ namespace vm
 		}
 	}
 
+	void web_track_page_versions(u32 addr, u32 size) noexcept
+	{
+		if (!size) return;
+		const u32 first = addr >> 12;
+		const u32 last = static_cast<u32>((static_cast<u64>(addr) + size - 1) >> 12);
+		for (u32 page = first; page <= last && page < 0x100000; page++)
+		{
+			const u32 bit = 1u << (page & 31);
+			auto& word = g_web_version_tracked[page >> 5];
+			if (!(word.load(std::memory_order_relaxed) & bit)) [[unlikely]]
+			{
+				word.fetch_or(bit, std::memory_order_release);
+				web_refresh_write_page(page);
+			}
+		}
+	}
+
 	u64 web_page_version_sum(u32 addr, u32 size) noexcept
 	{
 		if (!size) return 0;
@@ -294,6 +351,13 @@ namespace vm
 		u64 sum = 0;
 		for (u32 page = first; page <= last && page < 0x100000; page++)
 		{
+			const u32 bit = 1u << (page & 31);
+			auto& word = g_web_version_tracked[page >> 5];
+			if (!(word.load(std::memory_order_relaxed) & bit)) [[unlikely]]
+			{
+				word.fetch_or(bit, std::memory_order_release);
+				web_refresh_write_page(page);
+			}
 			sum += g_web_page_versions[page].load(std::memory_order_relaxed);
 		}
 		return sum;
@@ -351,6 +415,7 @@ namespace vm
 			}
 
 			g_web_mapped_pages--;
+			g_web_version_tracked[guest_page >> 5].fetch_and(~(1u << (guest_page & 31)), std::memory_order_relaxed);
 			g_web_page_versions[guest_page].fetch_add(1, std::memory_order_relaxed);
 			const uptr host_page_index = reinterpret_cast<uptr>(host_page) >> 12;
 
@@ -845,10 +910,20 @@ namespace vm
 			// Which may not be suitable for the code that writer_lock is used at
 			if (!(cpu->state & cpu_flag::wait))
 			{
-				// If lock is not set than it is technically fine, though a bit odd for usage
-				if (g_tls_locked)
+				// If lock is not set than it is technically fine, though a bit odd for usage.
+				// Only this thread's own registration makes it an error: pooled
+				// workers can carry a slot registered by another logical thread,
+				// which passive_lock/temporary_unlock already treat as foreign.
+				if (g_tls_locked && *g_tls_locked == cpu)
 				{
+#ifdef RPCS3_WEB
+					// Sliced web execution can resume a registered thread
+					// mid-call after check_state consumed the flag; restore
+					// it (as reservation_update does) instead of faulting.
+					cpu->state += cpu_flag::wait;
+#else
 					fmt::throw_exception("vm::writer_lock is being used without cpu_flag::wait set by the caller!\nPlease report to the developers.");
+#endif
 				}
 			}
 		}

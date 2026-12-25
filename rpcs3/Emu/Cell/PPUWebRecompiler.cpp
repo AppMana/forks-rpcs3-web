@@ -756,6 +756,8 @@ extern std::string ppu_web_jit_report()
 // ---------------------------------------------------------------------------
 extern u32 ppu_web_aot_registered(u32 addr);
 extern void ppu_web_set_page_seg0(u32 page_idx, u32 seg0);
+extern void ppu_web_clear_prx_range(u32 addr, u32 size);
+extern void ppu_web_recomp_forget_range(u32 addr, u32 size);
 
 namespace
 {
@@ -904,6 +906,13 @@ namespace
 
 	std::mutex g_ppu_web_recomp_submit_mutex;
 	ppu_web_recomp_module_request g_ppu_web_recomp_slot;
+	// Identity of the non-relocatable (exec) module whose compiled blocks are
+	// currently placed in the main address range. Exec modules in one title
+	// share that range, so address-keyed coverage cannot distinguish them:
+	// JS declares the startup bundle's module here, and an exec switch
+	// evicts the previous module's blocks before placing the new one.
+	std::string g_ppu_web_placed_exec_sha1;
+	bool g_ppu_web_boot_exec_loaded = false;
 	atomic_t<u32> g_ppu_web_auto_recomp_enabled{0};
 	atomic_t<u32> g_ppu_web_recomp_modules_done{0};
 	atomic_t<u32> g_ppu_web_recomp_shards_registered{0};
@@ -921,10 +930,17 @@ extern u32 ppu_web_auto_recomp_enabled()
 	return g_ppu_web_auto_recomp_enabled.load();
 }
 
+extern "C" void ppu_web_recomp_declare_placed_exec(const char* sha1_hex)
+{
+	std::lock_guard submit_lock(g_ppu_web_recomp_submit_mutex);
+	g_ppu_web_placed_exec_sha1 = sha1_hex ? sha1_hex : "";
+	g_ppu_web_boot_exec_loaded = false;
+}
+
 extern void ppu_web_recomp_module_sync(const ppu_module<lv2_obj>& info)
 {
 	const bool prebuilt_only = g_web_strict_aot;
-	if (!g_ppu_web_auto_recomp_enabled.load() || (prebuilt_only && !info.is_relocatable)
+	if (!g_ppu_web_auto_recomp_enabled.load()
 		|| info.segs.empty() || !info.segs[0].size || !info.segs[0].ptr)
 	{
 		return;
@@ -936,6 +952,58 @@ extern void ppu_web_recomp_module_sync(const ppu_module<lv2_obj>& info)
 		return;
 	}
 #endif
+
+	// Exec (non-relocatable) modules share the main address range, so the
+	// address coverage probe below cannot tell one exec's blocks from
+	// another's. Coverage for execs is by module identity: JS declares the
+	// startup bundle's module, and loading a different exec evicts the
+	// placed module's blocks from the new exec's ranges and routes the new
+	// module through the same request slot as any other module.
+	std::string exec_sha1_hex;
+	bool exec_switch = false;
+	if (!info.is_relocatable)
+	{
+		for (u8 byte : info.sha1) exec_sha1_hex += fmt::format("%02x", byte);
+		{
+			std::lock_guard submit_lock(g_ppu_web_recomp_submit_mutex);
+			if (!g_ppu_web_placed_exec_sha1.empty() && g_ppu_web_placed_exec_sha1 == exec_sha1_hex)
+			{
+				g_ppu_web_boot_exec_loaded = true;
+				return;
+			}
+			if (!g_ppu_web_boot_exec_loaded && prebuilt_only)
+			{
+				// The startup bundle covers the boot exec even if its manifest
+				// was produced before the exec sha1 algorithm was unified with
+				// ppu_load_exec. Record the runtime sha1 so a subsequent chained
+				// exec (e.g. EBOOT -> ICO.self) still triggers an exec switch.
+				g_ppu_web_placed_exec_sha1 = exec_sha1_hex;
+				g_ppu_web_boot_exec_loaded = true;
+				return;
+			}
+			exec_switch = g_ppu_web_boot_exec_loaded && !g_ppu_web_placed_exec_sha1.empty();
+		}
+		if (!exec_switch && prebuilt_only)
+		{
+			// No placed-module identity was declared; keep the historical
+			// assumption that the startup bundle covers the boot exec.
+			return;
+		}
+		if (exec_switch)
+		{
+			for (const auto& seg : info.segs)
+			{
+				if (seg.size)
+				{
+					ppu_web_clear_prx_range(seg.addr, seg.size);
+					ppu_web_recomp_forget_range(seg.addr, seg.size);
+				}
+			}
+			extern atomic_t<u32> g_ppu_far_jump_generation;
+			g_ppu_far_jump_generation.fetch_add(1);
+			ppu_log.notice("PPU AOT: exec switch to '%s' (sha1=%s): evicted previous exec's blocks", info.name, exec_sha1_hex);
+		}
+	}
 
 	const u32 seg0_start = info.segs[0].addr;
 	const u32 seg0_end = seg0_start + info.segs[0].size;
@@ -1022,10 +1090,14 @@ extern void ppu_web_recomp_module_sync(const ppu_module<lv2_obj>& info)
 		}
 		g_ppu_web_recomp_covered_ranges.emplace_back(seg0_start, seg0_end);
 		g_ppu_web_recomp_modules_done++;
+		if (!info.is_relocatable)
+		{
+			g_ppu_web_placed_exec_sha1 = exec_sha1_hex;
+		}
 	}
 	else if (prebuilt_only && !Emu.IsStopped())
 	{
-		fmt::throw_exception("PPU AOT fail-closed: no compatible prebuilt PRX for '%s' (sha1=%s, seg0=0x%08x)",
+		fmt::throw_exception("PPU AOT fail-closed: no compatible prebuilt module for '%s' (sha1=%s, seg0=0x%08x)",
 			desc.name, desc.sha1_hex, seg0_start);
 	}
 }

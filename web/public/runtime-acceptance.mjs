@@ -109,6 +109,23 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       if (latestFrame) frames[frames.length - 1] = latestFrame;
     };
     const flipTimings = [];
+    // Chrome's own frame clock: one rAF timestamp per presented animation
+    // frame, paired with how many engine frames had been presented by then.
+    // This is the browser's frame model (what DevTools Performance shows);
+    // no custom timing drain is involved.
+    const chromeFrames = [];
+    let chromeFrameRaf = 0;
+    if (options.frameTiming) {
+      let lastPresented = -1;
+      const tick = (timestamp) => {
+        if (presentedFrames !== lastPresented) {
+          lastPresented = presentedFrames;
+          chromeFrames.push({ t: Math.round(timestamp * 1000) / 1000, presented: presentedFrames });
+        }
+        chromeFrameRaf = requestAnimationFrame(tick);
+      };
+      chromeFrameRaf = requestAnimationFrame(tick);
+    }
     const workerErrors = [];
     let timingDrops = 0;
     let firstResult;
@@ -128,7 +145,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       if (failing) return;
       failing = true;
       clearDeadlines();
-      const snapshot = await requestWorker(worker, "stall-snapshot", "runtime-stall-snapshot", 1_000);
+      const snapshot = await requestWorker(worker, "stall-snapshot", "runtime-stall-snapshot", 10_000);
       await stopHostProfilers();
       worker.terminate();
       const error = new Error(message);
@@ -158,6 +175,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
         preserveLatestFrame();
         error.partial = { ok: false, detail: event.data.detail, logs: event.data.logs,
           frames, flipTimings, timingDrops, events: events.slice(-40), spuDmaCapture: event.data.spuDmaCapture,
+          spuFallbackReport: event.data.spuFallbackReport,
           descriptorTimeline: event.data.descriptorTimeline, descriptorLogs: event.data.descriptorLogs };
         await stopHostProfilers();
         worker.terminate();
@@ -204,7 +222,11 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       if (event.data?.type === "runtime-result" || event.data?.type === "runtime-frame") {
         const receivedAt = performance.now();
         try {
-          if (!event.data.ok) throw new Error(`${event.data.detail}; events=${JSON.stringify(events.slice(-40)).slice(0, 200_000)}`);
+          if (!event.data.ok) {
+            const failure = new Error(`${event.data.detail}; events=${JSON.stringify(events.slice(-40)).slice(0, 200_000)}`);
+            failure.rpcs3Log = event.data.rpcs3Log;
+            throw failure;
+          }
           let gpu;
           let packetFixture;
           let renderError;
@@ -353,7 +375,8 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
             worker.postMessage({ type: "spu-wasm-selftest", base64: options.spuWasmSelftestBase64 });
             spuWasmSelftest = (await requestWorker(worker, "spu-wasm-selftest-noop", "spu-wasm-selftest", 120_000))?.report;
           }
-          const result = { flipTimings, timingDrops, workerErrors, ...firstResult, ...frames.at(-1), gpu, renderError, packetFixture, events, spuMissBase64, ppuProfileBase64, spuDispatchProfile, spuWasmSelftest, frames: requestedFrames > 1 || untilDraw ? frames : undefined };
+          if (chromeFrameRaf) cancelAnimationFrame(chromeFrameRaf);
+          const result = { flipTimings, chromeFrames, timingDrops, workerErrors, ...firstResult, ...frames.at(-1), gpu, renderError, packetFixture, events, spuMissBase64, ppuProfileBase64, spuDispatchProfile, spuWasmSelftest, frames: requestedFrames > 1 || untilDraw ? frames : undefined };
           // The returned result retains detailed evidence. Duplicating thousands of
           // frame records and base64 pixels into a DOM text node creates a large
           // transient allocation precisely when a long device run finishes.
@@ -406,7 +429,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
           if (error instanceof Error) {
             preserveLatestFrame();
             error.partial ??= { ok: false, detail: error.message, frames, flipTimings, timingDrops,
-              events: events.slice(-40), workerErrors };
+              events: events.slice(-40), workerErrors, rpcs3Log: error.rpcs3Log };
           }
           await stopHostProfilers();
           worker.terminate();
@@ -458,6 +481,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       ppuAot: options.ppuAot === true,
       strictAot: options.strictAot === true,
       prxAotIndex: options.prxAotIndex,
+      ppuExecInventory: options.ppuExecInventory,
       ppuAotBundle: typeof options.ppuAotBundle === "string" ? options.ppuAotBundle : undefined,
       ppuBackend: typeof options.ppuBackend === "string" ? options.ppuBackend : undefined,
       ppuFailClosed: typeof options.ppuFailClosed === "boolean" ? options.ppuFailClosed : undefined,
@@ -468,6 +492,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       gpuMlaa: true,
       spursJobChainHle: options.spursJobChainHle,
       spursHandlerHle: options.spursHandlerHle,
+      faultGuestRanges: options.faultGuestRanges,
       spursFirmwareAot: options.spursFirmwareAot,
       fiberContextHle: options.fiberContextHle,
       spuSingleBlock: options.spuSingleBlock,

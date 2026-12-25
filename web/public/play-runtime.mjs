@@ -262,6 +262,7 @@ async function start() {
     accurateSpuDma: search.has("accurateSpuDma") ? search.get("accurateSpuDma") === "1" : undefined,
     strictAot: search.has("strictAot") ? search.get("strictAot") === "1" : undefined,
     prxAotIndex: localAotDisabled ? null : search.get("prxAotIndex") ?? undefined,
+    ppuExecInventory: localAotDisabled ? null : search.get("ppuExecInventory") ?? undefined,
     ppuBatchedDiagnostics: search.get("ppuBatchedDiagnostics") !== "0",
     spuAotBundle: localAotDisabled ? null : search.get("spuAot") ?? undefined,
     spuMlaaMode: search.get("spuMlaaMode") ?? undefined,

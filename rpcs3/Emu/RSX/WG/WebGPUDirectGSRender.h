@@ -226,6 +226,30 @@ private:
 	WGPUCommandEncoder encoder();
 	void begin_pass(const targets& targets);
 	void end_pass();
+	// Recorded draw command list (the Vulkan backend's command-buffer pattern):
+	// end() resolves state, uploads, and records compact commands; the WebGPU
+	// encoder calls happen once, in order, in replay_command_list() at submit
+	// time. Any other encoder user (clears, surface ops, flip) replays first so
+	// program order is preserved.
+	struct draw_command_record
+	{
+		u32 pass_index = 0;
+		WGPURenderPipeline pipeline = nullptr;
+		WGPUBindGroup texture_group = nullptr;
+		WGPUBindGroup group = nullptr;
+		std::array<u32, 5> offsets{};
+		bool indexed = false;
+		bool bind_cache = false;
+		u32 draw_count = 0;
+		u32 first_index = 0;
+		WGPUIndexFormat index_format = WGPUIndexFormat_Undefined;
+		u32 sx = 0, sy = 0, sw = 0, sh = 0;
+		std::array<f32, 4> blend_color{};
+		u32 blend_enabled_mask = 0;
+	};
+	std::vector<draw_command_record> m_command_list;
+	std::vector<targets> m_command_passes;
+	void replay_command_list();
 	void submit_commands();
 	void submit(bool recycle_rings = true);
 	u64 m_draws_at_submit = 0;
@@ -338,14 +362,16 @@ private:
 
 	ring_buffer m_uniform_ring;
 	ring_buffer m_stream_ring;
+	ring_buffer m_transient_ring;
 	ring_buffer m_index_ring;
 	struct stream_cache_entry
 	{
 		u64 offset = 0;
 		usz size = 0;
 		u64 page_version = 0;
-		u32 address = 0;
+		u64 stream_hash = 0;
 		u32 generation = 0;
+		u8 mutations = 0;
 	};
 	std::array<stream_cache_entry, 16384> m_stream_cache;
 	u32 m_stream_cache_generation = 1;

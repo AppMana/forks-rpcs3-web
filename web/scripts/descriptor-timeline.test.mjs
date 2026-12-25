@@ -59,6 +59,37 @@ test("detects a descriptor already overwritten at the publication sample", () =>
   assert.equal(report.firstInterveningOverwrite, null);
 });
 
+test("two-generation slot reuse: a delayed tile PUT must not overwrite the next publication", () => {
+  // The flip-3545 fault shape: one tile PUT spans both descriptor slots.
+  // Generation A completes only when its PUT lands; the PPU may publish
+  // generation B after that, and the manager GET must observe B's word.
+  const slotB = slot + 0x180;
+  const ordered = [
+    event(1, "put", 0x3f800000, "tile", slot),
+    event(2, "publish", 0xd3b930, "descriptor", slot),
+    event(3, "publish", 0xd3b930, "descriptor", slotB),
+    event(4, "get", 0xd3b930, "descriptor", slot),
+    { ...event(5, "get", 0xd3b930, "descriptor", slotB) },
+  ];
+  const orderedReport = pairDescriptorReads(ordered, options, value => value);
+  assert.equal(orderedReport.observations.overwrittenWord, 0);
+  assert.equal(orderedReport.observations.publishedWord, 2);
+  assert.equal(orderedReport.firstDivergence, null);
+
+  // If generation B is published before generation A's PUT lands, the GET
+  // observes the tile word: that ordering is the fault and must be flagged.
+  const raced = [
+    event(1, "publish", 0xd3b930, "descriptor", slot),
+    event(2, "put", 0x3f800000, "tile", slot),
+    event(3, "get", 0x3f800000, "tile", slot),
+  ];
+  const racedReport = pairDescriptorReads(raced, options, value => value);
+  assert.equal(racedReport.observations.overwrittenWord, 1);
+  assert.equal(racedReport.firstDivergence.seq, 3);
+  assert.equal(racedReport.firstInterveningOverwrite.priorPut.seq, 2);
+  assert.equal(racedReport.firstDivergence.putRelativeToPublication, "after");
+});
+
 test("reports neighboring words separately when a DMA spans both descriptor fields", () => {
   const report = pairDescriptorReads([
     event(1, "publish", 0xd3b930, undefined, slot - 0x80),

@@ -87,7 +87,8 @@ test("Safari 27.3.1 baseline: opt-in RPCS3_WEB_MEMORY64 and no relaxed-simd in W
   const vmCpp = read("rpcs3/Emu/Memory/vm.cpp");
   const policy = read("Utilities/WasmCallPolicy.h");
   assert.match(rootCmake, /option\(RPCS3_WEB_MEMORY64/, "CMake must expose RPCS3_WEB_MEMORY64 at root scope");
-  assert.match(cmake, /RPCS3_WEB_MAXIMUM_MEMORY "6442450944"/, "Memory64 must raise ceiling to 6 GiB");
+  assert.match(read("web/public/rpcs3-wasm-memory.mjs"), /WASM64_MAXIMUM_MEMORY_BYTES = 6442450944/, "Memory64 must raise ceiling to 6 GiB in the single memory config source");
+  assert.match(cmake, /RPCS3_WEB_MAXIMUM_MEMORY "\$\{RPCS3_WASM64_MAXIMUM_MEMORY\}"/, "CMake must derive the Memory64 ceiling from the single memory config source");
   assert.match(vmH, /g_web_flat_guest_base/, "vm.h must declare flat Memory64 guest base");
   assert.match(vmCpp, /__rpcs3_guest_flat_base/, "vm.cpp must alias __rpcs3_guest_flat_base");
   assert.match(policy, /isArch64Bit\(\)/, "inline_vm_reads must use flat-base fast path on wasm64");

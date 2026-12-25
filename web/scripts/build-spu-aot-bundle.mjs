@@ -153,7 +153,7 @@ const unarySwizzles = options.includes("--unary-swizzles");
 const staticLib = options.includes("--static-lib");
 const memory64 = options.includes("--memory64") || process.env.RPCS3_WASM64 === "1";
 const wasmTarget = memory64 ? "wasm64-unknown-unknown" : "wasm32-unknown-unknown";
-const directExits = options.includes("--direct-exits") || !!edgeProfilePath || (regionHandoff && baseManifest?.dispatchMarkerAbi === 1);
+const directExits = chain || staticLib || options.includes("--direct-exits") || !!edgeProfilePath || (regionHandoff && baseManifest?.dispatchMarkerAbi === 1);
 const companion = [];
 if (chain) {
   const source = fileURLToPath(new URL("../host/spu/chain.c", import.meta.url));

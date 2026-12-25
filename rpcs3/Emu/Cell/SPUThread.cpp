@@ -48,6 +48,8 @@
 #ifdef RPCS3_WEB_JSPI
 #include <emscripten.h>
 #include <unordered_set>
+#endif
+#ifdef RPCS3_WEB
 #include "Emu/RSX/WG/WebGPUHost.h"
 #endif
 
@@ -1607,6 +1609,7 @@ static u64 spu_web_dma_watch_address()
 	return g_ppu_web_watch_address.load();
 }
 extern atomic_t<u64> g_ppu_web_watch_access_sequence;
+namespace vm { void web_set_thread_rsrv_page(u32 new_raddr) noexcept; }
 
 struct spu_web_reservation_waiter
 {
@@ -2126,10 +2129,10 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 	const bool notify_waiters = !IsGet && size > 512;
 	const u32 trace_us = Profile && spu ? g_spu_web_reservation_trace_us.load(std::memory_order_relaxed) : 0;
 
-	// Rank 1: Two-level per-4 KiB page-epoch / active-reservation bypass for hot 1 GiB range.
-	// On unreserved pages (active_ll_or_waiter == 0):
-	//   GET: 1 acquire load/page + 1 fence + 1 bulk memcpy + 1 re-verify load/page (up to 16 pages / 64 KiB)
-	//   PUT: 1 fetch_add(1) + bulk memcpy + 1 fetch_add(EPOCH_INC - 1) + 1 web_note_write_page per page
+	// Sound Rank 1: Two-level per-4 KiB page-epoch / active-reservation bypass.
+	// Safe because every active GETLLAR, LWARX, LDARX, sleeping SPU waiter,
+	// RSX write watch, and executable code page forces fallback to 128-byte
+	// vm::reservation_acquire locking.
 	if constexpr (!CaptureTransition)
 	{
 		if (!watch_descriptor && !trace_us && size && ea < (vm::web_page_rsrv_pages << 12))
@@ -2142,7 +2145,8 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 				if constexpr (IsGet)
 				{
 					const u64 e0 = page_state.load(std::memory_order_acquire);
-					if ((e0 & (vm::web_page_rsrv_waiter_mask | vm::web_page_rsrv_writer_mask)) == 0) [[likely]]
+					if ((e0 & (vm::web_page_rsrv_waiter_mask | vm::web_page_rsrv_writer_mask)) == 0
+						&& vm::g_web_write_page_watches[first_page].load(std::memory_order_acquire) == 0) [[likely]]
 					{
 						std::memcpy(destination, source, size);
 						std::atomic_thread_fence(std::memory_order_acquire);
@@ -2156,11 +2160,11 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 				{
 					const u64 prev = page_state.fetch_add(1, std::memory_order_acq_rel);
 					if ((prev & vm::web_page_rsrv_waiter_mask) == 0
-						&& vm::g_web_write_page_watches[first_page].load(std::memory_order_acquire) == 0) [[likely]]
+						&& vm::g_web_write_page_watches[first_page].load(std::memory_order_acquire) == 0
+						&& !(vm::g_pages[first_page].load() & (1u << 2))) [[likely]]
 					{
 						std::memcpy(destination, source, size);
 						page_state.fetch_add(vm::web_page_rsrv_epoch_inc - 1, std::memory_order_release);
-						// Fused note_put_t epilogue: bump RSX page version once per page.
 						vm::web_note_write_page(first_page);
 						return 0;
 					}
@@ -2178,8 +2182,10 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 						bool all_unreserved = true;
 						for (u32 i = 0; i < page_count; ++i)
 						{
-							const u64 e0 = vm::g_web_page_rsrv_state[first_page + i].load(std::memory_order_acquire);
-							if (e0 & (vm::web_page_rsrv_waiter_mask | vm::web_page_rsrv_writer_mask))
+							const u32 p = first_page + i;
+							const u64 e0 = vm::g_web_page_rsrv_state[p].load(std::memory_order_acquire);
+							if ((e0 & (vm::web_page_rsrv_waiter_mask | vm::web_page_rsrv_writer_mask))
+								|| vm::g_web_write_page_watches[p].load(std::memory_order_acquire) != 0)
 							{
 								all_unreserved = false;
 								break;
@@ -2215,7 +2221,8 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 						auto& page_state = vm::g_web_page_rsrv_state[page];
 						const u64 prev = page_state.fetch_add(1, std::memory_order_acq_rel);
 						if ((prev & vm::web_page_rsrv_waiter_mask) != 0
-							|| vm::g_web_write_page_watches[page].load(std::memory_order_acquire) != 0) [[unlikely]]
+							|| vm::g_web_write_page_watches[page].load(std::memory_order_acquire) != 0
+							|| (vm::g_pages[page].load() & (1u << 2))) [[unlikely]]
 						{
 							page_state.fetch_sub(1, std::memory_order_release);
 							break;
@@ -2236,6 +2243,7 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 			}
 		}
 	}
+
 	const auto copy_line = [&]<u32 FixedSize>(u32 partial_size = 0)
 	{
 		const u32 chunk = FixedSize ? FixedSize : partial_size;
@@ -4109,22 +4117,12 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 		u32 blocks = 0;
 		u32 reason = umax;
 	} last_dispatch;
-#ifdef RPCS3_WEB_JSPI
-	// GPU-eligible kernels write only GPRs and the PC. Keep that result provisional
-	// until the current local-store image passes a prebuilt Wasm continuation's verifier.
-	std::array<v128, 128> wgsl_input;
-	u32 wgsl_entry = 0;
-	u32 pending_wgsl = umax;
-	bool retry_wasm = false;
+	// Capture/watch state is used by dispatch code outside the JSPI-only block
+	// below, so it must be declared in both configurations.
 	const auto capture_mode = g_spu_web_capture_mode.load();
 	const bool capture_live = capture_mode == spu_web_capture_mode::live;
 	const bool capture_entry = capture_mode == spu_web_capture_mode::entry;
 	const bool capture_call = capture_mode == spu_web_capture_mode::call;
-	const auto mlaa_mode = g_spu_web_mlaa_mode.load();
-	const bool mlaa_compact_verify = mlaa_mode == spu_web_mlaa_mode::verify || mlaa_mode == spu_web_mlaa_mode::verify_compact;
-	const bool mlaa_compact_enabled = mlaa_compact_verify || mlaa_mode == spu_web_mlaa_mode::hle ||
-		mlaa_mode == spu_web_mlaa_mode::hle_without_transpose || mlaa_mode == spu_web_mlaa_mode::hle_compact;
-	const bool mlaa_compact_only = mlaa_mode == spu_web_mlaa_mode::hle_compact || mlaa_mode == spu_web_mlaa_mode::verify_compact;
 	const bool capture_ls_write = capture_mode == spu_web_capture_mode::ls_write;
 	const u32 watched_address = capture_live || capture_entry || capture_call || capture_ls_write ? +g_spu_web_watch_ls_address : umax;
 	const u32 watched_word = capture_live || capture_entry || capture_ls_write ? +g_spu_web_capture_dma_opcode : umax;
@@ -4133,6 +4131,18 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 	bool watch_armed = false;
 	u32 previous_word = 0;
 	u32 watch_dma_cursor = s_spu_web_dma_history_cursor;
+#ifdef RPCS3_WEB_JSPI
+	// GPU-eligible kernels write only GPRs and the PC. Keep that result provisional
+	// until the current local-store image passes a prebuilt Wasm continuation's verifier.
+	std::array<v128, 128> wgsl_input;
+	u32 wgsl_entry = 0;
+	u32 pending_wgsl = umax;
+	bool retry_wasm = false;
+	const auto mlaa_mode = g_spu_web_mlaa_mode.load();
+	const bool mlaa_compact_verify = mlaa_mode == spu_web_mlaa_mode::verify || mlaa_mode == spu_web_mlaa_mode::verify_compact;
+	const bool mlaa_compact_enabled = mlaa_compact_verify || mlaa_mode == spu_web_mlaa_mode::hle ||
+		mlaa_mode == spu_web_mlaa_mode::hle_without_transpose || mlaa_mode == spu_web_mlaa_mode::hle_compact;
+	const bool mlaa_compact_only = mlaa_mode == spu_web_mlaa_mode::hle_compact || mlaa_mode == spu_web_mlaa_mode::verify_compact;
 	const auto check_watched_instruction = [&](const char* phase, u32 entry)
 	{
 		if (!watch_instruction || (capture_ls_write && g_spu_web_capture_dma_state.load() == 2))
@@ -4392,7 +4402,7 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 						chain.table_end = span.end;
 #endif
 						chain.target = index;
-						chain.budget = web_slice_enabled ? std::min<u32>(1024, 65536 - web_slice_iterations) : 1024;
+						chain.budget = web_slice_enabled ? std::min<u32>(1024, 65536 - web_slice_iterations) : 16384;
 						u32 chain_runner = span.runner;
 #ifdef RPCS3_WEB_JSPI
 						if (span.wgsl_runner && ((mlaa_mode != spu_web_mlaa_mode::disabled && !rpcs3_web_gpu_mlaa_active()) || !g_spu_web_wgsl_entries.empty()))
@@ -6728,7 +6738,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 						dsts[i] = dst;
 					}
 					// Coalesce contiguous elements targeting the same unreserved 4 KiB page
-					// so a 6-element PUTL pays 1 fetch_add pair + 1 note_write_page per page instead of 6.
+					// (sound: active GETLLAR/LWARX/LDARX/waiters/watches/exec pages fall back).
 					u32 i = 0;
 					while (i < fetch_size)
 					{
@@ -6747,7 +6757,8 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 							auto& page_state = vm::g_web_page_rsrv_state[page];
 							const u64 prev = page_state.fetch_add(1, std::memory_order_acq_rel);
 							if ((prev & vm::web_page_rsrv_waiter_mask) == 0
-								&& vm::g_web_write_page_watches[page].load(std::memory_order_acquire) == 0) [[likely]]
+								&& vm::g_web_write_page_watches[page].load(std::memory_order_acquire) == 0
+								&& !(vm::g_pages[page].load() & (1u << 2))) [[likely]]
 							{
 								for (u32 k = i; k < end; ++k)
 								{
@@ -6763,6 +6774,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 						}
 						const u32 lsa = arg_lsa + i * stride + (ea0 & 0xf);
 						spu_web_copy_dma<false>(this, ea0, lsa, dsts[i], ls + lsa, element_size);
+						vm::note_write(ea0, element_size);
 						++i;
 					}
 					return true;
@@ -6808,9 +6820,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 					const bool accurate = g_cfg.core.spu_accurate_dma.get();
 					std::array<const u8*, fetch_size> sources;
 					std::array<u32, fetch_size> offsets;
-					std::array<u32, fetch_size> unique_pages{};
-					std::array<u64, fetch_size> unique_epochs{};
-					u32 unique_count = 0;
+					std::array<u64, fetch_size> stamps{};
 					bool can_single_fence = accurate;
 					for (u32 i = 0; i < fetch_size; ++i)
 					{
@@ -6820,32 +6830,13 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 						sources[i] = spu_web_dma_contiguous_ptr(ea, static_cast<u16>(element_size));
 						if (!sources[i]) return false;
 						offsets[i] = ea & 0xf;
-						if (can_single_fence && ea < (vm::web_page_rsrv_pages << 12) && ((ea >> 12) == ((ea + element_size - 1) >> 12)))
+						if (can_single_fence && ea < rsx::constants::local_mem_base && ((ea >> 7) == ((ea + element_size - 1) >> 7)))
 						{
-							const u32 page = ea >> 12;
-							bool seen = false;
-							for (u32 u = 0; u < unique_count; ++u)
-							{
-								if (unique_pages[u] == page)
-								{
-									seen = true;
-									break;
-								}
-							}
-							if (!seen)
-							{
-								const u64 e0 = vm::g_web_page_rsrv_state[page].load(std::memory_order_acquire);
-								if (e0 & (vm::web_page_rsrv_waiter_mask | vm::web_page_rsrv_writer_mask))
-								{
-									can_single_fence = false;
-								}
-								else
-								{
-									unique_pages[unique_count] = page;
-									unique_epochs[unique_count] = e0;
-									++unique_count;
-								}
-							}
+							const u64 s = vm::reservation_acquire(ea).load();
+							if (s & vm::rsrv_lock_mask)
+								can_single_fence = false;
+							else
+								stamps[i] = s;
 						}
 						else
 						{
@@ -6858,9 +6849,9 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 							std::memcpy(ls + arg_lsa + i * stride + offsets[i], sources[i], element_size);
 						std::atomic_thread_fence(std::memory_order_acquire);
 						bool all_ok = true;
-						for (u32 u = 0; u < unique_count; ++u)
+						for (u32 i = 0; i < fetch_size; ++i)
 						{
-							if (vm::g_web_page_rsrv_state[unique_pages[u]].load(std::memory_order_acquire) != unique_epochs[u])
+							if (vm::reservation_acquire(items[i].ea).load() != stamps[i])
 							{
 								all_ok = false;
 								break;
@@ -7312,10 +7303,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 			spu_web_note_ls_boundary(lsa, size);
 #endif
 			spu_web_copy_dma<false>(this, addr, lsa, host_ptr, ls + lsa, size);
-			if (addr >= (vm::web_page_rsrv_pages << 12))
-			{
-				vm::note_write(addr, size);
-			}
+			vm::note_write(addr, size);
 			spu_web_trace_dma_watch(this, addr, lsa, size, ls + lsa, false,
 				/*record_history=*/true, /*descriptors_recorded=*/true);
 			arg_lsa += utils::align<u32>(size, 16);
@@ -7980,6 +7968,13 @@ void spu_thread::do_putlluc(const spu_mfc_cmd& args)
 	perf_meter<"PUTLLUC"_u64> perf0;
 
 	const u32 addr = args.eal & -128;
+#ifdef RPCS3_WEB
+	// Ensure Sound Rank 1 DMA GETs observe unconditional PUTLLUC writes.
+	if ((addr >> 12) < vm::web_page_rsrv_pages)
+	{
+		vm::g_web_page_rsrv_state[addr >> 12].fetch_add(vm::web_page_rsrv_epoch_inc, std::memory_order_release);
+	}
+#endif
 
 	if (raddr && addr == raddr && g_cfg.core.spu_accurate_reservations)
 	{
@@ -8890,6 +8885,9 @@ bool spu_thread::process_mfc_cmd()
 		getllar_busy_waiting_switch = umax;
 
 		u64 ntime = 0;
+#ifdef RPCS3_WEB
+		vm::web_set_thread_rsrv_page(addr);
+#endif
 		rsx::reservation_lock rsx_lock(addr, 128);
 
 		for (u64 i = 0; i != umax; [&]()

@@ -1,4 +1,5 @@
 import { dylinkInfo } from "../public/wasm-dylink.mjs";
+import { wasmMaximumMemoryPages } from "../public/rpcs3-wasm-memory.mjs";
 import { tableEntriesAreLocal } from "./wasm-table-ownership.mjs";
 // Lower a directory of RPCS3 wasm32 PPU IR parts (RPCS3_PPU_WASM_AOT_IR=1 dumps,
 // one .wasm.ll per module part) into a bundle the runtime loads through
@@ -81,7 +82,7 @@ if (ebootSources.length) {
 // threads, which already do it lazily. Indices are relative to the part's element base, which only
 // the runtime knows.
 async function extractBlocks(compiled) {
-  const memory = new WebAssembly.Memory({ initial: 512, maximum: 32768, shared: true });
+  const memory = new WebAssembly.Memory({ initial: 512, maximum: wasmMaximumMemoryPages(false), shared: true });
   const table = new WebAssembly.Table({ initial: Math.max(1 << 16, dylinkInfo(compiled).tableSize), element: "anyfunc" });
   const memoryBase = 1 << 16;
   const env = {

@@ -128,10 +128,13 @@ Module["rpcs3PopulateSpuAot"] = (load) => {
   rpcs3ReserveAotTable(table, load);
   let placed = 0;
   for (const part of load.parts) {
+    const isM64 = rpcs3IsMemory64();
+    const ptrType = isM64 ? "i64" : "i32";
+    const toPtr = (v) => (isM64 ? BigInt(v) : (v >>> 0));
     const env = {
       memory: wasmMemory,
-      __memory_base: new WebAssembly.Global({ value: "i32", mutable: false }, part.memoryBase),
-      __table_base: new WebAssembly.Global({ value: "i32", mutable: false }, part.elemBase),
+      __memory_base: new WebAssembly.Global({ value: ptrType, mutable: false }, toPtr(part.memoryBase)),
+      __table_base: new WebAssembly.Global({ value: ptrType, mutable: false }, toPtr(part.elemBase)),
     };
     if (part.importsTable) env.__indirect_function_table = table;
     for (const imported of WebAssembly.Module.imports(part.module)) {
@@ -241,10 +244,13 @@ function rpcs3InstantiateSpuHot(module) {
 // registry reserved (spu_web_llvm_register); the stack pointer is this worker's own.
 const rpcs3SpuPatchpointPattern = /^__spu-0x[0-9a-f]+-.+-(?:pp|chunkpp)-/i;
 function rpcs3InstantiateSpuSide(module, elemBase, memoryBase, importsTable, table) {
+  const isM64 = rpcs3IsMemory64();
+  const ptrType = isM64 ? "i64" : "i32";
+  const toPtr = (v) => (isM64 ? BigInt(v) : (v >>> 0));
   const env = {
     memory: wasmMemory,
-    __memory_base: new WebAssembly.Global({ value: "i32", mutable: false }, memoryBase),
-    __table_base: new WebAssembly.Global({ value: "i32", mutable: false }, elemBase),
+    __memory_base: new WebAssembly.Global({ value: ptrType, mutable: false }, toPtr(memoryBase)),
+    __table_base: new WebAssembly.Global({ value: ptrType, mutable: false }, toPtr(elemBase)),
   };
   if (importsTable) env.__indirect_function_table = table;
   for (const imported of WebAssembly.Module.imports(module)) {
@@ -306,6 +312,8 @@ const rpcs3PpuHotBindings = Object.freeze({
   __hle_bridge: "rpcs3_web_ppu_direct_hle_bridge",
   __hle_call_fnid: "rpcs3_web_ppu_direct_hle_fnid",
   __get_tb: "rpcs3_web_ppu_direct_get_tb",
+  __read_maybe_mmio32: "rpcs3_web_vm_mmio_read32",
+  __write_maybe_mmio32: "rpcs3_web_vm_mmio_write32",
   __lwarx: "rpcs3_web_ppu_direct_lwarx", __lwarx_at: "rpcs3_web_ppu_direct_lwarx_at",
   __ldarx: "rpcs3_web_ppu_direct_ldarx", __ldarx_at: "rpcs3_web_ppu_direct_ldarx_at",
   __stwcx: "rpcs3_web_ppu_direct_stwcx",
@@ -345,6 +353,12 @@ function rpcs3InstantiatePpuSide(module, elemBase, memoryBase, importsTable, tab
       const address = wasmExports["rpcs3_web_guest_flat_base_address"]?.();
       if (!address) throw new Error("PPU module requires __rpcs3_guest_flat_base from the runtime");
       guestPages.__rpcs3_guest_flat_base = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(address));
+      continue;
+    }
+    if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_flat_fast_write_4k") {
+      const address = wasmExports["rpcs3_web_flat_fast_write_4k_address"]?.();
+      if (!address) throw new Error("PPU module requires __rpcs3_flat_fast_write_4k from the runtime");
+      guestPages.__rpcs3_flat_fast_write_4k = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(address));
       continue;
     }
     if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_store_metadata") {
@@ -387,7 +401,7 @@ function rpcs3InstantiatePpuSide(module, elemBase, memoryBase, importsTable, tab
       continue;
     }
     if (imported.kind !== "function") throw new Error(`unsupported PPU side-module import ${imported.kind} ${imported.name}`);
-    const target = rpcs3PpuHotBindings[imported.name] ?? (imported.name.startsWith("rpcs3_web_vm_") ? imported.name : undefined);
+    const target = rpcs3PpuHotBindings[imported.name] ?? ((imported.name.startsWith("rpcs3_web_vm_") || imported.name.startsWith("rpcs3_direct_hle_")) ? imported.name : undefined);
     if (target && typeof wasmExports[target] === "function") {
       env[imported.name] = wasmExports[target];
       continue;
@@ -576,6 +590,7 @@ Module["rpcs3PrepareGpu"] = (canvas, flagAddress, capture, presentationYield = "
       worker.postMessage({ rpcs3PrepareGpu: { canvas, capture, presentationYield, bindGroupCache } }, canvas.headless ? [] : [canvas]);
     } else if (data.rpcs3GpuReady) {
       clearTimeout(deadline);
+      worker.__rpcs3GpuDevice = true;
       Module["__rpcs3GpuWorker"] = worker;
       Module["__rpcs3RsxSpawnFlag"] = flagAddress >>> 0;
       resolve(data.rpcs3GpuReady);
@@ -615,13 +630,13 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
   const takeRoleWorker = (role, aotKey) => {
     const unused = PThread.unusedWorkers;
     for (let i = 0; i < unused.length; i++) {
-      if (unused[i].__rpcs3Role === role) {
+      if (unused[i].__rpcs3Role === role && !unused[i].__rpcs3GpuDevice) {
         const [worker] = unused.splice(i, 1);
         return worker;
       }
     }
     for (let i = unused.length - 1; i >= 0; i--) {
-      if (!unused[i].__rpcs3Role) {
+      if (!unused[i].__rpcs3Role && !unused[i].__rpcs3GpuDevice) {
         const [worker] = unused.splice(i, 1);
         worker.__rpcs3Role = role;
         PThread.__rpcs3AotSenders?.[aotKey]?.(worker);
@@ -640,11 +655,20 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
     if (flag && Module["HEAPU8"]) {
       const words = new Uint32Array(Module["HEAPU8"].buffer);
       const base = flag >>> 2;
-      const gpuWorker = Module["__rpcs3GpuWorker"];
-      if (gpuWorker && Atomics.load(words, base) !== 0) {
-        Atomics.store(words, base, 0);
-        Module["__rpcs3GpuWorker"] = undefined;
-        return gpuWorker;
+      if (Atomics.load(words, base) !== 0) {
+        // The prepared GPU worker must host every RSX thread, including the
+        // ones from later in-process boots (a game chaining into a second
+        // executable). It returns to the idle pool when its RSX thread
+        // exits, so find it again instead of treating it as spent.
+        let gpuWorker = Module["__rpcs3GpuWorker"];
+        if (gpuWorker && PThread.runningWorkers?.includes(gpuWorker)) gpuWorker = undefined;
+        gpuWorker ??= PThread.unusedWorkers.find((worker) => worker.__rpcs3GpuDevice);
+        if (gpuWorker) {
+          Atomics.store(words, base, 0);
+          const index = PThread.unusedWorkers.indexOf(gpuWorker);
+          if (index >= 0) PThread.unusedWorkers.splice(index, 1);
+          return gpuWorker;
+        }
       }
       if (PThread.__rpcs3RoleScoped) {
         if (Atomics.load(words, base + 1) > 0) {
@@ -660,13 +684,23 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
     if (PThread.__rpcs3RoleScoped) {
       const unused = PThread.unusedWorkers;
       for (let i = unused.length - 1; i >= 0; i--) {
-        if (!unused[i].__rpcs3Role) {
+        if (!unused[i].__rpcs3Role && !unused[i].__rpcs3GpuDevice) {
           const [worker] = unused.splice(i, 1);
           return worker;
         }
       }
     }
-    return originalGetNewWorker();
+    // Keep the GPU device worker out of general circulation: only the RSX
+    // spawn path above may take it, or emscripten_webgpu_get_device throws
+    // on a worker that was never prepared.
+    const unused = PThread.unusedWorkers;
+    const heldIndex = unused.findIndex((worker) => worker.__rpcs3GpuDevice);
+    const held = heldIndex >= 0 ? unused.splice(heldIndex, 1)[0] : null;
+    try {
+      return originalGetNewWorker();
+    } finally {
+      if (held) unused.push(held);
+    }
   };
 };
 

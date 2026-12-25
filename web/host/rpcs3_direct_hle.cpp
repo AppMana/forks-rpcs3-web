@@ -211,4 +211,8 @@ extern "C"
 	u32 wait_spu_inbox(uintptr_t thread, u32 channel) { return rpcs3_web_spu_direct_wait_inbox(thread, channel); }
 	u64 get_timebased_time() { return rpcs3_web_spu_direct_get_tb(); }
 #endif
+	extern u32 rpcs3_web_vm_mmio_read32(uintptr_t base, u32 addr);
+	extern void rpcs3_web_vm_mmio_write32(uintptr_t base, u32 addr, u32 value);
+	u32 __read_maybe_mmio32(uintptr_t base, u32 addr) { return rpcs3_web_vm_mmio_read32(base, addr); }
+	void __write_maybe_mmio32(uintptr_t base, u32 addr, u32 value) { rpcs3_web_vm_mmio_write32(base, addr, value); }
 }

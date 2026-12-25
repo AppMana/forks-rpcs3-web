@@ -1,4 +1,5 @@
 import { dylinkInfo } from "../public/wasm-dylink.mjs";
+import { wasmMaximumMemoryPages } from "../public/rpcs3-wasm-memory.mjs";
 import { tableEntriesAreLocal } from "./wasm-table-ownership.mjs";
 // A bundle that registers only part of what its module carries, so the runtime PPU tier still has
 // blocks to compile while bundle blocks are running. A full bundle hides the interaction between
@@ -20,7 +21,7 @@ if (!input || !output) {
 const stride = Math.max(1, Number(strideArgument) || 2);
 const compiled = await WebAssembly.compile(readFileSync(input));
 // The same stand-in environment the bundle builder reads block tables through (build-ppu-aot-bundle.mjs)
-const memory = new WebAssembly.Memory({ initial: 512, maximum: 32768, shared: true });
+const memory = new WebAssembly.Memory({ initial: 512, maximum: wasmMaximumMemoryPages(false), shared: true });
 const table = new WebAssembly.Table({ initial: Math.max(1 << 16, dylinkInfo(compiled).tableSize), element: "anyfunc" });
 const memoryBase = 1 << 16;
 const env = {

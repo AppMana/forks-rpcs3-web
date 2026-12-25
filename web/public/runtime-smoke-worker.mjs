@@ -1,4 +1,5 @@
 import { PacketKind, copyFrontPacket, discardFrontPacket, packetSummary } from "./rpcs3-webgpu-packet.mjs";
+import { wasmMaximumMemoryPages } from "./rpcs3-wasm-memory.mjs";
 // RPCS3 surface store effects carried by packets discarded without rendering; the next rendered frame applies them first
 let carriedSurfaceOps = [];
 import { createPpuDispatcher } from "./rpcs3-ppu-dispatcher.mjs";
@@ -21,6 +22,7 @@ let traceDelayPc = 0;
 let watchAddress = 0;
 let watchSpuDmaAddress = 0;
 let watchSpuDmaLs;
+let faultGuestRanges = [];
 let descriptorTraceEnabled = false;
 let collectDescriptorHistory = false;
 let descriptorHistoryFloor = 0;
@@ -137,6 +139,21 @@ function readSpuDmaCapture() {
   };
 }
 
+// Exact guest-memory slices at a fault, read straight out of the Wasm heap
+// page by page (unmapped pages come back zeroed).
+function readGuestFaultDump() {
+  if (!faultGuestRanges.length || !module?._rpcs3_web_debug_guest_ptr) return undefined;
+  const heap = module.HEAPU8;
+  return faultGuestRanges.map(([address, size]) => {
+    const bytes = new Uint8Array(size);
+    for (let offset = 0; offset < size; offset += 0x1000) {
+      const ptr = Number(module._rpcs3_web_debug_guest_ptr(address + offset));
+      if (ptr) bytes.set(heap.subarray(ptr, ptr + Math.min(0x1000, size - offset)), offset);
+    }
+    return { address, bytes };
+  });
+}
+
 function readDescriptorEvents() {
   if (!descriptorTraceEnabled || !module?._rpcs3_web_spu_dispatch_profile_report) return undefined;
   return JSON.parse(module.ccall("rpcs3_web_spu_dispatch_profile_report", "string", [], [])).descriptorTimeline;
@@ -165,7 +182,9 @@ function recordLog(line) {
       return !collectDescriptorHistory || Number(/\bseq=(\d+)\b/.exec(line)?.[1]) > descriptorHistoryFloor;
     }) : undefined;
     scope.postMessage({ type: "runtime-fatal", detail: text, logs: logs.slice(-30), descriptorLogs,
-      descriptorTimeline: collectDescriptorHistory ? [...descriptorHistory.values()] : undefined, spuDmaCapture: readSpuDmaCapture() });
+      descriptorTimeline: collectDescriptorHistory ? [...descriptorHistory.values()] : undefined, spuDmaCapture: readSpuDmaCapture(),
+      spuFallbackReport: spuFallbackHistogram && module?._rpcs3_web_spu_aot_fallback_report
+        ? module.ccall("rpcs3_web_spu_aot_fallback_report", "string", ["number"], [48]) : undefined });
   }
   const marker = text.indexOf("RPCS3-DISPATCH/1 ");
   if (marker >= 0) {
@@ -663,7 +682,12 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
   if (!frameOk) {
     try {
       module?.ccall("rpcs3_web_sync_logs", null, [], []);
-      failRpcs3Log = module.FS.readFile("/opfs/cache/rpcs3/RPCS3.log", { encoding: "utf8" }).slice(-4000);
+      const fullLog = module.FS.readFile("/opfs/cache/rpcs3/RPCS3.log", { encoding: "utf8" });
+      // The log file persists across runs in OPFS; keep only this run's decisive
+      // lines (errors, boot, thread and stop events) instead of the shutdown tail.
+      const decisive = fullLog.split(/\r?\n/).filter((line) =>
+        /·[EF] |BootGame|Stopping emulator|fatal|Failed|failed|invalid|Invalid|PPU|SPU|EBOOT|ELF|SPRX|Thread|RSX|SYS:/.test(line));
+      failRpcs3Log = decisive.slice(-160).join("\n").slice(-16000);
     } catch {}
   }
   scope.postMessage({
@@ -845,6 +869,7 @@ scope.addEventListener("message", async (event) => {
       }
       const stopStartedAt = performance.now();
       const spuDmaCapture = readSpuDmaCapture();
+      const guestFaultDump = spuDmaCapture ? readGuestFaultDump() : undefined;
       const mlaaCaptureAddress = Number(module?._rpcs3_web_mlaa_capture_address?.() ?? 0);
       const mlaaFramebufferCapture = mlaaCaptureAddress
         ? module.HEAPU8.slice(mlaaCaptureAddress, mlaaCaptureAddress + 2 * 1280 * 720 * 4) : undefined;
@@ -941,6 +966,7 @@ scope.addEventListener("message", async (event) => {
         savestateFlip: stoppedGuestFlip || undefined,
         padDelivery,
         spuDmaCapture,
+        guestFaultDump,
         descriptorTimeline,
         stateProbe,
         mlaaFramebufferCapture,
@@ -1075,7 +1101,7 @@ scope.addEventListener("message", async (event) => {
       // A smaller shared-memory ceiling reduces WebKit's up-front reservation. Explicit
       // benchmark option only: lowering the ceiling can make a large title run out of memory.
       ...(event.data.memoryMaximumMiB ? { wasmMemory: new WebAssembly.Memory({
-        initial: 8192, maximum: Math.max(8192, Math.min(32768, Math.floor(event.data.memoryMaximumMiB * 16))), shared: true,
+        initial: 8192, maximum: Math.max(8192, Math.min(wasmMaximumMemoryPages(false), Math.floor(event.data.memoryMaximumMiB * 16))), shared: true,
       }) } : {}),
       // Emscripten workers started up front; RPCS3's homebrew boot uses 7-8
       // threads and commercial titles like LBP2 reach ~69 threads. Pre-warming
@@ -1328,6 +1354,9 @@ scope.addEventListener("message", async (event) => {
       throw new Error("This core does not support the SPURS scheduler handler HLE");
     }
     module._rpcs3_web_set_spurs_handler_hle?.(event.data.spursHandlerHle ? 1 : 0);
+    faultGuestRanges = Array.isArray(event.data.faultGuestRanges)
+      ? event.data.faultGuestRanges.filter(([a, s]) => Number.isInteger(a) && Number.isInteger(s) && a >= 0 && s > 0 && s <= 0x100000)
+      : [];
     if (event.data.fiberContextHle === false && !module._rpcs3_web_set_fiber_context_hle) {
       throw new Error("The core does not support the Cell Fiber context control");
     }
@@ -1366,9 +1395,23 @@ scope.addEventListener("message", async (event) => {
     // loop yields to this worker, so accepting a trace update here can race
     // PPU initialization and leave a thread branching through address zero.
     inputScheduleReady = false;
-    autoRecomp = !strictAot && event.data.autoRecomp !== false && event.data.ppuAot !== true;
-    const linkPrebuiltPrx = strictAot && typeof event.data.prxAotIndex === "string";
-    const ppuBackend = strictAot || event.data.ppuBackend === "aot" || event.data.ppuAot === true ? "aot" : "jit";
+    // The delivered LLVM compiler stack is wasm32: it cannot instantiate
+    // against a memory64 main module (LinkError: cannot import i64 memory
+    // as i32). On memory64, AOT misses fall back to the SPU interpreter in
+    // the dispatcher instead of JIT compilation.
+    const mainMemory64 = module._rpcs3_web_is_memory64
+      ? module.ccall("rpcs3_web_is_memory64", "number", [], []) !== 0
+      : false;
+    if (mainMemory64 && !strictAot) {
+      const line = "memory64 core: LLVM JIT unavailable (wasm32 compiler), using AOT + interpreter fallback";
+      recordLog(line); console.log(line);
+    }
+    autoRecomp = !mainMemory64 && !strictAot && event.data.autoRecomp !== false && event.data.ppuAot !== true;
+    // Prebuilt firmware modules are wasm64 in the m64 index, so they can link
+    // on memory64 even without strict AOT; without them the boot firmware
+    // would fall back to interpreted PPU execution and crawl.
+    const linkPrebuiltPrx = (strictAot || mainMemory64) && typeof event.data.prxAotIndex === "string";
+    const ppuBackend = mainMemory64 || strictAot || event.data.ppuBackend === "aot" || event.data.ppuAot === true ? "aot" : "jit";
     if (strictAot && (!suspendingCore || (!hasStaticPpu && typeof event.data.ppuAotBundle !== "string") || (!hasStaticSpu && typeof event.data.spuAotBundle !== "string"))) {
       throw new Error("Strict AOT requires JSPI and prebuilt PPU and SPU bundles");
     }
@@ -1382,7 +1425,23 @@ scope.addEventListener("message", async (event) => {
     const ppuSemanticsVersion = module._rpcs3_web_ppu_codegen_semantics_version
       ? module.ccall("rpcs3_web_ppu_codegen_semantics_version", "number", [], []) >>> 0
       : 0;
-    const expectedPpuPolicy = {
+    // The relocatable prebuilt firmware index declares the codegen policy its
+    // modules were built with; that policy is authoritative when linking them.
+    let prebuiltCodegen = null;
+    if (linkPrebuiltPrx) {
+      try {
+        const resp = await fetch(new URL(event.data.prxAotIndex, scope.location.href).href);
+        if (resp.ok) prebuiltCodegen = (await resp.json())?.codegen ?? null;
+      } catch {}
+    }
+    const expectedPpuPolicy = prebuiltCodegen ? {
+      semanticsVersion: ppuSemanticsVersion,
+      returnDispatch: prebuiltCodegen.returnDispatch === true,
+      inlineReads: prebuiltCodegen.inlineReads === true,
+      inlineWrites: prebuiltCodegen.inlineWrites === true,
+      ...(prebuiltCodegen.inlineWrites === true ? { inlineStoreAbi: prebuiltCodegen.inlineStoreAbi ?? 1 } : {}),
+      wasmRegions: prebuiltCodegen.wasmRegions === true,
+    } : {
       semanticsVersion: ppuSemanticsVersion,
       ...(event.data.ppuReturnDispatch === true ? { returnDispatch: true } : {}),
       inlineReads: strictAot || (autoRecomp ? event.data.ppuInlineReads !== false : event.data.ppuInlineReads === true),
@@ -1424,6 +1483,11 @@ scope.addEventListener("message", async (event) => {
         expectedPolicy: expectedPpuPolicy,
         log: (line) => { recordLog(line); console.log(line); },
       });
+      // Declare which exec module the startup bundle placed so a later exec
+      // load is not mistaken for the placed module's own blocks.
+      if (ppuAotTable?.sha1 && module._rpcs3_web_ppu_aot_declare_exec_module) {
+        module.ccall("rpcs3_web_ppu_aot_declare_exec_module", null, ["string"], [ppuAotTable.sha1]);
+      }
     }
     if (!reuse) {
       if (strictAot && ((!hasStaticPpu && !ppuAotTable) || (!hasStaticSpu && !spuAotTable))) {
@@ -1456,14 +1520,12 @@ scope.addEventListener("message", async (event) => {
         }
         module.ccall("rpcs3_web_ppu_llvm_set_enabled", null, ["number"], [1]);
       }
-      if ((autoRecomp || linkPrebuiltPrx) && module._rpcs3_web_recomp_set_enabled) {
-        module.ccall("rpcs3_web_recomp_set_enabled", null, ["number"], [1]);
-      }
       if (spuDecoder === "llvm" || ppuJit || autoRecomp || linkPrebuiltPrx) {
         const defaultWorkers = autoRecomp
           ? Math.max(2, Math.min(16, Math.floor((Number(scope.navigator?.hardwareConcurrency) || 8) / 2)))
           : 2;
         const { createLlvmCompilerPool } = await import("./rpcs3-spu-llvm.mjs");
+        try {
         spuLlvmPool = await createLlvmCompilerPool({
           module,
           memory: mainMemory ?? module.wasmMemory,
@@ -1479,13 +1541,36 @@ scope.addEventListener("message", async (event) => {
           prebuiltOnly: linkPrebuiltPrx,
           onPrebuiltError: (detail) => scope.postMessage({ type: "runtime-fatal", detail, logs: logs.slice(-30) }),
           firmwareWasmIndexUrl: linkPrebuiltPrx ? new URL(event.data.prxAotIndex, scope.location.href).href : undefined,
+          titleInventoryUrl: typeof event.data.ppuExecInventory === "string"
+            ? new URL(event.data.ppuExecInventory, scope.location.href).href : undefined,
           ppuReturnDispatch: expectedPpuPolicy.returnDispatch,
           ppuInlineReads: expectedPpuPolicy.inlineReads,
           ppuInlineWrites: expectedPpuPolicy.inlineWrites,
           spuPortableCalls: event.data.spuPortableCalls === true,
           wasmRegions: expectedPpuPolicy.wasmRegions,
         });
-        if (spuDecoder === "llvm") module.ccall("rpcs3_web_spu_llvm_set_enabled", null, ["number"], [1]);
+        } catch (error) {
+          // Prebuilt firmware linking is the only firmware path in this mode;
+          // degrading silently boots with no firmware and freezes the guest.
+          if (linkPrebuiltPrx) {
+            const detail = `Prebuilt firmware pool failed: ${error?.message ?? error}`;
+            recordLog(detail); console.log(detail);
+            scope.postMessage({ type: "runtime-fatal", detail, logs: logs.slice(-30) });
+            throw error;
+          }
+          // The LLVM compiler stack is a wasm32 module; against a memory64
+          // main module it cannot instantiate. Degrade to AOT + interpreter
+          // fallback instead of failing the whole runtime at link time.
+          spuLlvmPool = null;
+          const line = `LLVM JIT unavailable, continuing without it: ${error?.message ?? error}`;
+          recordLog(line); console.log(line);
+        }
+        if (spuLlvmPool) {
+          if ((autoRecomp || linkPrebuiltPrx) && module._rpcs3_web_recomp_set_enabled) {
+            module.ccall("rpcs3_web_recomp_set_enabled", null, ["number"], [1]);
+          }
+          if (spuDecoder === "llvm") module.ccall("rpcs3_web_spu_llvm_set_enabled", null, ["number"], [1]);
+        }
       }
     }
     if (aotWasm) module.ccall("rpcs3_web_set_ppu_aot_handoff", null, ["number"], [1]);

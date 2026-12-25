@@ -1,3 +1,4 @@
+#include <bit>
 #include <cmath>
 #ifdef RPCS3_WEB_MALLOC_MIMALLOC
 #include <emscripten/heap.h>
@@ -53,6 +54,8 @@ void initialize_timebased_time(u64 timebased_init, bool reset = false);
 #include "util/serialization.hpp"
 #include "util/logs.hpp"
 #include "util/video_source.h"
+
+LOG_CHANNEL(vm_log, "VM");
 
 #include <emscripten.h>
 #include <emscripten/threading.h>
@@ -1171,8 +1174,63 @@ extern "C"
 		return read_guest_raw<u16>(addr);
 	}
 
+	// Raw SPU problem state is MMIO, not memory: the guest PPU enqueues MFC
+	// proxy commands and polls status through these registers, which the
+	// desktop routes through spu_thread::read_reg/write_reg (see
+	// ppu_read_mmio_aware_u32). The problem-state pages are never backed in
+	// the web page table, so guest accesses land in this fallback; the LS
+	// range below them stays on the normal mapped path. Values cross the
+	// boundary in the same byte order read_guest_raw returns for mapped
+	// memory, so register values are byte-swapped in each direction.
+	bool read_raw_spu_problem_state(u32 addr, u32& value)
+	{
+		if (addr < RAW_SPU_BASE_ADDR ||
+			(addr - RAW_SPU_BASE_ADDR) % RAW_SPU_OFFSET < RAW_SPU_PROB_OFFSET)
+			return false;
+		const auto thread = idm::get_unlocked<named_thread<spu_thread>>(
+			spu_thread::find_raw_spu((addr - RAW_SPU_BASE_ADDR) / RAW_SPU_OFFSET));
+		if (!thread)
+			return false;
+		u32 reg = 0;
+		if (!thread->read_reg(addr, reg))
+			return false;
+		value = std::byteswap(reg);
+		return true;
+	}
+
+	bool write_raw_spu_problem_state(u32 addr, u32 value)
+	{
+		if (addr < RAW_SPU_BASE_ADDR ||
+			(addr - RAW_SPU_BASE_ADDR) % RAW_SPU_OFFSET < RAW_SPU_PROB_OFFSET)
+			return false;
+		const auto thread = idm::get_unlocked<named_thread<spu_thread>>(
+			spu_thread::find_raw_spu((addr - RAW_SPU_BASE_ADDR) / RAW_SPU_OFFSET));
+		if (!thread)
+			return false;
+		return thread->write_reg(addr, std::byteswap(value));
+	}
+
+	// MMIO entry points for AOT functions the translator flagged as potential
+	// raw SPU problem-state accesses (desktop: ppu_read/write_mmio_aware_u32).
+	// Same byte-order convention as the raw helpers below.
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_vm_mmio_read32(uptr /*base*/, u32 addr)
+	{
+		if (u32 value; read_raw_spu_problem_state(addr, value))
+			return value;
+		return read_guest_raw<u32>(addr);
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_mmio_write32(uptr /*base*/, u32 addr, u32 value)
+	{
+		if (write_raw_spu_problem_state(addr, value))
+			return;
+		write_guest_raw(addr, value);
+	}
+
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_vm_read32_raw(u32 addr)
 	{
+		if (u32 value; read_raw_spu_problem_state(addr, value))
+			return value;
 		return read_guest_raw<u32>(addr);
 	}
 
@@ -1201,6 +1259,8 @@ extern "C"
 
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write32_raw(u32 addr, u32 value)
 	{
+		if (write_raw_spu_problem_state(addr, value))
+			return;
 		write_guest_raw(addr, value);
 	}
 
@@ -1795,6 +1855,14 @@ extern "C"
 		ppu_web_jit_set_capacity(entries);
 	}
 
+	// JS declares which exec module the startup AOT bundle placed, so a later
+	// exec load can be told apart from the placed module's blocks.
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_aot_declare_exec_module(const char* sha1_hex)
+	{
+		extern void ppu_web_recomp_declare_placed_exec(const char* sha1_hex);
+		ppu_web_recomp_declare_placed_exec(sha1_hex);
+	}
+
 	EMSCRIPTEN_KEEPALIVE s32 rpcs3_web_ppu_llvm_poll()
 	{
 		return ppu_web_jit_poll();
@@ -2094,6 +2162,15 @@ extern "C"
 	{
 #ifdef RPCS3_WEB_MEMORY64
 		return reinterpret_cast<uintptr_t>(&vm::g_web_flat_guest_base);
+#else
+		return 0;
+#endif
+	}
+
+	EMSCRIPTEN_KEEPALIVE uintptr_t rpcs3_web_flat_fast_write_4k_address()
+	{
+#ifdef RPCS3_WEB_MEMORY64
+		return reinterpret_cast<uintptr_t>(vm::g_web_flat_fast_write_4k.data());
 #else
 		return 0;
 #endif
@@ -2769,6 +2846,14 @@ extern "C"
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_debug_read32(u32 addr)
 	{
 		return vm::check_addr<4>(addr) ? static_cast<u32>(vm::read32(addr)) : 0u;
+	}
+
+	// Host pointer (Wasm heap offset) of a mapped guest address, or 0. Lets the
+	// harness slice exact guest memory out of the heap at a fault instead of
+	// reconstructing state from logs.
+	EMSCRIPTEN_KEEPALIVE uptr rpcs3_web_debug_guest_ptr(u32 addr)
+	{
+		return vm::check_addr(addr) ? reinterpret_cast<uptr>(vm::base(addr)) : 0u;
 	}
 
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_pad(u32 digital1, u32 digital2, u32 left_x, u32 left_y, u32 right_x, u32 right_y)

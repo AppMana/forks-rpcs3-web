@@ -93,6 +93,13 @@ namespace vm
 	// path bumps the version of the pages it touches; consumers that cache guest contents
 	// (the RSX texture cache) compare the versions of their pages instead of trapping writes.
 	extern std::array<std::atomic<u32>, 0x100000> g_web_page_versions;
+	// Pages whose write versions a consumer actually reads (RSX texture, shader and
+	// vertex-stream caches). Consumers set these bits before reading
+	// web_page_version_sum; write paths bump the version only for tracked pages, so
+	// the common guest store pays a read-mostly bitmap load instead of an atomic
+	// RMW on a version line shared by every writer thread.
+	extern std::array<std::atomic<u32>, 0x8000> g_web_version_tracked;
+	void web_track_page_versions(u32 addr, u32 size) noexcept;
 	// Two-level per-4 KiB page-epoch / active-reservation bypass table covering the hot
 	// 512 MiB guest range (0x00000000..0x20000000). Bit layout:
 	//   [63:24] epoch (40 bits)
@@ -108,6 +115,11 @@ namespace vm
 	// 1 bit per 64 KiB block across 4 GiB (0x10000 blocks / 64 = 1024 words).
 	// Bit is 1 iff all 16 4 KiB pages are mapped contiguously RW at g_web_flat_guest_base + (p << 12).
 	extern std::array<std::atomic<u64>, 1024> g_web_flat_rw_64k;
+	// 128 KiB L2-resident 1-bit-per-4 KiB-page fast-write bitmap for Memory64
+	// flat inline PPU stores. Bit p is 1 iff page p is mapped RW in the flat
+	// guest arena, non-executable, untracked by RSX caches, non-MMIO, and has
+	// zero active SPU/RSX write watches.
+	extern std::array<std::atomic<u64>, 16384> g_web_flat_fast_write_4k;
 	void web_update_flat_rw_64k(u32 addr, u32 size) noexcept;
 	extern std::array<std::atomic<u32>, 4096> g_web_spu_waiter_addr;
 	// Exact active-waiter table alongside the 4096-slot hash filter so unrelated
@@ -135,7 +147,10 @@ namespace vm
 	{
 		if (page < 0x100000) [[likely]]
 		{
-			g_web_page_versions[page].fetch_add(1, std::memory_order_relaxed);
+			if (g_web_version_tracked[page >> 5].load(std::memory_order_relaxed) & (1u << (page & 31))) [[unlikely]]
+			{
+				g_web_page_versions[page].fetch_add(1, std::memory_order_relaxed);
+			}
 		}
 	}
 	inline void web_note_write_addr(u32 addr, u32 size = 1, bool notify_waiters = true) noexcept
@@ -148,7 +163,7 @@ namespace vm
 			ppu_web_code_invalidate(addr, size);
 		}
 #endif
-		g_web_page_versions[page].fetch_add(1, std::memory_order_relaxed);
+		web_note_write_page(page);
 		if (!notify_waiters)
 		{
 			return;

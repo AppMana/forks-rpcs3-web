@@ -71,6 +71,12 @@ extern "C"
 		setenv("RPCS3_SPU_WASM_NO_IMPORT_TAILS", enabled ? "1" : "0", 1);
 	}
 
+	// No PPU JIT slots are produced by this module's own thread loops
+	u32 rpcs3_web_ppu_hot_count()
+	{
+		return 0;
+	}
+
 	// The thread loops that ask for these never run here
 	int rpcs3_web_ppu_aot_worker_ready()
 	{

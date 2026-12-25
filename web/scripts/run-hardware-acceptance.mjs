@@ -263,23 +263,33 @@ const runOptions = {
   ppuAotBundle: env.RPCS3_NO_PPU_AOT === "1" ? null : env.RPCS3_PPU_AOT_BUNDLE || undefined,
   strictAot: env.RPCS3_STRICT_AOT === undefined ? undefined : env.RPCS3_STRICT_AOT === "1",
   prxAotIndex: env.RPCS3_PRX_AOT_INDEX,
+  ppuExecInventory: env.RPCS3_PPU_EXEC_INVENTORY,
   ppuBackend: process.env.RPCS3_PPU_BACKEND || undefined,
   ppuFailClosed: process.env.RPCS3_PPU_FAIL_CLOSED === undefined ? undefined : process.env.RPCS3_PPU_FAIL_CLOSED === "1",
   ppuReturnDispatch: env.RPCS3_PPU_RETURN_DISPATCH === undefined ? undefined : env.RPCS3_PPU_RETURN_DISPATCH === "1",
-  ppuInlineWrites: env.RPCS3_PPU_INLINE_WRITES === undefined ? undefined : env.RPCS3_PPU_INLINE_WRITES === "1",
+  ppuInlineWrites: env.RPCS3_PPU_INLINE_WRITES === undefined ? true : env.RPCS3_PPU_INLINE_WRITES === "1",
+  ppuInlineReads: env.RPCS3_PPU_INLINE_READS === undefined ? undefined : env.RPCS3_PPU_INLINE_READS === "1",
+  wasmRegions: env.RPCS3_PPU_WASM_REGIONS === undefined ? undefined : env.RPCS3_PPU_WASM_REGIONS === "1",
   autoRecomp: env.RPCS3_AUTO_RECOMP === undefined ? undefined : env.RPCS3_AUTO_RECOMP === "1",
   spuAotBundle: process.env.RPCS3_SPU_AOT_BUNDLE || undefined,
   spuWgsl: env.RPCS3_SPU_WGSL === "1",
-  spuMlaaMode: env.RPCS3_SPU_MLAA_MODE,
+  spuMlaaMode: env.RPCS3_SPU_MLAA_MODE || "hle",
   gpuMlaa: true,
   spursJobChainHle: env.RPCS3_SPURS_JOB_CHAIN_HLE === "0" ? false : undefined,
+  // Opt-in until its job-completion signalling is fixed: with it on, cold
+  // LBP2 loses an SPU job wakeup (stall ~flip 4697 / bogus DMA ~flip 3511).
   spursHandlerHle: env.RPCS3_SPURS_HANDLER_HLE === "1",
+  // Guest ranges (ADDR:SIZE,...) dumped verbatim from the Wasm heap when an
+  // SPU fault capture exists, e.g. RPCS3_FAULT_GUEST_DUMP=0x135d0000:0x2000.
+  faultGuestRanges: env.RPCS3_FAULT_GUEST_DUMP
+    ? env.RPCS3_FAULT_GUEST_DUMP.split(",").map((pair) => pair.split(":").map(Number))
+    : undefined,
   spursFirmwareAot: env.RPCS3_SPURS_FIRMWARE_AOT === "1",
   fiberContextHle: env.RPCS3_FIBER_CONTEXT_HLE === "0" ? false : undefined,
   spuSingleBlock: env.RPCS3_SPU_SINGLE_BLOCK === "1",
   spuAotRegions: env.RPCS3_SPU_AOT_REGIONS !== "0",
   spuDispatchCache: env.RPCS3_SPU_DISPATCH_CACHE !== "0",
-  spuExecutionSlices: env.RPCS3_SPU_EXECUTION_SLICES !== "0",
+  spuExecutionSlices: env.RPCS3_SPU_EXECUTION_SLICES === "1",
   spuWgslMinPrefix: env.RPCS3_SPU_WGSL_MIN_PREFIX === undefined ? undefined : Number(env.RPCS3_SPU_WGSL_MIN_PREFIX),
   frameTiming: ["waits", "readback"].includes(env.RPCS3_FRAME_TIMING)
     ? env.RPCS3_FRAME_TIMING : env.RPCS3_FRAME_TIMING === "1",
@@ -699,6 +709,9 @@ try {
     const capturePath = auxiliaryCapture ? path.join(dir, `${name}-unexpected${ext}`) : spuDmaCapturePath;
     await writeFile(capturePath, bytes, { flag: "wx" });
     if (gprs) await writeFile(`${capturePath}.gpr`, gprs, { flag: "wx" });
+    for (const range of result.shutdown?.guestFaultDump ?? []) {
+      await writeFile(`${capturePath}.guest-${range.address.toString(16)}.bin`, range.bytes, { flag: "wx" });
+    }
     const origin = captureSpuFault ? `local store at SPU fault${ea ? ` (DMA address 0x${ea.toString(16)})` : ""}` :
       auxiliaryCapture ? `auxiliary SPU snapshot${ea ? ` (DMA address 0x${ea.toString(16)})` : ""}` :
       ea ? `DMA source 0x${ea.toString(16)}` : "live local store";

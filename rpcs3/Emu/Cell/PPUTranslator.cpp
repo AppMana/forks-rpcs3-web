@@ -1338,6 +1338,36 @@ Value* PPUTranslator::ReadMemory(Value* addr, Type* type, bool is_be, u32 align)
 	if (m_wasm_aot)
 	{
 		const auto guest_addr = Trunc(addr, GetType<u32>());
+		Value* mmio_value = nullptr;
+		// Raw SPU problem state is MMIO, not memory: its pages are never
+		// backed in the web page table, so an inline or fallback flat read
+		// would return scratch data forever. Mirror the desktop path and
+		// route accesses in functions matching the MMIO patterns through
+		// the host, which dispatches to spu_thread::read_reg.
+		if (size == 32 && m_may_be_mmio)
+		{
+			struct instructions_to_test
+			{
+				be_t<u32> insts[128];
+			};
+
+			m_may_be_mmio = false;
+
+			if (auto ptr = m_info.get_ptr<instructions_to_test>(std::max<u32>(m_info.segs[0].addr, (m_reloc ? m_reloc->addr : 0) + utils::sub_saturate<u32>(::narrow<u32>(m_addr), sizeof(instructions_to_test) / 2))))
+			{
+				if (ppu_test_address_may_be_mmio(std::span(ptr->insts)))
+				{
+					m_may_be_mmio = true;
+				}
+			}
+
+			if (m_may_be_mmio)
+			{
+				// Fall through to the common tail below so the value gets
+				// the same byte-order treatment as a fallback read.
+				mmio_value = Call(GetType<u32>(), "__read_maybe_mmio32", m_base, guest_addr);
+			}
+		}
 		const auto slow_read = [&]() -> Value*
 		{
 			Value* value;
@@ -1356,8 +1386,8 @@ Value* PPUTranslator::ReadMemory(Value* addr, Type* type, bool is_be, u32 align)
 			}
 			return value;
 		};
-		Value* value;
-		if (m_wasm_inline_reads)
+		Value* value = mmio_value;
+		if (!value && m_wasm_inline_reads)
 		{
 			// The loader binds this explicit data import to vm::g_web_pages. Keeping
 			// translation here removes a cross-instance helper call for mapped reads.
@@ -1385,7 +1415,7 @@ Value* PPUTranslator::ReadMemory(Value* addr, Type* type, bool is_be, u32 align)
 			result->addIncoming(slow, slow_block);
 			value = result;
 		}
-		else
+		else if (!value)
 		{
 			value = slow_read();
 		}
@@ -1474,6 +1504,31 @@ void PPUTranslator::WriteMemory(Value* addr, Value* value, bool is_be, u32 align
 		}
 
 		const auto guest_addr = Trunc(addr, GetType<u32>());
+		// See ReadMemory: route potential raw SPU problem-state writes
+		// through the host instead of the flat page path.
+		if (size == 32 && m_may_be_mmio)
+		{
+			struct instructions_to_test
+			{
+				be_t<u32> insts[128];
+			};
+
+			m_may_be_mmio = false;
+
+			if (auto ptr = m_info.get_ptr<instructions_to_test>(std::max<u32>(m_info.segs[0].addr, (m_reloc ? m_reloc->addr : 0) + utils::sub_saturate<u32>(::narrow<u32>(m_addr), sizeof(instructions_to_test) / 2))))
+			{
+				if (ppu_test_address_may_be_mmio(std::span(ptr->insts)))
+				{
+					m_may_be_mmio = true;
+				}
+			}
+
+			if (m_may_be_mmio)
+			{
+				Call(GetType<void>(), "__write_maybe_mmio32", m_base, guest_addr, bitcast(value, GetType<u32>()));
+				return;
+			}
+		}
 		const auto slow_write = [&]()
 		{
 			static const bool trace_writes = std::getenv("RPCS3_PPU_WASM_TRACE_WRITE_PC") != nullptr;

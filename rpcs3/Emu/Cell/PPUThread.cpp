@@ -231,9 +231,11 @@ extern bool ppu_web_jit_compile_sync(u32 addr);
 extern u32 ppu_web_codegen_fail_closed();
 extern atomic_t<bool> g_web_strict_aot;
 extern std::optional<u32> ppu_web_find_forced_import_hle(u32 faddr, u32 fnid, u32 export_opd, bool& fixed, bool& allow_transfer, bool& uses_spurs);
+extern u32 ppu_web_find_import_export(u32 faddr, u32 fnid);
 extern void sys_initialize_tls(ppu_thread&, u64, u32, u32, u32);
 extern std::string ppu_web_describe_import(u32 stub, u32 descriptor);
 extern u32 ppu_web_auto_recomp_enabled();
+namespace vm { void web_set_thread_rsrv_page(u32 new_raddr) noexcept; }
 #endif
 extern void ppu_finalize(const ppu_module<lv2_obj>& info, bool force_mem_release = false);
 extern bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only = false, u64 file_size = 0);
@@ -2391,6 +2393,26 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 				hle_hook = funcs[*index];
 				op = vm::_ptr<u32>(exec_pc);
 				opcode = *op;
+			}
+		}
+		if (!hle_hook && hle_base && fnid && is_faddr && (!exec_pc || (exec_pc & 0x80000000)))
+		{
+			// The import linked before its provider (chained executables
+			// link in a different order), so the descriptor chain yields a
+			// far-jump encoding instead of a code address. Resolve by NID
+			// now that the provider has linked.
+			if (const u32 export_addr = ppu_web_find_import_export(faddr, fnid))
+			{
+				if (export_addr >= hle_base && (export_addr - hle_base) / 8 < funcs.size())
+				{
+					exec_pc = export_addr + 4;
+				}
+				else if (vm::check_addr(export_addr + 4, vm::page_readable))
+				{
+					live_opd = export_addr;
+					exec_pc = vm::read32(export_addr);
+					lle_r2 = vm::read32(export_addr + 4);
+				}
 			}
 		}
 
@@ -4678,10 +4700,16 @@ void ppu_thread::exec_task()
 			{
 				const auto op = vm::_ptr<u32>(web_instruction_pc);
 				const u32 opcode = *op;
-				ppu_web_record_dispatch_state(*this, 5, web_instruction_pc, web_instruction_pc, 0);
-				ppu_web_record_boundary(*this, ppu_web_boundary_kind::hook_enter, web_instruction_pc);
+				if (web_record_compiled_history) [[unlikely]]
+				{
+					ppu_web_record_dispatch_state(*this, 5, web_instruction_pc, web_instruction_pc, 0);
+					ppu_web_record_boundary(*this, ppu_web_boundary_kind::hook_enter, web_instruction_pc);
+				}
 				hook(*this, {opcode}, op, &ppu_ret);
-				ppu_web_record_boundary(*this, ppu_web_boundary_kind::hook_return, web_instruction_pc, 0, 0, 0, web_instruction_pc, cia);
+				if (web_record_compiled_history) [[unlikely]]
+				{
+					ppu_web_record_boundary(*this, ppu_web_boundary_kind::hook_return, web_instruction_pc, 0, 0, 0, web_instruction_pc, cia);
+				}
 				if (!web_reported_zero_pc && cia == 0 && web_instruction_pc != 0) [[unlikely]]
 				{
 					web_reported_zero_pc = true;
@@ -4881,10 +4909,16 @@ void ppu_thread::exec_task()
 							{
 								const auto op = vm::_ptr<u32>(web_instruction_pc);
 								const u32 opcode = *op;
-								ppu_web_record_dispatch_state(*this, 5, web_instruction_pc, web_instruction_pc, 0);
-								ppu_web_record_boundary(*this, ppu_web_boundary_kind::hook_enter, web_instruction_pc);
+								if (web_record_compiled_history) [[unlikely]]
+								{
+									ppu_web_record_dispatch_state(*this, 5, web_instruction_pc, web_instruction_pc, 0);
+									ppu_web_record_boundary(*this, ppu_web_boundary_kind::hook_enter, web_instruction_pc);
+								}
 								next_hook(*this, {opcode}, op, &ppu_ret);
-								ppu_web_record_boundary(*this, ppu_web_boundary_kind::hook_return, web_instruction_pc, 0, 0, 0, web_instruction_pc, cia);
+								if (web_record_compiled_history) [[unlikely]]
+								{
+									ppu_web_record_boundary(*this, ppu_web_boundary_kind::hook_return, web_instruction_pc, 0, 0, 0, web_instruction_pc, cia);
+								}
 								web_counters.hle_entry();
 								continue;
 							}
@@ -5775,6 +5809,9 @@ static T ppu_load_acquire_reservation(ppu_thread& ppu, u32 addr, u32 source_pc =
 	}
 
 	// Always load aligned 64-bit value
+#ifdef RPCS3_WEB
+	vm::web_set_thread_rsrv_page(addr);
+#endif
 	auto& data = vm::_ref<const atomic_be_t<u64>>(addr & -8);
 	const u64 size_off = (sizeof(T) * 8) & 63;
 	const u64 data_off = (addr & 7) * 8;

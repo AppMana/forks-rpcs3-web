@@ -1,3 +1,4 @@
+import { wasmMaximumMemoryBytes } from "../public/rpcs3-wasm-memory.mjs";
 import { execFile, execFileSync } from "node:child_process";
 import { accessSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
@@ -146,7 +147,7 @@ try {
       "--import-memory",
       "--shared-memory",
       pic ? undefined : "--initial-memory=16777216",
-      "--max-memory=2147483648",
+      `--max-memory=${wasmMaximumMemoryBytes(false)}`,
       pic ? undefined : "--global-base=12582912",
       "--allow-undefined",
       exportAll ? "--export-all" : undefined,

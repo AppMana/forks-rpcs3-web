@@ -86,32 +86,6 @@ namespace ps3recomp
 			return out;
 		}
 
-		std::string compute_sha1_hex(const ModuleDescriptor& desc)
-		{
-			sha1_context ctx;
-			sha1_starts(&ctx);
-			const uint32_t base_be = desc.prx_base_addr;
-			sha1_update(&ctx, reinterpret_cast<const uchar*>(&base_be), sizeof(base_be));
-			for (const auto& seg : desc.segments)
-			{
-				sha1_update(&ctx, reinterpret_cast<const uchar*>(&seg.vaddr), sizeof(seg.vaddr));
-				sha1_update(&ctx, reinterpret_cast<const uchar*>(&seg.memsz), sizeof(seg.memsz));
-				const size_t hash_len = std::min<size_t>(seg.filesz, seg.data.size());
-				if (hash_len)
-				{
-					sha1_update(&ctx, seg.data.data(), hash_len);
-				}
-			}
-			uchar digest[20]{};
-			sha1_finish(&ctx, digest);
-			char hex[41]{};
-			for (int i = 0; i < 20; ++i)
-			{
-				std::snprintf(hex + i * 2, 3, "%02x", digest[i]);
-			}
-			return std::string(hex, 40);
-		}
-
 		// Scan executable segments for 8-word .sceStub.text trampolines to map faddr -> stub_pc
 		// even if *faddr was already patched by RPCS3's runtime loader!
 		std::unordered_map<uint32_t, uint32_t> scan_stub_trampolines_by_faddr(const ModuleDescriptor& desc)
@@ -755,10 +729,11 @@ namespace ps3recomp
 		}
 
 		scan_embedded_spu_elfs(out);
-		if (out.is_prx)
 		{
-			// Match ppu_load_prx using the original big-endian headers and
-			// file bytes before relocations or HLE import patches.
+			// Match the loader's module hash (ppu_load_prx / ppu_load_exec)
+			// using the original big-endian headers and file bytes before
+			// relocations or HLE import patches. One identity for every
+			// module kind: the runtime looks modules up by this sha1.
 			sha1_context hash;
 			sha1_starts(&hash);
 			for (size_t i = 0; i < phdrs.size(); ++i)
@@ -776,10 +751,6 @@ namespace ps3recomp
 			u8 digest[20]{};
 			sha1_finish(&hash, digest);
 			for (u8 byte : digest) out.sha1_hex += fmt::format("%02x", byte);
-		}
-		else
-		{
-			out.sha1_hex = compute_sha1_hex(out);
 		}
 		return true;
 	}

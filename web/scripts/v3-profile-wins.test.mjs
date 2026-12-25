@@ -21,12 +21,13 @@ test("Flip-3378 fix: exec_task_slice syncs PPU hot table when count grows", () =
   assert.match(fnBlock, /(?:table\.length|len)\s*>=\s*limit/, "rpcs3ReserveHotRegion must re-grow when limit increases");
 });
 
-test("Win #1: do_list_transfer drops redundant unconditional vm::note_write after spu_web_copy_dma<false>", () => {
+test("Win #1: do_list_transfer notifies writers unconditionally after spu_web_copy_dma<false>", () => {
   const spu = read("rpcs3/Emu/Cell/SPUThread.cpp");
   const putlIdx = spu.indexOf("spu_web_copy_dma<false>(this, addr, lsa, host_ptr, ls + lsa, size);");
   assert.ok(putlIdx >= 0, "MFC_PUTL copy_dma call not found");
-  const putlBlock = spu.slice(putlIdx, putlIdx + 240);
-  assert.match(putlBlock, /web_page_rsrv_pages/, "vm::note_write after spu_web_copy_dma<false> must be guarded by web_page_rsrv_pages");
+  const putlBlock = spu.slice(putlIdx, putlIdx + 160);
+  assert.doesNotMatch(putlBlock, /web_page_rsrv_pages/, "vm::note_write after spu_web_copy_dma<false> must not be skipped for < 1 GiB");
+  assert.match(putlBlock, /vm::note_write\(addr, size\)/, "do_list_transfer must call vm::note_write after PUTL");
 });
 
 test("Win #3: SPU chain skips wgsl_runner when GPU MLAA handles MLAA and no WGSL entries exist", () => {
@@ -50,23 +51,20 @@ test("Win #6: ppu_web_direct_hle_fnid uses relaxed atomic loads for diagnostic f
   assert.match(line, /memory_order_relaxed|__ATOMIC_RELAXED/, "trace_details should use relaxed atomic loads");
 });
 
-test("Win #1/#4/#5: page-coalesced PUTL/GETL, multi-page Rank 1, and single-fence do_putllc", () => {
+test("Win #1/#4/#5: reservation-sound batched PUTL/GETL and single-fence do_putllc", () => {
   const spu = read("rpcs3/Emu/Cell/SPUThread.cpp");
 
   const putlIdx = spu.indexOf("const auto web_batch_put =");
   assert.ok(putlIdx >= 0, "web_batch_put not found");
-  const putlBlock = spu.slice(putlIdx, putlIdx + 2000);
-  assert.match(putlBlock, /g_web_page_rsrv_state\[page\]/, "web_batch_put must coalesce same-page PUTL elements");
+  const putlBlock = spu.slice(putlIdx, putlIdx + 2600);
+  assert.match(putlBlock, /g_web_page_rsrv_state\[page\]/, "web_batch_put must coalesce unreserved same-page PUTL elements");
+  assert.match(putlBlock, /vm::note_write\(ea0, element_size\)/, "web_batch_put fallback must notify waiters/RSX via vm::note_write");
 
   const getlIdx = spu.indexOf("const auto web_batch_get_fixed =");
   assert.ok(getlIdx >= 0, "web_batch_get_fixed not found");
   const getlBlock = spu.slice(getlIdx, getlIdx + 2500);
-  assert.match(getlBlock, /unique_pages/, "web_batch_get_fixed must deduplicate 4 KiB page epochs");
-
-  const rank1Idx = spu.indexOf("else if (last_page < vm::web_page_rsrv_pages)");
-  assert.ok(rank1Idx >= 0, "multi-page Rank 1 branch not found");
-  const rank1Block = spu.slice(rank1Idx, rank1Idx + 1800);
-  assert.match(rank1Block, /page_count <= 16/, "multi-page Rank 1 GET must support up to 16 pages");
+  assert.doesNotMatch(getlBlock, /g_web_page_rsrv_state/, "web_batch_get_fixed must not bypass 128-byte reservations");
+  assert.match(getlBlock, /vm::reservation_acquire\(ea\)\.load\(\)/, "web_batch_get_fixed must verify 128-byte reservation stamps");
 
   const putllcIdx = spu.indexOf("Single SEQ_CST fence orders all Pass 2 CASes");
   assert.ok(putllcIdx >= 0, "do_putllc single-fence optimization not found");

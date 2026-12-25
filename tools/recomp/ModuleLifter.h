@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace llvm
@@ -101,6 +102,8 @@ namespace ps3recomp
 		size_t end_pos,
 		const std::string& suffix,
 		bool return_to_dispatcher,
+		const std::unordered_map<u32, u32>& hle_exports,
+		const std::vector<u32>& extra_direct_targets,
 		jit_compiler& jit,
 		std::unique_ptr<llvm::Module>& out_mod,
 		std::vector<uint32_t>& out_emitted_addrs,

@@ -20,9 +20,15 @@ namespace
 	{
 		off_state = 20,
 		off_pc = 24,
+#ifdef __wasm64__
+		off_gpr = 64,
+		off_block_counter = 4136,
+		off_block_failure = 4152,
+#else
 		off_gpr = 48,
 		off_block_counter = 3592,
 		off_block_failure = 3608,
+#endif
 	};
 
 	// wasm opcodes used below

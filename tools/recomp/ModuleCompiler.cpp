@@ -59,7 +59,13 @@ namespace ps3recomp
 		}
 		const char* wasm_triple() { return is_wasm64_mode() ? "wasm64-unknown-unknown" : "wasm32-unknown-unknown"; }
 		const char* wasm_sysroot_arch() { return is_wasm64_mode() ? "wasm64-emscripten" : "wasm32-emscripten"; }
-		const char* wasm_max_memory() { return is_wasm64_mode() ? "--max-memory=6442450944" : "--max-memory=2147483648"; }
+#ifndef RPCS3_WASM32_MAXIMUM_MEMORY
+#error "RPCS3_WASM32_MAXIMUM_MEMORY is configured in web/public/rpcs3-wasm-memory.mjs and must be defined by the build"
+#endif
+#ifndef RPCS3_WASM64_MAXIMUM_MEMORY
+#error "RPCS3_WASM64_MAXIMUM_MEMORY is configured in web/public/rpcs3-wasm-memory.mjs and must be defined by the build"
+#endif
+		const char* wasm_max_memory() { return is_wasm64_mode() ? "--max-memory=" RPCS3_WASM64_MAXIMUM_MEMORY : "--max-memory=" RPCS3_WASM32_MAXIMUM_MEMORY; }
 		constexpr const char* k_wasm_features = "+atomics,+bulk-memory,+mutable-globals,+sign-ext,+simd128,+tail-call";
 		std::atomic<uint64_t> s_serial{1};
 
@@ -118,7 +124,6 @@ namespace ps3recomp
 			}
 		}
 
-#ifndef RPCS3_WEB
 		std::vector<std::string> find_runtime_archives()
 		{
 			const char* home = std::getenv("HOME");
@@ -163,7 +168,6 @@ namespace ps3recomp
 			}
 			return {};
 		}
-#endif
 
 		std::string make_temp_prefix()
 		{

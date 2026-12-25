@@ -17,6 +17,8 @@ export async function replayTitleBundles(publicDir, directory, spuBundle) {
     RPCS3_PPU_AOT_BUNDLE: inventory.ppu,
     RPCS3_SPU_AOT_BUNDLE: inventory.spu,
     RPCS3_PRX_AOT_INDEX: inventory.prx,
+    ...(Array.isArray(inventory.executables) && inventory.executables.length > 0
+      ? { RPCS3_PPU_EXEC_INVENTORY: "inventory.json" } : {}),
   };
   // A PPU-only build has no SPU path relative to this inventory. Keep an
   // explicitly supplied SPU bundle in the replay environment.

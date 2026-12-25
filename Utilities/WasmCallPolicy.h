@@ -1521,10 +1521,12 @@ namespace wasm_codegen
 									flat_calls.push_back(call);
 								}
 							}
+			auto* empty_md = llvm::MDNode::get(ctx, {});
 			for (auto* call : flat_calls)
 			{
 				llvm::IRBuilder<> ir(call);
 				auto* base = ir.CreateAlignedLoad(i64_ty, flat_base_global, llvm::Align(8), false, "vmflatbase");
+				base->setMetadata(llvm::LLVMContext::MD_invariant_load, empty_md);
 				auto* ea = ir.CreateZExt(call->getArgOperand(0), i64_ty, "vmflatea");
 				auto* ptr = ir.CreateIntToPtr(ir.CreateAdd(base, ea, "vmflataddr"), llvm::PointerType::getUnqual(ctx), "vmflatptr");
 				auto* loaded = ir.CreateAlignedLoad(call->getType(), ptr, llvm::Align(1), false, "vmflatv");
@@ -1925,15 +1927,26 @@ namespace wasm_codegen
 	{
 		if (module.getTargetTriple().isArch64Bit())
 		{
-			// Memory64 (wasm64, Safari 27.3+ / Chrome): flat 4 GiB guest window via
-			// @__rpcs3_guest_flat_base eliminates page-table lookup + branch on writes.
+			// Memory64 (wasm64, Safari 27.3+ / Chrome): 128 KiB L2-resident
+			// 1-bit-per-4 KiB-page fast-write bitmap (@__rpcs3_flat_fast_write_4k).
+			// Bit p is 1 iff page p is mapped RW in the flat guest arena, non-exec,
+			// untracked by RSX caches, non-MMIO, and has zero SPU/RSX write watches.
 			auto& ctx = module.getContext();
+			auto* i32_ty = llvm::Type::getInt32Ty(ctx);
 			auto* i64_ty = llvm::Type::getInt64Ty(ctx);
 			auto* v2i64_ty = llvm::FixedVectorType::get(i64_ty, 2);
 			auto* flat_base_global = module.getOrInsertGlobal("__rpcs3_guest_flat_base", i64_ty);
+			auto* bitmap_arr_ty = llvm::ArrayType::get(i64_ty, 16384);
+			auto* bitmap_global = module.getOrInsertGlobal("__rpcs3_flat_fast_write_4k", bitmap_arr_ty);
+			auto* empty_md = llvm::MDNode::get(ctx, {});
 			auto* tbaa_root = llvm::MDNode::get(ctx, llvm::MDString::get(ctx, "rpcs3.tbaa"));
+			auto* tbaa_pt_type = llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "rpcs3.page_table"), tbaa_root, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
+			auto* tbaa_pt_tag = llvm::MDNode::get(ctx, {tbaa_pt_type, tbaa_pt_type, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
 			auto* tbaa_guest_ram_type = llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "rpcs3.guest_ram"), tbaa_root, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
 			auto* tbaa_guest_ram_tag = llvm::MDNode::get(ctx, {tbaa_guest_ram_type, tbaa_guest_ram_type, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
+			auto* prof_likely = llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "branch_weights"),
+				llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i32_ty, 2000)),
+				llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i32_ty, 1))});
 			std::vector<llvm::CallInst*> flat_calls;
 			std::vector<llvm::CallInst*> flat_calls128;
 			for (auto& function : module)
@@ -1951,28 +1964,64 @@ namespace wasm_codegen
 									&& call->arg_size() == 3 && call->getType()->isVoidTy())
 									flat_calls128.push_back(call);
 							}
+			const auto lower_guarded_store = [&](llvm::CallInst* call, uint32_t width, bool is_vec128)
+			{
+				auto* orig_bb = call->getParent();
+				auto* fn = orig_bb->getParent();
+				auto* cont_bb = orig_bb->splitBasicBlock(call->getNextNode(), "vmflatw.cont");
+				auto* fast_bb = llvm::BasicBlock::Create(ctx, "vmflatw.fast", fn, cont_bb);
+				auto* slow_bb = llvm::BasicBlock::Create(ctx, "vmflatw.slow", fn, cont_bb);
+				orig_bb->getTerminator()->eraseFromParent();
+				llvm::IRBuilder<> ir(orig_bb);
+				auto* ea32 = call->getArgOperand(0);
+				auto* word_idx = ir.CreateZExt(ir.CreateLShr(ea32, ir.getInt32(18)), i64_ty, "vmwidx");
+				auto* bit_idx = ir.CreateZExt(ir.CreateAnd(ir.CreateLShr(ea32, ir.getInt32(12)), ir.getInt32(63)), i64_ty, "vmwbidx");
+				auto* mask_ptr = ir.CreateInBoundsGEP(bitmap_arr_ty, bitmap_global, {ir.getInt64(0), word_idx}, "vmwmptr");
+				auto* mask_word = ir.CreateAlignedLoad(i64_ty, mask_ptr, llvm::Align(8), false, "vmwmask");
+				mask_word->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_pt_tag);
+				llvm::Value* fast_ok = ir.CreateICmpNE(ir.CreateAnd(ir.CreateLShr(mask_word, bit_idx), ir.getInt64(1)), ir.getInt64(0), "vmwok");
+				if (width > 1)
+				{
+					auto* in_page = ir.CreateICmpULE(ir.CreateAnd(ea32, ir.getInt32(0xfff)), ir.getInt32(0x1000 - width), "vmwpage");
+					fast_ok = ir.CreateAnd(fast_ok, in_page, "vmwok2");
+				}
+				auto* br = ir.CreateCondBr(fast_ok, fast_bb, slow_bb);
+				br->setMetadata(llvm::LLVMContext::MD_prof, prof_likely);
+
+				ir.SetInsertPoint(fast_bb);
+				auto* base = ir.CreateAlignedLoad(i64_ty, flat_base_global, llvm::Align(8), false, "vmflatwbase");
+				base->setMetadata(llvm::LLVMContext::MD_invariant_load, empty_md);
+				auto* ptr = ir.CreateIntToPtr(ir.CreateAdd(base, ir.CreateZExt(ea32, i64_ty), "vmflatwaddr"), llvm::PointerType::getUnqual(ctx), "vmflatwptr");
+				if (is_vec128)
+				{
+					llvm::Value* vec = llvm::PoisonValue::get(v2i64_ty);
+					vec = ir.CreateInsertElement(vec, call->getArgOperand(1), ir.getInt32(0));
+					vec = ir.CreateInsertElement(vec, call->getArgOperand(2), ir.getInt32(1));
+					auto* st = ir.CreateAlignedStore(vec, ptr, llvm::Align(1), false);
+					st->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_guest_ram_tag);
+				}
+				else
+				{
+					auto* st = ir.CreateAlignedStore(call->getArgOperand(1), ptr, llvm::Align(1), false);
+					st->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_guest_ram_tag);
+				}
+				ir.CreateBr(cont_bb);
+
+				llvm::IRBuilder<> slow_ir(slow_bb);
+				auto* slow_br = slow_ir.CreateBr(cont_bb);
+				call->moveBefore(slow_br->getIterator());
+			};
 			for (auto* call : flat_calls)
 			{
-				llvm::IRBuilder<> ir(call);
-				auto* base = ir.CreateAlignedLoad(i64_ty, flat_base_global, llvm::Align(8), false, "vmflatwbase");
-				auto* ea = ir.CreateZExt(call->getArgOperand(0), i64_ty, "vmflatwea");
-				auto* ptr = ir.CreateIntToPtr(ir.CreateAdd(base, ea, "vmflatwaddr"), llvm::PointerType::getUnqual(ctx), "vmflatwptr");
-				auto* st = ir.CreateAlignedStore(call->getArgOperand(1), ptr, llvm::Align(1), false);
-				st->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_guest_ram_tag);
-				call->eraseFromParent();
+				const auto name = call->getCalledFunction()->getName();
+				const uint32_t width = name == "rpcs3_web_vm_write8_raw" ? 1u
+					: name == "rpcs3_web_vm_write16_raw" ? 2u
+					: name == "rpcs3_web_vm_write32_raw" ? 4u : 8u;
+				lower_guarded_store(call, width, false);
 			}
 			for (auto* call : flat_calls128)
 			{
-				llvm::IRBuilder<> ir(call);
-				auto* base = ir.CreateAlignedLoad(i64_ty, flat_base_global, llvm::Align(8), false, "vmflatw128base");
-				auto* ea = ir.CreateZExt(call->getArgOperand(0), i64_ty, "vmflatw128ea");
-				auto* ptr = ir.CreateIntToPtr(ir.CreateAdd(base, ea, "vmflatw128addr"), llvm::PointerType::getUnqual(ctx), "vmflatw128ptr");
-				llvm::Value* vec = llvm::PoisonValue::get(v2i64_ty);
-				vec = ir.CreateInsertElement(vec, call->getArgOperand(1), ir.getInt32(0));
-				vec = ir.CreateInsertElement(vec, call->getArgOperand(2), ir.getInt32(1));
-				auto* st = ir.CreateAlignedStore(vec, ptr, llvm::Align(1), false);
-				st->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_guest_ram_tag);
-				call->eraseFromParent();
+				lower_guarded_store(call, 16u, true);
 			}
 			return static_cast<unsigned>(flat_calls.size() + flat_calls128.size());
 		}

@@ -255,6 +255,7 @@ export async function createLlvmCompilerPool({
   recompTimeoutMs = 300_000,
   recompMaxBlocksPerShard = 2048,
   firmwareWasmIndexUrl,
+  titleInventoryUrl,
   prebuiltOnly = false,
   onPrebuiltError = () => {},
   spu = true,
@@ -715,6 +716,116 @@ export async function createLlvmCompilerPool({
   const prebuiltFirmwareBySha1 = prebuiltOnly
     ? new Map(Object.entries(firmwareIndex.modules).map(([key, entry]) => [entry?.sha1 ?? key, entry]))
     : null;
+
+  // Exec modules from the title inventory, keyed by module sha1. Built lazily:
+  // only the game executables' small manifests are fetched, not the parts.
+  let prebuiltExecBySha1Promise = null;
+  const loadPrebuiltExecBySha1 = () => {
+    prebuiltExecBySha1Promise ??= (async () => {
+      const bySha1 = new Map();
+      if (!titleInventoryUrl) return bySha1;
+      try {
+        const resp = await fetch(titleInventoryUrl);
+        if (!resp.ok) return bySha1;
+        const inventory = await resp.json();
+        const execs = (inventory?.executables ?? []).filter((entry) => entry?.manifest && entry.kind !== "firmware");
+        await Promise.all(execs.map(async (entry) => {
+          try {
+            const manifestUrl = new URL(entry.manifest, titleInventoryUrl).href;
+            const manifestResp = await fetch(manifestUrl);
+            if (!manifestResp.ok) return;
+            const manifest = await manifestResp.json();
+            if (typeof manifest?.sha1 === "string") bySha1.set(manifest.sha1, { manifestUrl, manifest });
+          } catch {}
+        }));
+      } catch {}
+      return bySha1;
+    })();
+    return prebuiltExecBySha1Promise;
+  };
+
+  const execPartCache = new Map();
+  const loadExecPart = async (manifestUrl, partFile) => {
+    const partUrl = new URL(partFile, manifestUrl).href;
+    let entry = execPartCache.get(partUrl);
+    if (entry) return entry;
+    const resp = await fetch(partUrl);
+    if (!resp.ok) throw new Error(`fetch ${partFile} returned ${resp.status}`);
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    const wasm = new WebAssembly.Module(bytes);
+    const info = dylinkInfo(wasm);
+    const importsTable = WebAssembly.Module.imports(wasm).some((imp) => imp.kind === "table");
+    const relPairs = extractShardGuestRelPairs(wasm, info, bytes);
+    entry = { wasm, bytes, info, importsTable, relPairs };
+    execPartCache.set(partUrl, entry);
+    return entry;
+  };
+
+  const linkExecModule = async ({ name, sha1, seg0 }) => {
+    const t0 = performance.now();
+    try {
+      const bySha1 = await loadPrebuiltExecBySha1();
+      const entry = bySha1.get(sha1);
+      if (!entry) {
+        failPrebuilt(`PPU prebuilt exec missing for '${name}' (sha1=${sha1})`);
+        return;
+      }
+      const { manifestUrl, manifest } = entry;
+      const codegen = manifest.codegen ?? {};
+      const expected = {
+        semanticsVersion: ppuCodegenVersion,
+        returnDispatch: ppuReturnDispatch,
+        inlineReads: ppuInlineReads,
+        inlineWrites: ppuInlineWrites,
+        wasmRegions,
+      };
+      const mismatches = Object.entries(expected)
+        .filter(([key, value]) => {
+          // Same allowance as the relocatable index: a return-dispatch part
+          // shares the tail-call ABI the runtime expects.
+          if (key === "returnDispatch" && codegen[key] === true && value === false) return false;
+          return codegen[key] !== value;
+        })
+        .map(([key, value]) => `${key}: expected ${value}, got ${codegen[key]}`);
+      if (mismatches.length) {
+        failPrebuilt(`PPU prebuilt exec policy mismatch for '${name}': ${mismatches.join(", ")}`);
+        return;
+      }
+      let regBlocks = 0;
+      let regBytes = 0;
+      let partCount = 0;
+      for (const partEntry of manifest.parts ?? []) {
+        const part = await loadExecPart(manifestUrl, partEntry.url ?? partEntry.file);
+        // Non-relocatable parts carry absolute guest PCs; relocatable ones
+        // are relative to the module's seg0.
+        let pairs = part.relPairs;
+        if (partEntry.relocatable === true) {
+          pairs = new Uint32Array(part.relPairs.length);
+          for (let i = 0; i < part.relPairs.length; i += 2) {
+            pairs[i] = (part.relPairs[i] + seg0) >>> 0;
+            pairs[i + 1] = part.relPairs[i + 1] >>> 0;
+          }
+        }
+        const registered = registerRecompShard({
+          wasm: part.wasm,
+          bytes: part.bytes,
+          info: part.info,
+          importsTable: part.importsTable,
+          pairs,
+        }, seg0);
+        if (!registered) throw new Error(`Failed to register a shard for ${name}`);
+        regBlocks += pairs.length >>> 1;
+        regBytes += part.bytes.byteLength >>> 0;
+        partCount += 1;
+      }
+      recompState.blocksRegistered += regBlocks;
+      recompState.bytes += regBytes;
+      log(`EXEC-WASM linked '${name}' at seg0=0x${seg0.toString(16)}: ${regBlocks} blocks in ${partCount} parts (${(regBytes / 1024).toFixed(1)} KiB, ${(performance.now() - t0).toFixed(1)} ms)`);
+      module.ccall("rpcs3_web_recomp_slot_finish", null, ["number"], [1]);
+    } catch (err) {
+      failPrebuilt(`PPU prebuilt exec link failed for '${name}': ${err?.stack || err}`);
+    }
+  };
   const fwCount = firmwareIndex?.modules ? Object.keys(firmwareIndex.modules).length : 0;
   log(`LLVM compiler pool: ${state.workers} compiler workers ready (${[autoRecomp ? "RECOMP" : null, spu ? "SPU" : null, ppu ? "PPU" : null].filter(Boolean).join(" + ") || "idle"}, ${memoryModuleCache.size} cached entries, ${fwCount} precompiled firmware .wasm libraries)`);
 
@@ -854,7 +965,7 @@ export async function createLlvmCompilerPool({
           if (entry?.parts?.length) {
             void linkFirmwareWasmModule({ name, sha1, seg0, fwEntry: entry });
           } else {
-            failPrebuilt(`PPU prebuilt PRX missing for '${name}' (sha1=${sha1})`);
+            void linkExecModule({ name, sha1, seg0 });
           }
           return;
         }

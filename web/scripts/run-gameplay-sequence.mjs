@@ -26,7 +26,7 @@ const startedAt = performance.now();
 const runId = `gameplay-${new Date().toISOString().replace(/[:.]/g, "-")}`;
 const out = path.resolve(process.env.RPCS3_OUT || path.join(root, "test-results", "gameplay-sequence", runId));
 const replayKeys = [
-  "WEB_URL", "CHROME_PROFILE", "CORE", "STRICT_AOT", "PPU_AOT_BUNDLE", "PRX_AOT_INDEX",
+  "WEB_URL", "CHROME_PROFILE", "CORE", "STRICT_AOT", "PPU_AOT_BUNDLE", "PRX_AOT_INDEX", "PPU_EXEC_INVENTORY",
   "PPU_RETURN_DISPATCH", "PPU_INLINE_WRITES",
   "SPU_AOT_BUNDLE", "SPU_AOT_REGIONS", "SPU_DISPATCH_CACHE", "SPU_EXECUTION_SLICES", "SPU_WGSL", "SPU_WGSL_MIN_PREFIX",
   "SPU_SINGLE_BLOCK",
@@ -98,7 +98,7 @@ if (resumeIndex >= 0) {
   }
 }
 const game = process.env.RPCS3_GAME
-  || "/opfs/games/LittleBigPlanet 2 - Special Edition (USA) (En,Fr,Es,Pt).iso";
+  || "/opfs/games/LittleBigPlanet 2 - Special Edition (USA) (En,Fr,Es,Pt).iso/LittleBigPlanet 2 - Special Edition (USA) (En,Fr,Es,Pt).iso";
 const restoring = /\.SAVESTAT(?:\.zst)?$/i.test(game);
 const frames = Number(process.env.RPCS3_FRAMES || (restoring ? 650 : 5300));
 const anchorDpf = Number(process.env.RPCS3_GAMEPLAY_ANCHOR_DPF); // defaults below
@@ -127,8 +127,15 @@ if (!Number.isFinite(minimumFps) || minimumFps < 0 ||
 // GPU readback and PNG capture perturb the frame time measured by the FPS gate.
 const captureRgba = process.env.RPCS3_CAPTURE_RGBA ?? (minimumFps > 0 ? "0" : "1");
 const captureEvery = Number(process.env.RPCS3_CAPTURE_EVERY ?? (captureRgba === "1" ? 60 : 0));
-const url = process.env.RPCS3_WEB_URL || "https://rpcs3.appmana.com";
+const url = process.env.RPCS3_WEB_URL || "http://127.0.0.1:4175";
 const profile = process.env.RPCS3_CHROME_PROFILE || path.join(homedir(), ".cache", "rpcs3-web-chrome-profile");
+// Default lane: the monolithic static LBP2 build in strict JSPI mode against
+// the local vite server. Env vars still override every piece of this.
+if (!process.env.RPCS3_TITLE_AOT_DIR && !process.env.RPCS3_CORE_URL) {
+  process.env.RPCS3_CORE_URL ??= "./core/static-lbp2-m64/rpcs3-lbp2-m64.mjs";
+  process.env.RPCS3_PRX_AOT_INDEX ??= "firmware-wasm-m64/index.json";
+}
+process.env.RPCS3_STRICT_AOT ??= "1";
 
 // Deterministic, frame-indexed intro skip. Cross (digital2 0x40) pulses through the
 // movie/menu; a single START (digital1 0x08) confirms the level. All pad fields are 0..255 so the
@@ -145,6 +152,21 @@ for (let frame = 20; frame < 3000; frame += 90) {
 entries.push(padAt(3300, start), padAt(3340));
 for (let frame = 3380; frame + 48 <= menuRetryUntil; frame += 90) {
   entries.push(padAt(frame + 40, 0, cross), padAt(frame + 48));
+}
+// Opt-in active-play extension: after the level starts, keep the
+// character moving (stick sweeps and jump pulses) so the 3D scene
+// stays in active play instead of idling at neutral sticks. This is
+// what lets a run reach thousands of active 3D flips; the default
+// trace above is unchanged for comparability with older runs.
+const activeUntil = Number(process.env.RPCS3_TRACE_ACTIVE_UNTIL ?? 0);
+for (let frame = 3400; frame + 60 <= activeUntil; frame += 120) {
+  entries.push(
+    { frame, digital1: 0, digital2: 0, leftX: 255, leftY: neutral, rightX: neutral, rightY: neutral },
+    { frame: frame + 30, digital1: 0, digital2: cross, leftX: 255, leftY: neutral, rightX: neutral, rightY: neutral },
+    { frame: frame + 38, digital1: 0, digital2: 0, leftX: 255, leftY: neutral, rightX: neutral, rightY: neutral },
+    { frame: frame + 60, digital1: 0, digital2: 0, leftX: 0, leftY: neutral, rightX: neutral, rightY: neutral },
+    { frame: frame + 90, digital1: 0, digital2: 0, leftX: neutral, leftY: neutral, rightX: neutral, rightY: neutral },
+  );
 }
 
 const tracePath = path.join(out, "trace.json");
@@ -163,7 +185,7 @@ const env = {
   RPCS3_CAPTURE_RGBA: captureRgba,
   RPCS3_CAPTURE_EVERY: String(captureEvery),
   RPCS3_CORE: process.env.RPCS3_CORE || "jspi",
-  RPCS3_SPU_EXECUTION_SLICES: process.env.RPCS3_SPU_EXECUTION_SLICES ?? "1",
+  ...(process.env.RPCS3_SPU_EXECUTION_SLICES ? { RPCS3_SPU_EXECUTION_SLICES: process.env.RPCS3_SPU_EXECUTION_SLICES } : {}),
   RPCS3_CLOCK_SCALE: process.env.RPCS3_CLOCK_SCALE || "100",
   RPCS3_READBACK: process.env.RPCS3_READBACK || "0",
   RPCS3_INPUT_TRACE: tracePath,
@@ -229,7 +251,46 @@ for (let i = 1; i < list.length; i++) {
 const lastGameplay = gameplay.at(-1);
 const gameplayFlips = lastGameplay ? lastGameplay.emuFlipId - beforeGameplay.emuFlipId : 0;
 const gameplayElapsedMs = lastGameplay ? lastGameplay.hostTimeMs - beforeGameplay.hostTimeMs : 0;
-const pct = q => percentile(intervals, q);
+// Chrome's presented-frame clock (rAF timestamps paired with presented counts,
+// recorded by the page) is the browser's own frame model: prefer it when it
+// covers the window. Each interval is spread over the frames presented in it.
+const chromeFrames = [...(report?.result?.chromeFrames ?? report?.chromeFrames ?? [])]
+  .filter((f) => Number.isFinite(f?.t) && Number.isSafeInteger(f?.presented))
+  .sort((a, b) => a.t - b.t);
+let chromeIntervals = [];
+if (lastGameplay && chromeFrames.length) {
+  const inWindow = chromeFrames.filter((f) => f.presented > beforeGameplay.emuFlipId && f.presented <= lastGameplay.emuFlipId);
+  for (let i = 1; i < inWindow.length; i++) {
+    const presented = inWindow[i].presented - inWindow[i - 1].presented;
+    const dt = inWindow[i].t - inWindow[i - 1].t;
+    if (presented > 0 && dt > 0) {
+      const perFrame = dt / presented;
+      for (let k = 0; k < presented; k++) chromeIntervals.push(perFrame);
+    }
+  }
+  if (chromeIntervals.length < gameplayFlips * 0.95) chromeIntervals = [];
+}
+// Per-flip engine timings (RPCS3_FRAME_TIMING) cover every flip; the retained
+// presented-frame records above only yield intervals where two records happen
+// to be one flip apart, which biases percentiles away from stalled flips.
+// When the timed flips cover the gameplay window, percentiles come from them.
+const timedFlips = [...(report?.result?.flipTimings ?? report?.flipTimings ?? [])]
+  .filter((f) => Number.isFinite(f?.emuFlipId) && Number.isFinite(f?.hostTimeMs))
+  .sort((a, b) => a.emuFlipId - b.emuFlipId);
+let timedIntervals = [];
+if (lastGameplay && timedFlips.length) {
+  const inWindow = timedFlips.filter((f) => f.emuFlipId > beforeGameplay.emuFlipId && f.emuFlipId <= lastGameplay.emuFlipId);
+  for (let i = 1; i < inWindow.length; i++) {
+    if (inWindow[i].emuFlipId === inWindow[i - 1].emuFlipId + 1) {
+      const dt = inWindow[i].hostTimeMs - inWindow[i - 1].hostTimeMs;
+      if (dt > 0) timedIntervals.push(dt);
+    }
+  }
+  // Require near-complete coverage; a partial timed set is the same bias.
+  if (timedIntervals.length < gameplayFlips * 0.95) timedIntervals = [];
+}
+const percentileIntervals = chromeIntervals.length ? chromeIntervals : timedIntervals.length ? timedIntervals : intervals;
+const pct = q => percentile(percentileIntervals, q);
 const mean = gameplayFlips ? gameplayElapsedMs / gameplayFlips : null;
 const fps = probe || mean === null ? null : 1000 / mean;
 const drawCoverage = gameplayFlips ? drawActiveIntervals / gameplayFlips : 0;
@@ -367,7 +428,8 @@ const summary = {
   savestateFlip: report.result?.shutdown?.savestateFlip,
   replayOptions: Object.fromEntries(replayKeys.map((key) => [key, env[key]])),
   msPerFrame: probe ? undefined : {
-    samples: intervals.length, unobserved: gameplayFlips - intervals.length,
+    samples: percentileIntervals.length, unobserved: gameplayFlips - percentileIntervals.length,
+    timingSource: chromeIntervals.length ? "chrome rAF presented frames" : timedIntervals.length ? "per-flip engine timings" : "presented-frame records",
     p50: pct(0.5), p95: pct(0.95), p99: pct(0.99), mean,
   },
   fps,

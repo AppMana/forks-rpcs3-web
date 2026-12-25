@@ -174,6 +174,30 @@ fiber_firmware_abi::scheduler_view ppu_web_find_fiber_scheduler(u32 export_opd)
 		code + exit_return, code + join_lock, code + join_unlock, bootstrap, code + run_call, code + run_return};
 }
 
+// Export address for a recorded import, or 0. Used when an import linked
+// before its provider (chained executables): the descriptor then holds the
+// bare HLE table base and the function must be recovered by NID.
+extern u32 ppu_web_find_import_export(u32 faddr, u32 fnid)
+{
+	reader_lock lock(g_ppu_web_import_stub_mutex);
+	const auto descriptor = g_ppu_web_import_descriptors.find(faddr);
+	if (descriptor != g_ppu_web_import_descriptors.end())
+	{
+		const auto stub = g_ppu_web_import_stubs.find(descriptor->second);
+		if (stub != g_ppu_web_import_stubs.end() && stub->second.fnid == fnid)
+			return ppu_get_exported_func_addr(fnid, stub->second.module);
+	}
+	// Compiled calls can dispatch by the caller's GOT slot rather than the
+	// addrs-table entry the registry is keyed by. Fall back to the NID.
+	for (const auto& [stub, info] : g_ppu_web_import_stubs)
+	{
+		if (info.fnid != fnid) continue;
+		if (const u32 addr = ppu_get_exported_func_addr(fnid, info.module))
+			return addr;
+	}
+	return 0;
+}
+
 extern std::optional<u32> ppu_web_find_forced_import_hle(u32 faddr, u32 fnid, u32 export_opd, bool& fixed, bool& allow_transfer, bool& uses_spurs)
 {
 	u32 index = 0;

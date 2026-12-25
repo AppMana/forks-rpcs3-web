@@ -200,3 +200,5 @@ test-results/performance/ipad-*/
 test-results/
 __pycache__/
 *.pyc
+
+web/public/firmware-wasm-m64

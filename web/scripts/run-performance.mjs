@@ -210,6 +210,7 @@ try {
   if (process.env.RPCS3_STRICT_AOT !== undefined) query.set("strictAot", process.env.RPCS3_STRICT_AOT);
   if (process.env.RPCS3_FRAME_TIMING !== undefined) query.set("frameTiming", process.env.RPCS3_FRAME_TIMING);
   if (process.env.RPCS3_PRX_AOT_INDEX) query.set("prxAotIndex", process.env.RPCS3_PRX_AOT_INDEX);
+  if (process.env.RPCS3_PPU_EXEC_INVENTORY) query.set("ppuExecInventory", process.env.RPCS3_PPU_EXEC_INVENTORY);
   for (const [key, value] of Object.entries({
     ppuInlineWrites: process.env.RPCS3_PPU_INLINE_WRITES,
     accurateSpuDma: process.env.RPCS3_ACCURATE_SPU_DMA,

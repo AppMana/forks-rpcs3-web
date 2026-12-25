@@ -289,7 +289,7 @@ extern "C"
 			std::vector<uint32_t> emitted_addrs;
 			std::fprintf(stderr, "ppu-recomp shard %s: lifting %u..%u\n", symbol_suffix, pos, end_pos);
 			if (!ps3recomp::lift_planned_shard_to_llvm(
-				desc, all_blocks, pos, end_pos, symbol_suffix, return_dispatch != 0, jit, mod, emitted_addrs, s_ppu_error))
+				desc, all_blocks, pos, end_pos, symbol_suffix, return_dispatch != 0, {}, {}, jit, mod, emitted_addrs, s_ppu_error))
 			{
 				return 0;
 			}

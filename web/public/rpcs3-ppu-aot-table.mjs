@@ -19,6 +19,8 @@ const bindings = Object.freeze({
   __hle_bridge: "rpcs3_web_ppu_direct_hle_bridge",
   __hle_call_fnid: "rpcs3_web_ppu_direct_hle_fnid",
   __get_tb: "rpcs3_web_ppu_direct_get_tb",
+  __read_maybe_mmio32: "rpcs3_web_vm_mmio_read32",
+  __write_maybe_mmio32: "rpcs3_web_vm_mmio_write32",
   __lwarx: "rpcs3_web_ppu_direct_lwarx",
   __lwarx_at: "rpcs3_web_ppu_direct_lwarx_at",
   __ldarx: "rpcs3_web_ppu_direct_ldarx",
@@ -109,7 +111,9 @@ export async function loadPpuAotBundle({
       }
       if (imported.module !== "env") throw new Error(`unsupported PPU AOT import module ${imported.module}.${imported.name}`);
       if (imported.kind !== "function") continue;
-      if (imported.name.startsWith("rpcs3_web_vm_")) {
+      if (imported.name.startsWith("rpcs3_web_vm_") || imported.name.startsWith("rpcs3_direct_hle_")) {
+        // Direct exports of the core module, bound by identity like the VM
+        // helpers (the native link table binds the same names the same way).
         bindingsFor(imported.name);
         continue;
       }
@@ -219,6 +223,7 @@ export async function loadPpuAotBundle({
     if (ready.errors.length) throw new Error(`PPU AOT worker population failed: ${ready.errors[0]}`);
     return {
       parts: parts.length, blocks: blockCount, tableBase, tableSize: load.tableSize,
+      sha1: typeof manifest.sha1 === "string" ? manifest.sha1 : null,
       bindings: load.bindings, compileMs, populateMs: registerMs, prebuilt: true,
       idleWorkersReady: ready.idleWorkersReady, idleWorkers: ready.idleWorkers,
       workersReady: ready.workersReady, workersSent: ready.workersSent,
@@ -264,6 +269,7 @@ export async function loadPpuAotBundle({
   if (ready.errors.length) throw new Error(`PPU AOT worker population failed: ${ready.errors[0]}`);
   const stats = {
     parts: parts.length,
+    sha1: typeof manifest.sha1 === "string" ? manifest.sha1 : null,
     skippedRelocatable: manifest.parts.length - descriptors.length,
     blocks: pairs.length / 2,
     tableBase,

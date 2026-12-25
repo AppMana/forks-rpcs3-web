@@ -41,17 +41,32 @@ endif()
 
 gen_git_version(${CMAKE_CURRENT_SOURCE_DIR})
 
+# The shared-memory maximum is configured in exactly one place:
+# web/public/rpcs3-wasm-memory.mjs. Parse it here so the core link, the
+# recompilers and the JS tooling all derive from the same numbers.
+file(READ "${CMAKE_SOURCE_DIR}/web/public/rpcs3-wasm-memory.mjs" _rpcs3_wasm_memory_js)
+string(REGEX MATCH "WASM32_MAXIMUM_MEMORY_BYTES = ([0-9]+)" _m "${_rpcs3_wasm_memory_js}")
+set(RPCS3_WASM32_MAXIMUM_MEMORY "${CMAKE_MATCH_1}")
+string(REGEX MATCH "WASM64_MAXIMUM_MEMORY_BYTES = ([0-9]+)" _m "${_rpcs3_wasm_memory_js}")
+set(RPCS3_WASM64_MAXIMUM_MEMORY "${CMAKE_MATCH_1}")
+if(NOT RPCS3_WASM32_MAXIMUM_MEMORY OR NOT RPCS3_WASM64_MAXIMUM_MEMORY)
+	message(FATAL_ERROR "Could not parse memory limits from web/public/rpcs3-wasm-memory.mjs")
+endif()
+add_compile_definitions(
+	"RPCS3_WASM32_MAXIMUM_MEMORY=\"${RPCS3_WASM32_MAXIMUM_MEMORY}\""
+	"RPCS3_WASM64_MAXIMUM_MEMORY=\"${RPCS3_WASM64_MAXIMUM_MEMORY}\"")
+
 if(RPCS3_WEB)
 	set(RPCS3_WEB_INITIAL_MEMORY "1073741824" CACHE STRING
 		"Initial Wasm linear-memory size for the full browser runtime" FORCE)
 	option(RPCS3_WEB_ALLOW_MEMORY_GROWTH
 		"Allow the full browser runtime to grow its shared Wasm memory" ON)
 	if(RPCS3_WEB_MEMORY64)
-		set(RPCS3_WEB_MAXIMUM_MEMORY "6442450944" CACHE STRING
-			"Maximum Wasm linear-memory size under Memory64 (6 GiB)" FORCE)
+		set(RPCS3_WEB_MAXIMUM_MEMORY "${RPCS3_WASM64_MAXIMUM_MEMORY}" CACHE STRING
+			"Maximum Wasm linear-memory size under Memory64" FORCE)
 	else()
-		set(RPCS3_WEB_MAXIMUM_MEMORY "2147483648" CACHE STRING
-			"Maximum Wasm linear-memory size under Wasm32 (2 GiB)" FORCE)
+		set(RPCS3_WEB_MAXIMUM_MEMORY "${RPCS3_WASM32_MAXIMUM_MEMORY}" CACHE STRING
+			"Maximum Wasm linear-memory size under Wasm32" FORCE)
 	endif()
 	set(RPCS3_WEB_MALLOC "mimalloc" CACHE STRING
 		"Emscripten malloc implementation (dlmalloc, emmalloc, mimalloc)")

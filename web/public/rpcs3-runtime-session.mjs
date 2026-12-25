@@ -54,12 +54,18 @@ export async function runtimeOptions(target, overrides = {}, assetBase = import.
       spuDecoder: "static",
     });
   }
+  if (options.ppuJit) {
+    // Tiered mode links the relocatable prebuilt firmware index, whose
+    // codegen policy is inline reads/writes with wasm regions.
+    options.ppuInlineReads ??= true;
+    options.ppuInlineWrites ??= true;
+    options.wasmRegions ??= true;
+  }
   if (options.suspending === undefined) options.suspending = options.directRenderer && await supportsSuspending();
   if (options.suspending && !await supportsSuspending()) throw new Error("this core requires JSPI");
-  const lbp2 = titleSerial === "BCUS98372" || /(?:^|\/)BCUS98372(?:[./]|$)/i.test(target ?? "");
-  if (lbp2 && options.strictAot && options.suspending && options.directRenderer &&
-    options.ppuAotBundle && options.spuAotBundle) {
-    options.directSubmitDraws ??= 96;
+  const lbp2 = titleSerial === "BCUS98372" || /(?:^|\/)(?:BCUS98372|LittleBigPlanet\s*2|lbp2)/i.test(target ?? "");
+  if (lbp2 && options.strictAot && options.suspending && options.directRenderer) {
+    options.directSubmitDraws ??= 512;
     options.accurateSpuDma ??= true;
   }
   options.coreUrl ??= options.suspending ? "./core/jspi/rpcs3-web.mjs" : "./core/rpcs3-web.mjs";

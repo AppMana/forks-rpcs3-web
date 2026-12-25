@@ -45,14 +45,13 @@ test("Rank 4: GETL lowers batch threshold and adds symmetric web_batch_put", () 
     "do_list_transfer must support single-fence fixed-size GETL batching");
 });
 
-test("Rank 1: two-level per-4 KiB page-epoch table (g_web_page_rsrv_state) bypasses per-line atomics", () => {
-  const vmH = read("rpcs3/Emu/Memory/vm.h");
+test("Sound Rank 1: page-epoch DMA tracks active GETLLAR/LWARX/LDARX reservations via sticky web_set_thread_rsrv_page", () => {
   const vmCpp = read("rpcs3/Emu/Memory/vm.cpp");
+  const ppuCpp = read("rpcs3/Emu/Cell/PPUThread.cpp");
   const spuCpp = read("rpcs3/Emu/Cell/SPUThread.cpp");
-  assert.match(vmH, /g_web_page_rsrv_state/, "vm.h must declare g_web_page_rsrv_state");
-  assert.match(vmH, /web_page_rsrv_epoch_inc/, "vm.h must declare epoch bit constant");
-  assert.match(vmCpp, /g_web_page_rsrv_state/, "vm.cpp must define g_web_page_rsrv_state");
-  assert.match(spuCpp, /g_web_page_rsrv_state/, "spu_web_copy_dma_lines must check g_web_page_rsrv_state");
+  assert.match(vmCpp, /void web_set_thread_rsrv_page\(/, "vm.cpp must define web_set_thread_rsrv_page");
+  assert.match(ppuCpp, /vm::web_set_thread_rsrv_page\(addr\)/, "PPU LWARX/LDARX must register reserved page");
+  assert.match(spuCpp, /vm::web_set_thread_rsrv_page\(addr\)/, "SPU GETLLAR must register reserved page");
 });
 
 test("Rank 3: Memory64 flat 64 KiB summary bitmap (g_web_flat_rw_64k) avoids 4 KiB page-splitting", () => {
