@@ -1522,19 +1522,57 @@ namespace wasm_codegen
 								}
 							}
 			auto* empty_md = llvm::MDNode::get(ctx, {});
-			for (auto* call : flat_calls)
+			unsigned fused_or_inlined = 0;
+			for (std::size_t idx = 0; idx < flat_calls.size(); ++idx)
 			{
+				auto* call = flat_calls[idx];
+				auto* guest_addr = call->getArgOperand(0);
+				const unsigned byte_width = call->getType()->getPrimitiveSizeInBits() / 8;
+
+				// Fuse paired 64-bit reads from AltiVec lvx into a single flat v128.load.
+				if (byte_width == 8 && idx + 1 < flat_calls.size())
+				{
+					auto* next_call = flat_calls[idx + 1];
+					if (next_call->getParent() == call->getParent() && next_call->getType() == call->getType())
+					{
+						auto* addr_hi = llvm::dyn_cast<llvm::BinaryOperator>(next_call->getArgOperand(0));
+						const auto* c8 = addr_hi ? llvm::dyn_cast<llvm::ConstantInt>(addr_hi->getOperand(1)) : nullptr;
+						if (addr_hi && addr_hi->getOpcode() == llvm::Instruction::Add
+							&& addr_hi->getOperand(0) == guest_addr && c8 && c8->getZExtValue() == 8
+							&& (call->getNextNode() == next_call
+								|| (call->getNextNode() == addr_hi && addr_hi->getNextNode() == next_call)))
+						{
+							if (auto* vec_cast = match_lvx_vec_cast(call, next_call))
+							{
+								llvm::IRBuilder<> ir(call);
+								auto* base = ir.CreateAlignedLoad(i64_ty, flat_base_global, llvm::Align(8), false, "vmflatbase");
+								base->setMetadata(llvm::LLVMContext::MD_invariant_load, empty_md);
+								auto* ea = ir.CreateZExt(guest_addr, i64_ty, "vmflatea");
+								auto* ptr = ir.CreateIntToPtr(ir.CreateAdd(base, ea, "vmflataddr"), llvm::PointerType::getUnqual(ctx), "vmflatptr");
+								auto* loaded_vec = ir.CreateAlignedLoad(vec_cast->getType(), ptr, llvm::Align(1), false, "vmflatv128");
+								loaded_vec->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_guest_ram_tag);
+								vec_cast->replaceAllUsesWith(loaded_vec);
+								erase_lvx_vec_cast_chain(vec_cast, call, next_call);
+								fused_or_inlined += 2;
+								++idx;
+								continue;
+							}
+						}
+					}
+				}
+
 				llvm::IRBuilder<> ir(call);
 				auto* base = ir.CreateAlignedLoad(i64_ty, flat_base_global, llvm::Align(8), false, "vmflatbase");
 				base->setMetadata(llvm::LLVMContext::MD_invariant_load, empty_md);
-				auto* ea = ir.CreateZExt(call->getArgOperand(0), i64_ty, "vmflatea");
+				auto* ea = ir.CreateZExt(guest_addr, i64_ty, "vmflatea");
 				auto* ptr = ir.CreateIntToPtr(ir.CreateAdd(base, ea, "vmflataddr"), llvm::PointerType::getUnqual(ctx), "vmflatptr");
 				auto* loaded = ir.CreateAlignedLoad(call->getType(), ptr, llvm::Align(1), false, "vmflatv");
 				loaded->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_guest_ram_tag);
 				call->replaceAllUsesWith(loaded);
 				call->eraseFromParent();
+				++fused_or_inlined;
 			}
-			return static_cast<unsigned>(flat_calls.size());
+			return fused_or_inlined;
 		}
 		std::vector<llvm::CallInst*> calls;
 		for (auto& function : module)

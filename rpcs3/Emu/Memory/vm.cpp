@@ -99,9 +99,12 @@ namespace vm
 #endif
 	std::array<std::atomic<u32>, 4096> g_web_spu_waiter_addr{};
 
+	void web_refresh_write_page(u32 page) noexcept;
+
 	// Track the single 4 KiB page where the current PPU/SPU thread holds an
 	// active reservation (LWARX/LDARX/GETLLAR). Ensures Rank 1 page-level SPU
-	// DMA bypasses never skip 128-byte reservation updates on reserved pages.
+	// DMA bypasses and PPU inline_vm_writes never skip 128-byte reservation
+	// updates on reserved pages.
 	void web_set_thread_rsrv_page(u32 new_raddr) noexcept
 	{
 		struct guard_t
@@ -112,12 +115,20 @@ namespace vm
 				if (page == new_page) [[likely]] return;
 				if (page < web_page_rsrv_pages)
 				{
-					g_web_page_rsrv_state[page].fetch_add(web_page_rsrv_epoch_inc - web_page_rsrv_waiter_inc, std::memory_order_release);
+					const u64 prev = g_web_page_rsrv_state[page].fetch_add(web_page_rsrv_epoch_inc - web_page_rsrv_waiter_inc, std::memory_order_release);
+					if ((prev & web_page_rsrv_waiter_mask) == web_page_rsrv_waiter_inc)
+					{
+						web_refresh_write_page(page);
+					}
 				}
 				page = new_page;
 				if (page < web_page_rsrv_pages)
 				{
-					g_web_page_rsrv_state[page].fetch_add(web_page_rsrv_waiter_inc | web_page_rsrv_epoch_inc, std::memory_order_seq_cst);
+					const u64 prev = g_web_page_rsrv_state[page].fetch_add(web_page_rsrv_waiter_inc | web_page_rsrv_epoch_inc, std::memory_order_seq_cst);
+					if ((prev & web_page_rsrv_waiter_mask) == 0)
+					{
+						web_refresh_write_page(page);
+					}
 				}
 			}
 			~guard_t() { set(umax); }
@@ -243,7 +254,7 @@ namespace vm
 		if (add)
 		{
 			g_web_write_page_watches[page].fetch_add(1, std::memory_order_seq_cst);
-			__atomic_store_n(&g_web_write_pages[page], nullptr, __ATOMIC_SEQ_CST);
+			web_refresh_write_page(page);
 		}
 		else
 		{
@@ -260,7 +271,9 @@ namespace vm
 		u8* const host_page = g_web_pages[page];
 		const u32 flags = g_pages[page].load();
 		const bool watched = g_web_write_page_watches[page].load(std::memory_order_acquire) != 0;
-		const bool fast_w32 = host_page && !(flags & page_executable) && !watched;
+		const bool reserved = page < web_page_rsrv_pages
+			&& (g_web_page_rsrv_state[page].load(std::memory_order_acquire) & web_page_rsrv_waiter_mask) != 0;
+		const bool fast_w32 = host_page && !(flags & page_executable) && !watched && !reserved;
 		__atomic_store_n(&g_web_write_pages[page], fast_w32 ? host_page : nullptr, __ATOMIC_RELEASE);
 #ifdef RPCS3_WEB_MEMORY64
 		const bool tracked = (g_web_version_tracked[page >> 5].load(std::memory_order_acquire) & (1u << (page & 31))) != 0;

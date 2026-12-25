@@ -181,7 +181,15 @@ function recordLog(line) {
       if (!line.includes("SPU watched EA history:") && !line.includes("PPU descriptor publish history:")) return false;
       return !collectDescriptorHistory || Number(/\bseq=(\d+)\b/.exec(line)?.[1]) > descriptorHistoryFloor;
     }) : undefined;
-    scope.postMessage({ type: "runtime-fatal", detail: text, logs: logs.slice(-30), descriptorLogs,
+    let rpcs3Log;
+    try {
+      const raw = module?.FS?.readFile?.("/opfs/cache/rpcs3/RPCS3.log", { encoding: "utf8" });
+      if (typeof raw === "string" && raw.length) {
+        rpcs3Log = raw.slice(-4096);
+        console.error("RPCS3 Web RPCS3.log tail:\n" + rpcs3Log.slice(-1500));
+      }
+    } catch {}
+    scope.postMessage({ type: "runtime-fatal", detail: text, logs: logs.slice(-30), rpcs3Log, descriptorLogs,
       descriptorTimeline: collectDescriptorHistory ? [...descriptorHistory.values()] : undefined, spuDmaCapture: readSpuDmaCapture(),
       spuFallbackReport: spuFallbackHistogram && module?._rpcs3_web_spu_aot_fallback_report
         ? module.ccall("rpcs3_web_spu_aot_fallback_report", "string", ["number"], [48]) : undefined });

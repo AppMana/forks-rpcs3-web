@@ -10,6 +10,10 @@
 // A worker may populate layouts out of order (an SPU thread can run on a worker that never ran a
 // PPU thread), so the gap below a layout is grown with null entries and filled if its own load
 // is populated later.
+function rpcs3IsMemory64() {
+  return Boolean(wasmExports["rpcs3_web_is_memory64"]?.());
+}
+
 function rpcs3TableLen(table) {
   return Number(table.length);
 }

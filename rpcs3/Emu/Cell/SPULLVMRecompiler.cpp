@@ -5438,10 +5438,51 @@ public:
 
 				const u64 command = ci->getZExtValue();
 				// Let the Wasm DMA device handle waits and restartable commands.
-				// Barrier commands keep their inline fence and queue fast paths.
-				if (m_wasm_aot && command != MFC_BARRIER_CMD && command != MFC_EIEIO_CMD && command != MFC_SYNC_CMD)
+				// Barrier commands keep their inline fence and queue fast paths;
+				// direct single-transfer and atomic commands call spu_exec_mfc_cmd
+				// without spilling live SPU GPRs to memory.
+				if (m_wasm_aot)
 				{
-					break;
+					switch (command)
+					{
+					case MFC_BARRIER_CMD:
+					case MFC_EIEIO_CMD:
+					case MFC_SYNC_CMD:
+						break;
+					case MFC_GET_CMD:
+					case MFC_GETB_CMD:
+					case MFC_GETF_CMD:
+					case MFC_PUT_CMD:
+					case MFC_PUTB_CMD:
+					case MFC_PUTF_CMD:
+					case MFC_PUTR_CMD:
+					case MFC_PUTRB_CMD:
+					case MFC_PUTRF_CMD:
+					case MFC_GETLLAR_CMD:
+					case MFC_PUTLLC_CMD:
+					case MFC_PUTLLUC_CMD:
+					case MFC_PUTQLLUC_CMD:
+					{
+						const auto eal = get_reg_fixed<u32>(s_reg_mfc_eal);
+						const auto lsa = get_reg_fixed<u32>(s_reg_mfc_lsa);
+						const auto tag = get_reg_fixed<u8>(s_reg_mfc_tag);
+						const auto size = get_reg_fixed<u16>(s_reg_mfc_size);
+						m_ir->CreateStore(eal.value, spu_ptr(&spu_thread::ch_mfc_cmd, &spu_mfc_cmd::eal));
+						m_ir->CreateStore(lsa.value, spu_ptr(&spu_thread::ch_mfc_cmd, &spu_mfc_cmd::lsa));
+						m_ir->CreateStore(tag.value, spu_ptr(&spu_thread::ch_mfc_cmd, &spu_mfc_cmd::tag));
+						m_ir->CreateStore(size.value, spu_ptr(&spu_thread::ch_mfc_cmd, &spu_mfc_cmd::size));
+						m_ir->CreateStore(ci, spu_ptr(&spu_thread::ch_mfc_cmd, &spu_mfc_cmd::cmd));
+						update_pc();
+						call("spu_exec_mfc_cmd", &exec_mfc_cmd<false>, m_thread);
+						return;
+					}
+					default:
+						break;
+					}
+					if (command != MFC_BARRIER_CMD && command != MFC_EIEIO_CMD && command != MFC_SYNC_CMD)
+					{
+						break;
+					}
 				}
 
 				bool must_use_cpp_functions = !!g_cfg.core.spu_accurate_dma;

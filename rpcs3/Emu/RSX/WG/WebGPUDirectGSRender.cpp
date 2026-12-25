@@ -1131,7 +1131,7 @@ void WebGPUDirectGSRender::submit(bool recycle_rings)
 	// Retain unchanged persistent streams across submissions while there is room
 	// to append a new range. Dynamic SPU-skinned streams are routed to
 	// m_transient_ring so m_stream_ring stays clean and rarely recycles.
-	if (m_stream_ring.size && m_stream_ring.offset >= m_stream_ring.size - m_stream_ring.size / 4)
+	if (m_stream_ring.size && m_stream_ring.offset >= m_stream_ring.size - m_stream_ring.size / 8)
 	{
 		m_stream_ring.offset = uniform_alignment;
 		m_stream_ring.uploaded = uniform_alignment;
@@ -1674,7 +1674,7 @@ u64 WebGPUDirectGSRender::ring_allocate(ring_buffer& ring, u64 bytes, WGPUBuffer
 	if (!ring.buffer || ring.offset + required_space > ring.size)
 	{
 		// Grow: the previous buffer stays referenced by the bind groups and commands of this frame
-		const u64 min_initial = &ring == &m_stream_ring ? (32ull << 20)
+		const u64 min_initial = &ring == &m_stream_ring ? (64ull << 20)
 			: &ring == &m_transient_ring ? (16ull << 20)
 			: (usage & WGPUBufferUsage_Storage) ? (32ull << 20) : (8ull << 20);
 		const u64 size = std::max<u64>({ ring.size * 2, std::max(ring.offset, reserved) + required_space, min_initial });
@@ -3196,6 +3196,15 @@ void WebGPUDirectGSRender::end()
 		bool mutated_dynamic = false;
 		if (reuse_stream && !(current_page_version && cached_stream->page_version == current_page_version))
 		{
+			if (cached_stream->mutations >= 2)
+			{
+				// Known dynamic stream (e.g. SPU-skinned vertices) whose guest page
+				// version changed: skip full staging memcmp and route to transient ring.
+				reuse_stream = false;
+				mutated_dynamic = true;
+			}
+			else
+			{
 			// Compare the actual bytes so writes through aliased guest addresses
 			// cannot leave a stale vertex upload in the ring.
 			const auto* previous = m_stream_ring.staging.data() + cached_stream->offset;
@@ -3221,6 +3230,7 @@ void WebGPUDirectGSRender::end()
 			if (reuse_stream && current_page_version)
 			{
 				cached_stream->page_version = current_page_version;
+			}
 			}
 		}
 		if (!m_stream_ring.buffer)

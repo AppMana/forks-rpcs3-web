@@ -21,8 +21,9 @@ test("Memory64: PPUThread.cpp asserts page_seg0 offset 0x80000 on __wasm64__", (
 test("Memory64: WasmCallPolicy.h drops volatile on flat reads and adds isArch64Bit() flat path to inline_vm_writes", () => {
   const src = read("Utilities/WasmCallPolicy.h");
   const readsStart = src.indexOf("inline unsigned inline_vm_reads(");
-  const readsBlock = src.slice(readsStart, readsStart + 2200);
+  const readsBlock = src.slice(readsStart, readsStart + 4200);
   assert.match(readsBlock, /CreateAlignedLoad\(call->getType\(\),\s*ptr,\s*llvm::Align\(1\),\s*false,\s*"vmflatv"\)/, "flat reads should be non-volatile so CSE/LICM can hoist them");
+  assert.match(readsBlock, /CreateAlignedLoad\(vec_cast->getType\(\),\s*ptr,\s*llvm::Align\(1\),\s*false,\s*"vmflatv128"\)/, "flat lvx reads should fuse into v128.load");
 
   const writesStart = src.indexOf("inline unsigned inline_vm_writes(");
   const writesBlock = src.slice(writesStart, writesStart + 2400);
