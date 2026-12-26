@@ -753,7 +753,33 @@ namespace
 		};
 		callbacks.get_audio_enumerator = [](u64) { return std::make_shared<null_enumerator>(); };
 
-		callbacks.get_msg_dialog = [] { return std::shared_ptr<MsgDialogBase>{}; };
+		struct web_msg_dialog final : MsgDialogBase
+		{
+			void Create(const std::string& msg, const std::string& /*title*/ = "") override
+			{
+				const u32 btn = type.button_type;
+				std::fprintf(stderr, "RPCS3 Web MsgDialog: btn=%u default=%u msg='%s'\n", btn, +type.default_cursor, msg.c_str());
+				if (btn == 2) // CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK
+				{
+					if (on_close) on_close(CELL_MSGDIALOG_BUTTON_OK);
+				}
+				else if (btn == 1) // CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO
+				{
+					if (on_close) on_close(type.default_cursor == 1 ? CELL_MSGDIALOG_BUTTON_NO : CELL_MSGDIALOG_BUTTON_YES);
+				}
+			}
+			void Close(bool success) override
+			{
+				if (on_close) on_close(success ? CELL_MSGDIALOG_BUTTON_NONE : CELL_MSGDIALOG_BUTTON_INVALID);
+			}
+			void SetMsg(const std::string&) override {}
+			void ProgressBarSetMsg(u32, const std::string&) override {}
+			void ProgressBarReset(u32) override {}
+			void ProgressBarInc(u32, u32) override {}
+			void ProgressBarSetValue(u32, u32) override {}
+			void ProgressBarSetLimit(u32, u32) override {}
+		};
+		callbacks.get_msg_dialog = []() -> std::shared_ptr<MsgDialogBase> { return std::make_shared<web_msg_dialog>(); };
 		callbacks.get_osk_dialog = [] { return std::shared_ptr<OskDialogBase>{}; };
 		callbacks.get_save_dialog = [] { return std::unique_ptr<SaveDialogBase>{}; };
 		callbacks.get_sendmessage_dialog = [] { return std::shared_ptr<SendMessageDialogBase>{}; };

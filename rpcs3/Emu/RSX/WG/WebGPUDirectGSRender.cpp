@@ -867,6 +867,16 @@ void WebGPUDirectGSRender::on_exit()
 		if (texture.texture) wgpuTextureRelease(texture.texture);
 	}
 	m_textures.clear();
+	for (auto& [addr, target] : m_display_blit_targets)
+	{
+		if (target.view) wgpuTextureViewRelease(target.view);
+		if (target.texture) wgpuTextureRelease(target.texture);
+	}
+	m_display_blit_targets.clear();
+	if (m_present_vram_view) { wgpuTextureViewRelease(m_present_vram_view); m_present_vram_view = nullptr; }
+	if (m_present_vram_texture) { wgpuTextureRelease(m_present_vram_texture); m_present_vram_texture = nullptr; }
+	m_present_vram_width = 0;
+	m_present_vram_height = 0;
 	if (m_surface) { wgpuSurfaceRelease(m_surface); m_surface = nullptr; }
 	if (m_headless_target) { wgpuTextureRelease(m_headless_target); m_headless_target = nullptr; }
 	if (m_queue) { wgpuQueueRelease(m_queue); m_queue = nullptr; }
@@ -1416,6 +1426,150 @@ bool WebGPUDirectGSRender::load_color_surface(gpu_surface& surface, rsx::surface
 
 bool WebGPUDirectGSRender::scaled_image_from_memory(const rsx::blit_src_info& src, const rsx::blit_dst_info& dst, bool)
 {
+	const bool local_to_local = src.dma == CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER && dst.dma == CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER;
+	if (local_to_local &&
+		src.format == rsx::blit_engine::transfer_source_format::a8r8g8b8 &&
+		dst.format == rsx::blit_engine::transfer_destination_format::a8r8g8b8 &&
+		!dst.swizzled && dst.clip_width && dst.clip_height)
+	{
+		const u32 src_address = src.rsx_address + src.offset_y * src.pitch + src.offset_x * 4u;
+		const u32 dst_address = dst.rsx_address + (dst.offset_y + dst.clip_y) * dst.pitch + (dst.offset_x + dst.clip_x) * 4u;
+		gpu_surface* src_match = nullptr;
+		u32 src_x = 0, src_y = 0;
+		for (auto& [id, surface] : m_surfaces)
+		{
+			if (surface.depth || surface.pitch != src.pitch || src_address < surface.address ||
+				surface.width == 0 || surface.height == 0 || (src_match && src_match->write_seq >= surface.write_seq))
+				continue;
+			const u32 off = src_address - surface.address;
+			const u32 col = (off % surface.pitch) / 4u;
+			const u32 row = off / surface.pitch;
+			if ((off & 3) || col >= surface.width || row >= surface.height)
+				continue;
+			src_match = &surface;
+			src_x = col;
+			src_y = row;
+		}
+		if (src_match && src_match->view)
+		{
+			const f32 src_w = dst.scale_x > 0.f ? std::min<f32>(static_cast<f32>(src_match->width - src_x), static_cast<f32>(dst.clip_width) / dst.scale_x) : static_cast<f32>(dst.clip_width);
+			const f32 src_h = dst.scale_y > 0.f ? std::min<f32>(static_cast<f32>(src_match->height - src_y), static_cast<f32>(dst.clip_height) / dst.scale_y) : static_cast<f32>(dst.clip_height);
+			const f32 u0 = static_cast<f32>(src_x) / static_cast<f32>(src_match->width);
+			const f32 v0 = static_cast<f32>(src_y) / static_cast<f32>(src_match->height);
+			const f32 u1 = std::min<f32>(1.f, (static_cast<f32>(src_x) + src_w) / static_cast<f32>(src_match->width));
+			const f32 v1 = std::min<f32>(1.f, (static_cast<f32>(src_y) + src_h) / static_cast<f32>(src_match->height));
+
+			WGPUTextureView dst_view = nullptr;
+			WGPUTextureFormat dst_format = WGPUTextureFormat_BGRA8Unorm;
+			u32 dst_x = 0, dst_y = 0, dst_w = 0, dst_h = 0;
+			gpu_surface* dst_match = nullptr;
+			for (auto& [id, surface] : m_surfaces)
+			{
+				if (surface.depth || surface.pitch != dst.pitch || dst_address < surface.address ||
+					surface.width == 0 || surface.height == 0 || (dst_match && dst_match->write_seq >= surface.write_seq))
+					continue;
+				const u32 off = dst_address - surface.address;
+				const u32 col = (off % surface.pitch) / 4u;
+				const u32 row = off / surface.pitch;
+				if ((off & 3) || col + dst.clip_width > surface.width || row + dst.clip_height > surface.height)
+					continue;
+				dst_match = &surface;
+				dst_x = col;
+				dst_y = row;
+				dst_w = surface.width;
+				dst_h = surface.height;
+				dst_view = surface.view;
+				dst_format = surface.format;
+			}
+			display_blit_target* display_target = nullptr;
+			if (!dst_view)
+			{
+				for (u32 i = 0; i < display_buffers_count; ++i)
+				{
+					const auto& buf = display_buffers[i];
+					if (!buf.width || !buf.height || !buf.pitch) continue;
+					const u32 disp_addr = rsx::get_address(buf.offset, CELL_GCM_LOCATION_LOCAL);
+					const u32 disp_end = disp_addr + buf.pitch * buf.height;
+					if (dst_address >= disp_addr && dst_address < disp_end && dst.pitch == buf.pitch)
+					{
+						auto& target = m_display_blit_targets[disp_addr];
+						if (!target.texture || target.width != buf.width || target.height != buf.height)
+						{
+							if (target.view) wgpuTextureViewRelease(target.view);
+							if (target.texture) wgpuTextureRelease(target.texture);
+							WGPUTextureDescriptor desc{};
+							desc.label = sv("RPCS3 display blit target");
+							desc.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+							desc.dimension = WGPUTextureDimension_2D;
+							desc.size = { buf.width, buf.height, 1 };
+							desc.format = WGPUTextureFormat_BGRA8Unorm;
+							desc.mipLevelCount = 1;
+							desc.sampleCount = 1;
+							target.texture = wgpuDeviceCreateTexture(m_device, &desc);
+							target.view = target.texture ? wgpuTextureCreateView(target.texture, nullptr) : nullptr;
+							target.width = buf.width;
+							target.height = buf.height;
+							target.pitch = buf.pitch;
+						}
+						if (target.view)
+						{
+							const u32 off = dst_address - disp_addr;
+							dst_x = (off % buf.pitch) / 4u;
+							dst_y = off / buf.pitch;
+							dst_w = buf.width;
+							dst_h = buf.height;
+							dst_view = target.view;
+							dst_format = WGPUTextureFormat_BGRA8Unorm;
+							display_target = &target;
+						}
+						break;
+					}
+				}
+			}
+			if (dst_view && dst_x + dst.clip_width <= dst_w && dst_y + dst.clip_height <= dst_h)
+			{
+				end_pass();
+				const bool full_cover = dst_x == 0 && dst_y == 0 && dst.clip_width == dst_w && dst.clip_height == dst_h;
+				WGPURenderPassColorAttachment attachment{};
+				attachment.view = dst_view;
+				attachment.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+				attachment.loadOp = full_cover ? WGPULoadOp_Clear : WGPULoadOp_Load;
+				attachment.storeOp = WGPUStoreOp_Store;
+				attachment.clearValue = WGPUColor{ 0, 0, 0, 1 };
+				WGPURenderPassDescriptor pass_desc{};
+				pass_desc.colorAttachmentCount = 1;
+				pass_desc.colorAttachments = &attachment;
+				WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(encoder(), &pass_desc);
+				wgpuRenderPassEncoderSetViewport(pass, static_cast<f32>(dst_x), static_cast<f32>(dst_y),
+					static_cast<f32>(dst.clip_width), static_cast<f32>(dst.clip_height), 0.f, 1.f);
+				wgpuRenderPassEncoderSetScissorRect(pass, dst_x, dst_y, dst.clip_width, dst.clip_height);
+				const f32 rect[8] = { u0, v0, u1, v1, 1.f };
+				const u64 rect_offset = ring_allocate(m_uniform_ring, sizeof(rect), WGPUBufferUsage_Uniform, "RPCS3 RSX local blit");
+				ring_write(m_uniform_ring, rect_offset, rect, sizeof(rect));
+				WGPURenderPipeline pipeline = get_blit_pipeline(dst_format, false);
+				std::array<WGPUBindGroupEntry, 3> entries{};
+				entries[0].binding = 0; entries[0].textureView = src_match->view;
+				entries[1].binding = 1; entries[1].sampler = m_nearest_sampler;
+				entries[2].binding = 2; entries[2].buffer = m_uniform_ring.buffer; entries[2].offset = rect_offset; entries[2].size = sizeof(rect);
+				WGPUBindGroupDescriptor group_desc{};
+				group_desc.layout = m_blit_layout;
+				group_desc.entryCount = 3;
+				group_desc.entries = entries.data();
+				WGPUBindGroup group = wgpuDeviceCreateBindGroup(m_device, &group_desc);
+				wgpuRenderPassEncoderSetPipeline(pass, pipeline);
+				wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
+				wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+				wgpuBindGroupRelease(group);
+				wgpuRenderPassEncoderEnd(pass);
+				wgpuRenderPassEncoderRelease(pass);
+				const u64 seq = ++m_surface_write_seq;
+				if (dst_match) dst_match->write_seq = seq;
+				if (display_target) display_target->write_seq = seq;
+				return true;
+			}
+		}
+	}
+
 	const bool download = src.dma == CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER && dst.dma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER;
 	const bool upload = src.dma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER && dst.dma == CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER;
 	if ((!download && !upload) ||
@@ -2108,7 +2262,9 @@ WebGPUDirectGSRender::gpu_program& WebGPUDirectGSRender::get_program(const progr
 	const std::string header = text.substr(0, newline);
 	if (header == "error" || newline == std::string::npos)
 	{
-		rsx_log.error("WebGPU direct: program translation failed: %s", text.substr(std::min(newline + 1, text.size()), 400));
+		const std::string err = text.substr(std::min(newline + 1, text.size()), 400);
+		rsx_log.error("WebGPU direct: program translation failed: %s", err);
+		std::fprintf(stderr, "RPCS3 Web RSX translate FAIL: %s\n", err.c_str());
 		m_stats.translation_failures++;
 		return m_programs.emplace(key, program).first->second;
 	}
@@ -3818,16 +3974,122 @@ void WebGPUDirectGSRender::flip(const rsx::display_flip_info_t& info)
 	if (m_ready && !info.skip_frame)
 	{
 		replay_command_list();
-		gpu_surface* display = nullptr;
+		WGPUTextureView display_view = nullptr;
+		const char* display_mode = "none";
+		u64 display_seq = 0;
+		u32 disp_addr = 0;
+		u32 disp_w = 0, disp_h = 0, disp_pitch = 0;
 		if (info.buffer < display_buffers_count)
 		{
 			const auto& buffer = display_buffers[info.buffer];
-			const u32 address = rsx::get_address(buffer.offset, CELL_GCM_LOCATION_LOCAL);
-			if (auto surface = m_rtts.get_surface_at(address); surface && !surface->is_depth_surface())
+			disp_addr = rsx::get_address(buffer.offset, CELL_GCM_LOCATION_LOCAL);
+			disp_w = buffer.width;
+			disp_h = buffer.height;
+			disp_pitch = buffer.pitch;
+			if (auto surface = m_rtts.get_surface_at(disp_addr); surface && !surface->is_depth_surface())
 			{
 				surface->read_barrier(m_surface_ops);
 				apply_surface_ops();
-				display = surface_by_id(surface->id);
+				if (auto* s = surface_by_id(surface->id); s && s->view)
+				{
+					display_view = s->view;
+					display_seq = s->write_seq;
+					display_mode = "exact-rtt";
+				}
+			}
+			if (!display_view && disp_w && disp_h && disp_pitch)
+			{
+				// Check overlapping color RTTs (letterboxed/inset or sub-region render targets)
+				rsx::webgpu::render_target* best_rtt = nullptr;
+				u64 best_seq = 0;
+				const auto range = utils::address_range32::start_length(disp_addr, disp_pitch * disp_h);
+				m_rtts.for_each_overlapping(range, [&](rsx::webgpu::render_target* surface)
+				{
+					if (!surface || surface->is_depth_surface()) return;
+					if (auto* s = surface_by_id(surface->id); s && s->view && s->write_seq >= best_seq)
+					{
+						best_rtt = surface;
+						best_seq = s->write_seq;
+					}
+				});
+				if (best_rtt)
+				{
+					best_rtt->read_barrier(m_surface_ops);
+					apply_surface_ops();
+					if (auto* s = surface_by_id(best_rtt->id); s && s->view)
+					{
+						display_view = s->view;
+						display_seq = s->write_seq;
+						display_mode = "overlap-rtt";
+					}
+				}
+			}
+			if (auto it = m_display_blit_targets.find(disp_addr);
+				it != m_display_blit_targets.end() && it->second.view && it->second.write_seq > display_seq)
+			{
+				display_view = it->second.view;
+				display_seq = it->second.write_seq;
+				display_mode = "local-blit";
+			}
+			if (!display_view && disp_w && disp_h && disp_pitch >= disp_w * 4u)
+			{
+				// Fallback: upload raw RSX VRAM display buffer (CPU/SPU/DMA-written frames)
+				const u32 row_bytes = disp_w * 4u;
+				const u32 vram_size = (disp_h - 1u) * disp_pitch + row_bytes;
+				if (vm::check_addr(disp_addr, vm::page_readable, vram_size))
+				{
+					if (!m_present_vram_texture || m_present_vram_width != disp_w || m_present_vram_height != disp_h)
+					{
+						if (m_present_vram_view) wgpuTextureViewRelease(m_present_vram_view);
+						if (m_present_vram_texture) wgpuTextureRelease(m_present_vram_texture);
+						WGPUTextureDescriptor desc{};
+						desc.label = sv("RPCS3 present VRAM fallback");
+						desc.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+						desc.dimension = WGPUTextureDimension_2D;
+						desc.size = { disp_w, disp_h, 1 };
+						desc.format = WGPUTextureFormat_BGRA8Unorm;
+						desc.mipLevelCount = 1;
+						desc.sampleCount = 1;
+						m_present_vram_texture = wgpuDeviceCreateTexture(m_device, &desc);
+						m_present_vram_view = m_present_vram_texture ? wgpuTextureCreateView(m_present_vram_texture, nullptr) : nullptr;
+						m_present_vram_width = disp_w;
+						m_present_vram_height = disp_h;
+					}
+					if (m_present_vram_view)
+					{
+						const usz bytes = usz{row_bytes} * disp_h;
+						if (m_decode_staging.size() < bytes) m_decode_staging.resize(bytes);
+						const u8* src_base = vm::_ptr<const u8>(disp_addr);
+						for (u32 row = 0; row < disp_h; ++row)
+						{
+							copy_swapped_pixels(m_decode_staging.data() + row * row_bytes, src_base + row * disp_pitch, disp_w);
+						}
+						if (m_encoder) submit_commands();
+						const WGPUTexelCopyTextureInfo dst_tex{ m_present_vram_texture, 0, {0, 0, 0}, WGPUTextureAspect_All };
+						const WGPUTexelCopyBufferLayout layout{ 0, row_bytes, disp_h };
+						const WGPUExtent3D extent{ disp_w, disp_h, 1 };
+						wgpuQueueWriteTexture(m_queue, &dst_tex, m_decode_staging.data(), bytes, &layout, &extent);
+						display_view = m_present_vram_view;
+						display_mode = "vram-upload";
+					}
+				}
+			}
+		}
+		if (m_presented < 2 || (m_stats.draws > 0 && m_presented_drawn_logs < 3))
+		{
+			if (m_stats.draws > 0) m_presented_drawn_logs++;
+			std::fprintf(stderr, "RPCS3 Web RSX flip[%llu]: buf=%u/%u addr=0x%x %ux%u pitch=%u mode=%s surfaces=%zu draws=%llu\n",
+				static_cast<unsigned long long>(m_presented), info.buffer, display_buffers_count,
+				disp_addr, disp_w, disp_h, disp_pitch, display_mode, m_surfaces.size(),
+				static_cast<unsigned long long>(m_stats.draws));
+			for (const auto& [sid, s] : m_surfaces)
+			{
+				if (!s.depth)
+				{
+					std::fprintf(stderr, "  surface[%u]: addr=0x%x %ux%u pitch=%u fmt=%u seq=%llu\n",
+						sid, s.address, s.width, s.height, s.pitch, s.rsx_format,
+						static_cast<unsigned long long>(s.write_seq));
+				}
 			}
 		}
 		end_pass();
@@ -3850,7 +4112,7 @@ void WebGPUDirectGSRender::flip(const rsx::display_flip_info_t& info)
 			pass_descriptor.colorAttachmentCount = 1;
 			pass_descriptor.colorAttachments = &attachment;
 			WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(encoder(), &pass_descriptor);
-			if (display)
+			if (display_view)
 			{
 				// Present: the display buffer blitted into the canvas texture, nearest filtered
 				const f32 gamma = g_fxo->get<rsx::avconf>().gamma.load();
@@ -3859,7 +4121,7 @@ void WebGPUDirectGSRender::flip(const rsx::display_flip_info_t& info)
 				ring_write(m_uniform_ring, rect_offset, rect, sizeof(rect));
 				WGPURenderPipeline pipeline = get_blit_pipeline(WGPUTextureFormat_BGRA8Unorm, false);
 				std::array<WGPUBindGroupEntry, 3> entries{};
-				entries[0].binding = 0; entries[0].textureView = display->view;
+				entries[0].binding = 0; entries[0].textureView = display_view;
 				entries[1].binding = 1; entries[1].sampler = m_nearest_sampler;
 				entries[2].binding = 2; entries[2].buffer = m_uniform_ring.buffer; entries[2].offset = rect_offset; entries[2].size = sizeof(rect);
 				WGPUBindGroupDescriptor group_descriptor{};

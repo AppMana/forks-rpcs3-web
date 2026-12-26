@@ -347,6 +347,18 @@ function compileVertexProgram(packet) {
       }
     }
     if (d1.scalarOpcode !== 0) {
+      if (d1.scalarOpcode === 8 || d1.scalarOpcode === 9 || d1.scalarOpcode === 10 || d1.scalarOpcode === 11 || d1.scalarOpcode === 12) {
+        // Control-flow scalar opcodes (BRA=8, BRI=9, CAL=10, CLI=11, RET=12):
+        // src2 bits encode iaddr rather than a source register, so handle before compileVertexSource.
+        const cond = bits(words[0], 10, 3);
+        const iaddr = (bits(words[2], 0, 2) << 7) | bits(words[3], 25, 7);
+        scalarOpcodes.push(d1.scalarOpcode);
+        if ((d1.scalarOpcode === 8 || d1.scalarOpcode === 9) && cond === 7 && iaddr > instruction && iaddr * 16 < program.byteLength) {
+          instruction = iaddr - 1;
+        }
+        if (d3.end) break;
+        continue;
+      }
       const source = compileVertexSource(words, 2, d0, d1, d3, referencedInputs, constantRange);
       let value;
       if (d1.scalarOpcode === 1) value = `vec4f(${source}.x)`;

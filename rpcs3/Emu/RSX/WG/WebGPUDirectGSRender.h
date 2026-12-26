@@ -409,6 +409,21 @@ private:
 	WGPUBindGroupLayout m_blit_layout = nullptr;
 	WGPUBindGroupLayout m_depth_blit_layout = nullptr;
 	WGPUSampler m_nearest_sampler = nullptr;
+	WGPUTexture m_present_vram_texture = nullptr;
+	WGPUTextureView m_present_vram_view = nullptr;
+	u32 m_present_vram_width = 0;
+	u32 m_present_vram_height = 0;
+	u32 m_presented_drawn_logs = 0;
+	struct display_blit_target
+	{
+		WGPUTexture texture = nullptr;
+		WGPUTextureView view = nullptr;
+		u32 width = 0;
+		u32 height = 0;
+		u32 pitch = 0;
+		u64 write_seq = 0;
+	};
+	std::unordered_map<u32, display_blit_target> m_display_blit_targets;
 
 	// Diagnostics counters (rpcs3_web_direct_stats)
 public:
